@@ -1,0 +1,3 @@
+# ConnectionBrowser::connect_to is a QML invokable that takes one argument per
+# Quickconnect and Site Manager field.
+too-many-arguments-threshold = 8

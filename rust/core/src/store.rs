@@ -1,0 +1,998 @@
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufReader, ErrorKind};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, ensure};
+use fileclaw_sftp::browser::SiteIdentity;
+use fileclaw_sftp::transfer::{DestinationPolicy, JournalEvent, Recovery, TransferPaths, TreePlan};
+use rustix::fs::{FlockOperation, Mode, OFlags};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const VERSION: u32 = 4;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct Limits {
+    pub transfers: i32,
+    pub uploads: i32,
+    pub downloads: i32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            transfers: 1,
+            uploads: 1,
+            downloads: 1,
+        }
+    }
+}
+
+impl Limits {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=10).contains(&self.transfers),
+            "Set the total transfer limit to a value from 1 to 10"
+        );
+        ensure!(
+            [self.uploads, self.downloads]
+                .iter()
+                .all(|value| (0..=10).contains(value)),
+            "Set each direction's limit to a value from 0 (no limit) to 10"
+        );
+        Ok(())
+    }
+
+    /// Whether another transfer in a direction may start while `running` are active there.
+    /// Zero means the direction has no limit of its own.
+    pub fn allows(limit: i32, running: usize) -> bool {
+        limit == 0 || running < limit as usize
+    }
+}
+
+/// How much a transfer may exceed the speed limit after idling, as FileZilla's "Burst
+/// tolerance": the bucket holds 1, 2 or 5 seconds of transfer.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Burst {
+    #[default]
+    Normal,
+    High,
+    VeryHigh,
+}
+
+impl Burst {
+    pub fn from_index(index: i32) -> Result<Self> {
+        match index {
+            0 => Ok(Self::Normal),
+            1 => Ok(Self::High),
+            2 => Ok(Self::VeryHigh),
+            _ => anyhow::bail!("Unknown burst tolerance"),
+        }
+    }
+
+    pub fn index(self) -> i32 {
+        self as i32
+    }
+
+    pub fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            Self::Normal => 1,
+            Self::High => 2,
+            Self::VeryHigh => 5,
+        })
+    }
+}
+
+/// Speed limits in KiB/s, the downloaded-name filter and preallocation.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TransferOptions {
+    pub speed_limits: bool,
+    pub download_kib: u32,
+    pub upload_kib: u32,
+    pub burst: Burst,
+    pub replacement: char,
+    pub preallocate: bool,
+}
+
+/// Up to 1 GiB/s.
+pub const MAX_SPEED_KIB: u32 = 1024 * 1024;
+
+impl Default for TransferOptions {
+    fn default() -> Self {
+        Self {
+            speed_limits: false,
+            download_kib: 1000,
+            upload_kib: 100,
+            burst: Burst::Normal,
+            replacement: '_',
+            preallocate: false,
+        }
+    }
+}
+
+impl TransferOptions {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            [self.download_kib, self.upload_kib]
+                .iter()
+                .all(|value| (1..=MAX_SPEED_KIB).contains(value)),
+            "Set each speed limit to a value from 1 to {MAX_SPEED_KIB} KiB/s"
+        );
+        ensure!(
+            fileclaw_sftp::local_names::valid_replacement(self.replacement),
+            "The replacement cannot itself be a character that is replaced"
+        );
+        Ok(())
+    }
+
+    /// Bytes per second for one direction, or 0 without a limit.
+    pub fn rate(&self, download: bool) -> u64 {
+        if !self.speed_limits {
+            return 0;
+        }
+        u64::from(if download {
+            self.download_kib
+        } else {
+            self.upload_kib
+        }) * 1024
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ConflictAction {
+    #[default]
+    Ask,
+    Overwrite,
+    Rename,
+    Skip,
+}
+
+impl ConflictAction {
+    pub fn from_key(key: &str) -> Result<Self> {
+        match key {
+            "ask" => Ok(Self::Ask),
+            "replace" => Ok(Self::Overwrite),
+            "rename" => Ok(Self::Rename),
+            "skip" => Ok(Self::Skip),
+            _ => anyhow::bail!("Invalid file exists action"),
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Overwrite => "replace",
+            Self::Rename => "rename",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+pub struct ConflictDefaults {
+    pub uploads: ConflictAction,
+    pub downloads: ConflictAction,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct ConflictHandling {
+    pub batch: Option<Uuid>,
+    pub action: ConflictAction,
+    rename_base: Option<TransferPaths>,
+    rename_index: u32,
+}
+
+impl ConflictHandling {
+    pub fn new(batch: Uuid, action: ConflictAction) -> Self {
+        Self {
+            batch: Some(batch),
+            action,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Job {
+    pub id: Uuid,
+    pub site: SiteIdentity,
+    pub paths: TransferPaths,
+    pub size: Option<u64>,
+    pub priority: bool,
+    pub policy: DestinationPolicy,
+    pub state: State,
+    #[serde(default)]
+    pub kind: JobKind,
+    #[serde(default)]
+    pub conflict: ConflictHandling,
+    #[serde(default)]
+    pub retained_partials: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub resume: Option<Recovery>,
+}
+
+impl Job {
+    pub fn accepts_batch_action(&self) -> bool {
+        (!self.kind.is_directory() || matches!(self.kind, JobKind::Folder))
+            && matches!(
+                self.state,
+                State::Waiting | State::Active(_) | State::Conflict { .. }
+            )
+    }
+
+    fn apply_rule(&mut self, replace: bool) -> Result<()> {
+        self.state = State::Conflict { replace };
+        match self.conflict.action {
+            ConflictAction::Ask => {}
+            ConflictAction::Skip => self.state = State::Skipped,
+            ConflictAction::Overwrite if replace => {
+                self.policy = DestinationPolicy::Replace;
+                self.state = State::Waiting;
+            }
+            ConflictAction::Overwrite => {}
+            ConflictAction::Rename => {
+                if self.conflict.rename_index >= 9_999 {
+                    return Ok(());
+                }
+                let base = self
+                    .conflict
+                    .rename_base
+                    .get_or_insert_with(|| self.paths.clone());
+                self.conflict.rename_index += 1;
+                self.paths = base.numbered_destination(self.conflict.rename_index)?;
+                self.policy = DestinationPolicy::KeepExisting;
+                self.state = State::Waiting;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub enum JobKind {
+    #[default]
+    File,
+    Folder,
+    Member {
+        folder: Uuid,
+        root: TransferPaths,
+        directory: bool,
+    },
+}
+
+impl JobKind {
+    pub fn parent(&self) -> Option<Uuid> {
+        match self {
+            Self::Member { folder, .. } => Some(*folder),
+            _ => None,
+        }
+    }
+
+    pub fn is_directory(&self) -> bool {
+        matches!(
+            self,
+            Self::Folder
+                | Self::Member {
+                    directory: true,
+                    ..
+                }
+        )
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Attempt {
+    partial: Option<Vec<u8>>,
+    publishing: bool,
+    #[serde(default)]
+    checkpoint: Option<Recovery>,
+}
+
+impl Attempt {
+    pub fn from_checkpoint(checkpoint: Option<Recovery>) -> Self {
+        Self {
+            partial: checkpoint.as_ref().map(|saved| saved.partial.clone()),
+            checkpoint,
+            publishing: false,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub enum State {
+    Waiting,
+    Active(Attempt),
+    Expanded {
+        skipped: usize,
+    },
+    Succeeded {
+        bytes: u64,
+    },
+    Failed(String),
+    Cancelled,
+    Skipped,
+    Conflict {
+        replace: bool,
+    },
+    Interrupted {
+        partial: Option<Vec<u8>>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        checkpoint: Option<Recovery>,
+    },
+    Uncertain {
+        reason: String,
+        partial: Option<Vec<u8>>,
+    },
+}
+
+impl State {
+    pub fn partial(&self) -> Option<&[u8]> {
+        match self {
+            Self::Interrupted { partial, .. } | Self::Uncertain { partial, .. } => {
+                partial.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn restartable(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed(_) | Self::Cancelled | Self::Interrupted { .. }
+        )
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct QueueFile {
+    version: u32,
+    jobs: Vec<Job>,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default)]
+    conflict_defaults: ConflictDefaults,
+    #[serde(default)]
+    options: TransferOptions,
+}
+
+struct Snapshot {
+    file: QueueFile,
+    write_failed: bool,
+}
+
+pub struct Store {
+    directory: PathBuf,
+    _lock: File,
+    snapshot: Mutex<Snapshot>,
+}
+
+impl Store {
+    pub fn open(directory: PathBuf) -> Result<Self> {
+        ensure!(
+            directory.is_absolute(),
+            "The queue data directory must be absolute"
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .context("Creating the queue data directory")?;
+        let lock = rustix::fs::open(
+            directory.join("queue.lock"),
+            OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .context("Opening the transfer queue lock")?;
+        rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).context(
+            "Locking the transfer queue. Close the other instance and reopen this window",
+        )?;
+
+        let mut file = match File::open(directory.join("queue.json")) {
+            Ok(file) => serde_json::from_reader(BufReader::new(file))
+                .context("Reading the transfer queue")?,
+            Err(error) if error.kind() == ErrorKind::NotFound => QueueFile {
+                version: VERSION,
+                jobs: Vec::new(),
+                limits: Limits::default(),
+                conflict_defaults: ConflictDefaults::default(),
+                options: TransferOptions::default(),
+            },
+            Err(error) => return Err(error).context("Opening the transfer queue"),
+        };
+        ensure!(
+            (1..=VERSION).contains(&file.version),
+            "Unsupported transfer queue version {}",
+            file.version
+        );
+        file.limits.validate().context("Reading transfer limits")?;
+        let mut ids = HashSet::new();
+        let mut recovered = file.version != VERSION;
+        file.version = VERSION;
+        for job in &mut file.jobs {
+            ensure!(ids.insert(job.id), "Duplicate transfer job {}", job.id);
+            if let State::Active(attempt) = &mut job.state {
+                let partial = attempt.partial.take();
+                job.state = if attempt.publishing {
+                    State::Uncertain {
+                        reason: "Publication was interrupted. Check the destination before transferring it again.".into(),
+                        partial,
+                    }
+                } else {
+                    State::Interrupted {
+                        partial,
+                        reason: None,
+                        checkpoint: attempt.checkpoint.take(),
+                    }
+                };
+                job.resume = None;
+                recovered = true;
+            }
+        }
+        if recovered {
+            persist(&directory, &file).context("Updating the recovered transfer queue")?;
+        }
+        Ok(Self {
+            directory,
+            _lock: File::from(lock),
+            snapshot: Mutex::new(Snapshot {
+                file,
+                write_failed: false,
+            }),
+        })
+    }
+
+    pub fn jobs(&self) -> Vec<Job> {
+        self.snapshot
+            .lock()
+            .expect("queue lock poisoned")
+            .file
+            .jobs
+            .clone()
+    }
+
+    pub fn write_failed(&self) -> bool {
+        self.snapshot
+            .lock()
+            .expect("queue lock poisoned")
+            .write_failed
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.snapshot
+            .lock()
+            .expect("queue lock poisoned")
+            .file
+            .limits
+    }
+
+    pub fn conflict_defaults(&self) -> ConflictDefaults {
+        self.snapshot
+            .lock()
+            .expect("queue lock poisoned")
+            .file
+            .conflict_defaults
+    }
+
+    pub fn options(&self) -> TransferOptions {
+        self.snapshot
+            .lock()
+            .expect("queue lock poisoned")
+            .file
+            .options
+            .clone()
+    }
+
+    pub fn set_options(&self, options: TransferOptions) -> Result<()> {
+        options.validate()?;
+        self.update(|file| {
+            file.options = options;
+            Ok(())
+        })
+    }
+
+    pub fn set_settings(&self, limits: Limits, conflict_defaults: ConflictDefaults) -> Result<()> {
+        limits.validate()?;
+        self.update(|file| {
+            file.limits = limits;
+            file.conflict_defaults = conflict_defaults;
+            Ok(())
+        })
+    }
+
+    pub fn edit(&self, edit: impl FnOnce(&mut Vec<Job>) -> Result<()>) -> Result<()> {
+        self.update(|file| edit(&mut file.jobs))
+    }
+
+    fn update(&self, edit: impl FnOnce(&mut QueueFile) -> Result<()>) -> Result<()> {
+        let mut snapshot = self.snapshot.lock().expect("queue lock poisoned");
+        ensure!(
+            !snapshot.write_failed,
+            "Queue writes are disabled until the application is reopened"
+        );
+        let mut file = snapshot.file.clone();
+        edit(&mut file)?;
+        if let Err(error) = persist(&self.directory, &file) {
+            snapshot.write_failed = true;
+            return Err(error);
+        }
+        snapshot.file = file;
+        Ok(())
+    }
+
+    pub fn change_job(&self, id: Uuid, edit: impl FnOnce(&mut Job) -> Result<()>) -> Result<()> {
+        self.edit(|jobs| {
+            let job = jobs
+                .iter_mut()
+                .find(|job| job.id == id)
+                .context("The transfer is no longer available")?;
+            edit(job)
+        })
+    }
+
+    pub fn record(&self, id: Uuid, event: JournalEvent) -> Result<()> {
+        self.change_job(id, |job| {
+            let State::Active(attempt) = &mut job.state else {
+                anyhow::bail!("Cannot record a transfer that is not active");
+            };
+            match event {
+                JournalEvent::PartialPlanned(path) => attempt.partial = Some(path),
+                JournalEvent::Checkpoint(checkpoint) => {
+                    ensure!(
+                        attempt.partial.as_ref() == Some(&checkpoint.partial),
+                        "The checkpoint location changed"
+                    );
+                    attempt.checkpoint = Some(checkpoint);
+                }
+
+                JournalEvent::Publishing => {
+                    ensure!(
+                        attempt.partial.is_some(),
+                        "The transfer has no recorded partial"
+                    );
+                    attempt.publishing = true;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn finish(&self, id: Uuid, state: State) -> Result<()> {
+        self.change_job(id, |job| {
+            let State::Active(attempt) = &job.state else {
+                anyhow::bail!("Cannot finish a transfer that is not active");
+            };
+            let resumed = job.resume.take().is_some();
+            if resumed
+                && matches!(state, State::Cancelled)
+                && let Some(partial) = &attempt.partial
+            {
+                job.retained_partials.push(partial.clone());
+            }
+            if let State::Conflict { replace } = state {
+                // A batch decision can arrive while a sibling is streaming.
+                if let Err(error) = job.apply_rule(replace) {
+                    job.state =
+                        State::Failed(format!("Could not rename the destination · {error:#}"));
+                }
+                return Ok(());
+            }
+            job.state = match state {
+                State::Failed(reason) if !attempt.publishing && attempt.checkpoint.is_some() => {
+                    State::Interrupted {
+                        reason: Some(reason),
+                        partial: attempt.partial.clone(),
+                        checkpoint: attempt.checkpoint.clone(),
+                    }
+                }
+                State::Interrupted { reason, .. } => State::Interrupted {
+                    reason,
+                    partial: attempt.partial.clone(),
+                    checkpoint: attempt.checkpoint.clone(),
+                },
+                State::Uncertain { reason, .. } => State::Uncertain {
+                    reason,
+                    partial: attempt.partial.clone(),
+                },
+                state => state,
+            };
+            Ok(())
+        })
+    }
+
+    pub fn resolve_conflict(
+        &self,
+        id: Uuid,
+        action: ConflictAction,
+        name: &str,
+        apply_batch: bool,
+    ) -> Result<()> {
+        self.edit(|jobs| {
+            let job = jobs
+                .iter_mut()
+                .find(|job| job.id == id)
+                .context("The transfer is no longer available")?;
+            let State::Conflict { replace } = job.state else {
+                anyhow::bail!("This transfer has no destination conflict");
+            };
+            ensure!(
+                action != ConflictAction::Ask,
+                "Choose an action for this conflict"
+            );
+            ensure!(
+                replace || action != ConflictAction::Overwrite,
+                "The server cannot safely replace this destination"
+            );
+            let batch = job.conflict.batch.filter(|_| apply_batch);
+
+            if action == ConflictAction::Rename && !name.is_empty() {
+                job.paths.rename_destination(name)?;
+                job.conflict.rename_base = None;
+                job.conflict.rename_index = 0;
+                job.conflict.action = ConflictAction::Ask;
+                job.policy = DestinationPolicy::KeepExisting;
+                job.state = State::Waiting;
+            } else {
+                job.conflict.action = action;
+                job.apply_rule(replace)?;
+            }
+
+            if let Some(batch) = batch {
+                for sibling in jobs.iter_mut().filter(|sibling| {
+                    sibling.id != id
+                        && sibling.conflict.batch == Some(batch)
+                        && sibling.accepts_batch_action()
+                }) {
+                    sibling.conflict.action = action;
+                    if let State::Conflict { replace } = sibling.state
+                        && let Err(error) = sibling.apply_rule(replace)
+                    {
+                        sibling.state =
+                            State::Failed(format!("Could not rename the destination · {error:#}"));
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn expand(&self, id: Uuid, tree: TreePlan) -> Result<()> {
+        self.edit(|jobs| {
+            let index = jobs
+                .iter()
+                .position(|job| job.id == id)
+                .context("The folder job is unavailable")?;
+            let folder = &jobs[index];
+            ensure!(
+                matches!(folder.kind, JobKind::Folder) && matches!(folder.state, State::Active(_)),
+                "Only an active folder job can be expanded"
+            );
+            let children = tree
+                .entries
+                .into_iter()
+                .map(|entry| Job {
+                    id: Uuid::new_v4(),
+                    site: folder.site.clone(),
+                    paths: entry.paths,
+                    size: entry.size,
+                    priority: folder.priority,
+                    policy: DestinationPolicy::KeepExisting,
+                    state: State::Waiting,
+                    retained_partials: Vec::new(),
+                    resume: None,
+                    conflict: folder.conflict.clone(),
+                    kind: JobKind::Member {
+                        folder: id,
+                        root: folder.paths.clone(),
+                        directory: entry.directory,
+                    },
+                })
+                .collect::<Vec<_>>();
+            jobs[index].state = State::Expanded {
+                skipped: tree.skipped,
+            };
+            jobs.splice(index + 1..index + 1, children);
+            Ok(())
+        })
+    }
+}
+
+fn persist(directory: &Path, file: &QueueFile) -> Result<()> {
+    let mut pending =
+        tempfile::NamedTempFile::new_in(directory).context("Creating the queue snapshot")?;
+    serde_json::to_writer(&mut pending, file).context("Writing the transfer queue")?;
+    pending
+        .as_file()
+        .sync_all()
+        .context("Flushing the transfer queue")?;
+    pending
+        .persist(directory.join("queue.json"))
+        .map_err(|error| error.error)
+        .context("Replacing the transfer queue snapshot")?;
+    File::open(directory)?
+        .sync_all()
+        .context("Flushing the queue directory")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    use fileclaw_sftp::browser::RemotePath;
+
+    use super::*;
+
+    fn job(state: State) -> Job {
+        Job {
+            id: Uuid::new_v4(),
+            site: serde_json::from_value(serde_json::json!({
+                "endpoint": { "host": "127.0.0.1", "port": 40222, "user": "fixture" },
+                "fingerprint": "SHA256:fixture-host-key"
+            }))
+            .unwrap(),
+            paths: TransferPaths::Upload {
+                local: PathBuf::from(OsString::from_vec(b"/local/source-\xff.bin".to_vec())),
+                remote: RemotePath::from(b"/remote/destination-\xfe.bin".as_slice()),
+            },
+            size: Some(12),
+            priority: true,
+            policy: DestinationPolicy::KeepExisting,
+            state,
+            kind: JobKind::File,
+            retained_partials: Vec::new(),
+            resume: None,
+            conflict: ConflictHandling::default(),
+        }
+    }
+
+    #[test]
+    fn reopens_waiting_and_finished_jobs_and_distinguishes_the_crash_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let waiting = job(State::Waiting);
+        let streaming = job(State::Active(Attempt::default()));
+        let publishing = job(State::Active(Attempt::default()));
+        let finished = job(State::Active(Attempt::default()));
+        let streaming_id = streaming.id;
+        let publishing_id = publishing.id;
+        let finished_id = finished.id;
+        let queued_id = waiting.id;
+        store
+            .edit(|jobs| {
+                jobs.extend([waiting, streaming, publishing, finished]);
+                Ok(())
+            })
+            .unwrap();
+        let partial = b"/remote/.fileclaw-attempt.part".to_vec();
+        store
+            .record(streaming_id, JournalEvent::PartialPlanned(partial.clone()))
+            .unwrap();
+        store
+            .record(
+                streaming_id,
+                JournalEvent::Checkpoint(Recovery {
+                    partial: partial.clone(),
+                    offset: 10,
+                    prefix: [4; 32],
+                    source: [5; 32],
+                    size: 12,
+                }),
+            )
+            .unwrap();
+        assert!(
+            store
+                .record(publishing_id, JournalEvent::Publishing)
+                .is_err()
+        );
+        store
+            .record(publishing_id, JournalEvent::PartialPlanned(partial.clone()))
+            .unwrap();
+        store
+            .record(publishing_id, JournalEvent::Publishing)
+            .unwrap();
+        store
+            .finish(finished_id, State::Succeeded { bytes: 12 })
+            .unwrap();
+        assert!(Store::open(directory.path().to_owned()).is_err());
+        drop(store);
+
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let jobs = store.jobs();
+        assert_eq!(jobs[0].id, queued_id);
+        assert!(jobs[0].priority && matches!(jobs[0].state, State::Waiting));
+        let TransferPaths::Upload { local, remote } = &jobs[0].paths else {
+            panic!("expected upload")
+        };
+        assert_eq!(local.as_os_str().as_bytes(), b"/local/source-\xff.bin");
+        assert_eq!(remote.as_bytes(), b"/remote/destination-\xfe.bin");
+        assert!(matches!(jobs[1].state, State::Interrupted { .. }) && jobs[1].state.restartable());
+        assert_eq!(jobs[1].state.partial(), Some(partial.as_slice()));
+        assert!(matches!(&jobs[1].state, State::Interrupted {
+            checkpoint: Some(saved), ..
+        } if saved.offset == 10 && saved.prefix == [4; 32] && saved.source == [5; 32]));
+        assert!(matches!(jobs[2].state, State::Uncertain { .. }) && !jobs[2].state.restartable());
+        assert_eq!(jobs[2].state.partial(), Some(partial.as_slice()));
+        assert!(matches!(jobs[3].state, State::Succeeded { bytes: 12 }));
+    }
+
+    #[test]
+    fn keeps_transfer_options_and_reads_files_without_them() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("queue.json"),
+            r#"{"version":4,"jobs":[],"limits":{"transfers":2,"uploads":1,"downloads":1}}"#,
+        )
+        .unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let options = store.options();
+        assert!(!options.speed_limits && !options.preallocate);
+        assert_eq!(
+            (
+                options.download_kib,
+                options.upload_kib,
+                options.replacement
+            ),
+            (1000, 100, '_')
+        );
+        assert_eq!(store.limits().transfers, 2);
+
+        let changed = TransferOptions {
+            speed_limits: true,
+            download_kib: 2048,
+            upload_kib: 64,
+            burst: Burst::VeryHigh,
+            replacement: '-',
+            preallocate: true,
+        };
+        assert!(
+            store
+                .set_options(TransferOptions {
+                    replacement: ':',
+                    ..changed.clone()
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .set_options(TransferOptions {
+                    upload_kib: 0,
+                    ..changed.clone()
+                })
+                .is_err()
+        );
+        store.set_options(changed).unwrap();
+        drop(store);
+        let reopened = Store::open(directory.path().to_owned()).unwrap().options();
+        assert!(reopened.speed_limits && reopened.preallocate && reopened.burst == Burst::VeryHigh);
+        assert_eq!(
+            (
+                reopened.download_kib,
+                reopened.upload_kib,
+                reopened.replacement
+            ),
+            (2048, 64, '-')
+        );
+        assert_eq!(reopened.rate(true), 2048 * 1024);
+        assert_eq!(TransferOptions::default().rate(true), 0);
+    }
+
+    #[test]
+    fn leaves_unreadable_or_unsupported_snapshots_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("queue.json");
+        for contents in [b"invalid JSON".as_slice(), br#"{"version":42,"jobs":[]}"#] {
+            fs::write(&snapshot, contents).unwrap();
+            assert!(Store::open(directory.path().to_owned()).is_err());
+            assert_eq!(fs::read(&snapshot).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn migrates_a_file_queue_without_changing_job_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let waiting = job(State::Waiting);
+        let id = waiting.id;
+        let mut old_job = serde_json::to_value(waiting).unwrap();
+        old_job.as_object_mut().unwrap().remove("kind");
+        let snapshot = directory.path().join("queue.json");
+        fs::write(
+            &snapshot,
+            serde_json::to_vec(&serde_json::json!({ "version": 1, "jobs": [old_job] })).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let jobs = store.jobs();
+        assert_eq!(jobs[0].id, id);
+        assert!(matches!(jobs[0].kind, JobKind::File));
+        let file: QueueFile = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+        assert_eq!(file.version, VERSION);
+    }
+
+    #[test]
+    fn applies_a_batch_choice_to_existing_and_future_conflicts_only_in_that_batch() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let batch = Uuid::new_v4();
+        let mut current = job(State::Conflict { replace: true });
+        let mut already_conflicted = job(State::Conflict { replace: false });
+        let mut streaming = job(State::Active(Attempt::default()));
+        let mut unrelated = job(State::Conflict { replace: true });
+        for job in [&mut current, &mut already_conflicted, &mut streaming] {
+            job.conflict = ConflictHandling::new(batch, ConflictAction::Ask);
+        }
+        unrelated.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Ask);
+        let id = current.id;
+        let streaming_id = streaming.id;
+        store
+            .edit(|jobs| {
+                jobs.extend([current, already_conflicted, streaming, unrelated]);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .resolve_conflict(id, ConflictAction::Rename, "chosen.bin", true)
+            .unwrap();
+        store
+            .finish(streaming_id, State::Conflict { replace: true })
+            .unwrap();
+        let jobs = store.jobs();
+        for (job, expected) in jobs.iter().zip([
+            b"/remote/chosen.bin".as_slice(),
+            b"/remote/destination-\xfe (1).bin",
+            b"/remote/destination-\xfe (1).bin",
+        ]) {
+            assert!(matches!(job.state, State::Waiting));
+            assert!(job.policy == DestinationPolicy::KeepExisting);
+            let TransferPaths::Upload { remote, .. } = &job.paths else {
+                panic!("expected upload")
+            };
+            assert_eq!(remote.as_bytes(), expected);
+        }
+        assert!(matches!(jobs[3].state, State::Conflict { replace: true }));
+    }
+
+    #[test]
+    fn overwrite_rule_waits_for_a_conflict_and_holds_unsupported_replacements() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let mut upload = job(State::Active(Attempt::default()));
+        let id = upload.id;
+        upload.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Overwrite);
+        assert!(upload.policy == DestinationPolicy::KeepExisting);
+        store
+            .edit(|jobs| {
+                jobs.push(upload);
+                Ok(())
+            })
+            .unwrap();
+        store.finish(id, State::Conflict { replace: true }).unwrap();
+        assert!(matches!(store.jobs()[0].state, State::Waiting));
+        assert!(store.jobs()[0].policy == DestinationPolicy::Replace);
+        store
+            .change_job(id, |job| {
+                job.state = State::Active(Attempt::default());
+                Ok(())
+            })
+            .unwrap();
+        store
+            .finish(id, State::Conflict { replace: false })
+            .unwrap();
+        assert!(matches!(
+            store.jobs()[0].state,
+            State::Conflict { replace: false }
+        ));
+        assert!(
+            store
+                .resolve_conflict(id, ConflictAction::Overwrite, "", false)
+                .is_err()
+        );
+    }
+}

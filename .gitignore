@@ -1,0 +1,49 @@
+# CMake, Rust and Qt build output
+/build/
+/target/
+# Local install staging
+/stage/
+# qmlls settings hold an absolute path to this checkout's build directory.
+.qmlls.ini
+# Qt Creator, clangd and CMake user files
+*.user
+/compile_commands.json
+/.cache/
+/CMakeUserPresets.json
+
+# Local helper that builds and opens the app from build/
+/run.py
+# Private planning notes and development history
+/WORK_PLAN.md
+/docs/
+# The prototype sort benchmark; tools/sort-bench/production.cpp replaced it.
+/tools/sort-bench/run.py
+/tools/sort-bench/main.cpp
+/tools/sort-bench/sort.rs
+
+# Profiles, core dumps and logs
+perf.data
+perf.data.old
+/core
+/core.[0-9]*
+*.log
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+/.ruff_cache/
+/.mypy_cache/
+/.pytest_cache/
+
+# Local editor settings
+/.idea/
+/.vscode/
+*.swp
+*~
+.DS_Store
+
+# Secrets that must never be committed
+.env
+.env.*
+*.pem
+*.key

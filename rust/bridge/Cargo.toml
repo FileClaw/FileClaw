@@ -1,0 +1,27 @@
+[package]
+name = "fileclaw_bridge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow.workspace = true
+cxx = "1"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = "=0.10.0"
+serde_json = "1"
+tokio.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }
+fileclaw-core = { path = "../core" }
+fileclaw-sftp = { path = "../sftp" }
+icu_collator = "2"
+icu_casemap = "2"
+icu_locale_core = "2"
+
+[build-dependencies]
+cxx-qt-build = { version = "=0.10.0", features = ["link_qt_object_files"] }

@@ -1,0 +1,481 @@
+use crate::store::{ConflictAction, ConflictHandling, Job, Limits, State};
+use anyhow::{Result, ensure};
+use fileclaw_sftp::browser::SiteIdentity;
+use fileclaw_sftp::transfer::{DestinationPolicy, TransferIssue, TransferPaths};
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+/// How far back the momentary speed looks.
+const MOMENTARY_WINDOW: Duration = Duration::from_secs(2);
+
+/// A transfer's speed, both momentary and averaged since it started.
+#[derive(Debug)]
+pub struct Speed {
+    /// Progress samples from the last two seconds, oldest first.
+    samples: VecDeque<(Instant, u64)>,
+    /// The first sample, and time spent paused since, for the average speed.
+    first: (Instant, u64),
+    last: Instant,
+    paused: bool,
+    paused_for: Duration,
+    momentary_rate: f64,
+    average_rate: f64,
+}
+
+impl Speed {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            samples: VecDeque::from([(now, 0)]),
+            first: (now, 0),
+            last: now,
+            paused: false,
+            paused_for: Duration::ZERO,
+            momentary_rate: 0.0,
+            average_rate: 0.0,
+        }
+    }
+
+    /// Records progress. Returns whether either speed changed.
+    pub fn sample(&mut self, now: Instant, bytes: u64, paused: bool) -> bool {
+        // Time after a paused sample counts as paused.
+        if self.paused {
+            self.paused_for += now.saturating_duration_since(self.last);
+        }
+        self.paused = paused;
+        self.last = now;
+        let shown = (self.momentary_rate, self.average_rate);
+        self.samples.push_back((now, bytes));
+        while self.samples.len() > 2
+            && self
+                .samples
+                .get(1)
+                .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= MOMENTARY_WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        let rate = |from: (Instant, u64), excluded: Duration| {
+            let elapsed = now
+                .saturating_duration_since(from.0)
+                .saturating_sub(excluded)
+                .as_secs_f64();
+            if elapsed > 0.0 {
+                bytes.saturating_sub(from.1) as f64 / elapsed
+            } else {
+                0.0
+            }
+        };
+        self.momentary_rate = self
+            .samples
+            .front()
+            .map_or(0.0, |oldest| rate(*oldest, Duration::ZERO));
+        self.average_rate = rate(self.first, self.paused_for);
+        shown != (self.momentary_rate, self.average_rate)
+    }
+
+    pub fn rate(&self, momentary: bool) -> f64 {
+        if momentary {
+            self.momentary_rate
+        } else {
+            self.average_rate
+        }
+    }
+}
+
+pub fn next_job<'a>(
+    jobs: &'a [Job],
+    site: &SiteIdentity,
+    site_limit: Option<i32>,
+    limits: Limits,
+    active: &[(&TransferPaths, &SiteIdentity)],
+) -> Option<&'a Job> {
+    if active.len() >= limits.transfers as usize
+        || site_limit.is_some_and(|limit| {
+            active
+                .iter()
+                .filter(|(_, active_site)| *active_site == site)
+                .count()
+                >= limit as usize
+        })
+    {
+        return None;
+    }
+    let uploading = active
+        .iter()
+        .filter(|(paths, _)| matches!(paths, TransferPaths::Upload { .. }))
+        .count();
+    let downloading = active.len() - uploading;
+    let mut matching = jobs.iter().filter(|job| {
+        if &job.site != site || !matches!(job.state, State::Waiting) {
+            return false;
+        }
+        let can_dispatch = match job.paths {
+            TransferPaths::Upload { .. } => Limits::allows(limits.uploads, uploading),
+            TransferPaths::Download { .. } => Limits::allows(limits.downloads, downloading),
+        };
+        can_dispatch
+            && active.iter().all(|(paths, active_site)| {
+                !destinations_overlap(&job.paths, &job.site, paths, active_site)
+            })
+    });
+    let first = matching.next()?;
+    if first.priority {
+        return Some(first);
+    }
+    matching.find(|job| job.priority).or(Some(first))
+}
+
+fn destinations_overlap(
+    left: &TransferPaths,
+    left_site: &SiteIdentity,
+    right: &TransferPaths,
+    right_site: &SiteIdentity,
+) -> bool {
+    match (left, right) {
+        (
+            TransferPaths::Download { local: left, .. },
+            TransferPaths::Download { local: right, .. },
+        ) => left.starts_with(right) || right.starts_with(left),
+        (
+            TransferPaths::Upload { remote: left, .. },
+            TransferPaths::Upload { remote: right, .. },
+        ) => {
+            left_site.shares_server_with(right_site)
+                && (remote_path_contains(left.as_bytes(), right.as_bytes())
+                    || remote_path_contains(right.as_bytes(), left.as_bytes()))
+        }
+        _ => false,
+    }
+}
+
+fn remote_path_contains(parent: &[u8], path: &[u8]) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"/") || parent == b"/")
+}
+
+impl Job {
+    pub fn retry(&mut self) -> Result<()> {
+        ensure!(self.state.restartable(), "This transfer cannot be retried");
+        if let State::Interrupted {
+            partial: Some(partial),
+            ..
+        } = &mut self.state
+        {
+            self.retained_partials.push(std::mem::take(partial));
+        }
+        self.state = State::Waiting;
+        self.resume = None;
+        self.policy = DestinationPolicy::KeepExisting;
+        Ok(())
+    }
+    pub fn resume_from_checkpoint(&mut self) -> Result<()> {
+        let State::Interrupted {
+            checkpoint: Some(checkpoint),
+            ..
+        } = &self.state
+        else {
+            anyhow::bail!("This transfer has no verified checkpoint");
+        };
+        self.resume = Some(checkpoint.clone());
+        self.state = State::Waiting;
+        self.policy = DestinationPolicy::KeepExisting;
+        Ok(())
+    }
+}
+
+pub fn can_requeue(job: &Job) -> bool {
+    // View/Edit jobs have no batch and point to temporary editor files.
+    job.conflict.batch.is_some()
+        && (job.state.restartable()
+            || matches!(
+                job.state,
+                State::Succeeded { .. } | State::Skipped | State::Conflict { .. }
+            ))
+}
+
+pub fn reset_job(job: &mut Job, batch: Uuid) {
+    if let State::Interrupted {
+        partial: Some(partial),
+        ..
+    } = &mut job.state
+    {
+        job.retained_partials.push(std::mem::take(partial));
+    }
+    job.state = State::Waiting;
+    job.resume = None;
+    job.policy = DestinationPolicy::KeepExisting;
+    // Never replay a previous overwrite decision when repeating a transfer.
+    job.conflict = ConflictHandling::new(batch, ConflictAction::Ask);
+}
+
+pub fn remove_inactive(jobs: &mut Vec<Job>, ids: &HashSet<Uuid>) {
+    // A worker may have claimed a waiting job since the menu opened.
+    let mut affected = HashSet::new();
+    jobs.retain(|job| {
+        if !ids.contains(&job.id) || matches!(job.state, State::Active(_) | State::Expanded { .. })
+        {
+            return true;
+        }
+        affected.extend(job.kind.parent());
+        false
+    });
+    for parent in jobs.iter().filter_map(|job| job.kind.parent()) {
+        affected.remove(&parent);
+    }
+    jobs.retain(|job| !affected.contains(&job.id));
+}
+
+pub fn transfer_failure(error: anyhow::Error) -> State {
+    match error.downcast_ref() {
+        Some(TransferIssue::Cancelled) => State::Cancelled,
+        Some(TransferIssue::ConnectionInterrupted | TransferIssue::ResumeRejected) => {
+            State::Interrupted {
+                reason: Some(format!("{error:#}")),
+                partial: None,
+                checkpoint: None,
+            }
+        }
+        Some(TransferIssue::DestinationExists) => State::Conflict { replace: true },
+        Some(TransferIssue::ReplacementUnavailable) => State::Conflict { replace: false },
+        Some(
+            TransferIssue::PublicationUncertain { .. }
+            | TransferIssue::LocalPublicationUncertain { .. },
+        ) => State::Uncertain {
+            reason: format!("{error:#} · Check the destination before transferring it again"),
+            partial: None,
+        },
+        _ => State::Failed(format!("{error:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Attempt, JobKind};
+    use fileclaw_sftp::browser::RemotePath;
+    use std::path::PathBuf;
+
+    fn test_site(host: &str, fingerprint: &str) -> SiteIdentity {
+        serde_json::from_value(serde_json::json!({
+            "endpoint": { "host": host, "port": 40222, "user": "fixture" },
+            "fingerprint": fingerprint,
+        }))
+        .unwrap()
+    }
+
+    fn upload(remote: &str) -> TransferPaths {
+        TransferPaths::Upload {
+            local: PathBuf::from("/source"),
+            remote: RemotePath::from(remote),
+        }
+    }
+
+    fn download(local: &str) -> TransferPaths {
+        TransferPaths::Download {
+            remote: RemotePath::from("/source"),
+            local: PathBuf::from(local),
+        }
+    }
+
+    fn queued(site: &SiteIdentity, paths: TransferPaths, priority: bool) -> Job {
+        Job {
+            id: Uuid::new_v4(),
+            site: site.clone(),
+            paths,
+            size: None,
+            priority,
+            policy: DestinationPolicy::KeepExisting,
+            state: State::Waiting,
+            kind: JobKind::File,
+            conflict: ConflictHandling::default(),
+            retained_partials: Vec::new(),
+            resume: None,
+        }
+    }
+
+    #[test]
+    fn removal_preserves_active_jobs_and_their_folder_until_the_last_member_is_removed() {
+        let site = test_site("host", "a");
+        let mut folder = queued(&site, download("/folder"), false);
+        folder.kind = JobKind::Folder;
+        folder.state = State::Expanded { skipped: 0 };
+        let mut member = queued(&site, download("/folder/file"), false);
+        member.kind = JobKind::Member {
+            folder: folder.id,
+            root: folder.paths.clone(),
+            directory: false,
+        };
+        member.state = State::Active(Attempt::default());
+        let waiting = queued(&site, download("/waiting"), false);
+        let ids = HashSet::from([folder.id, member.id, waiting.id]);
+        let mut jobs = vec![folder, member, waiting];
+        remove_inactive(&mut jobs, &ids);
+        assert_eq!(jobs.len(), 2);
+        jobs[1].state = State::Cancelled;
+        remove_inactive(&mut jobs, &ids);
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn applies_global_and_direction_limits_before_priority() {
+        let site = test_site("host", "a");
+        let jobs = [
+            queued(&site, download("/first"), false),
+            queued(&site, download("/second"), true),
+            queued(&site, upload("/third"), true),
+        ];
+        let in_flight = upload("/uploading");
+        let limits = Limits {
+            transfers: 2,
+            uploads: 1,
+            downloads: 1,
+        };
+        assert_eq!(
+            next_job(&jobs, &site, None, limits, &[(&in_flight, &site)])
+                .unwrap()
+                .id,
+            jobs[1].id
+        );
+        assert!(
+            next_job(
+                &jobs,
+                &site,
+                None,
+                limits,
+                &[(&in_flight, &site), (&jobs[1].paths, &site)]
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn momentary_speed_follows_the_last_two_seconds_and_average_skips_pauses() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut speed = Speed::new(start);
+        // 1 MB/s for four seconds, then 100 kB/s.
+        for tick in 1..=16u64 {
+            speed.sample(at(tick * 250), tick * 250_000, false);
+        }
+        assert!((speed.rate(true) - 1_000_000.0).abs() < 1.0);
+        let mut bytes = 4_000_000;
+        for tick in 17..=28u64 {
+            bytes += 25_000;
+            speed.sample(at(tick * 250), bytes, false);
+        }
+        assert!(
+            (speed.rate(true) - 100_000.0).abs() < 1.0,
+            "{}",
+            speed.rate(true)
+        );
+        assert!(
+            (speed.rate(false) - 4_300_000.0 / 7.0).abs() < 1.0,
+            "{}",
+            speed.rate(false)
+        );
+
+        // Ten paused seconds do not lower the average.
+        for tick in 29..=68u64 {
+            speed.sample(at(tick * 250), bytes, true);
+        }
+        speed.sample(at(69 * 250), bytes, false);
+        assert!(
+            (speed.rate(false) - 4_300_000.0 / 7.25).abs() < 1.0,
+            "{}",
+            speed.rate(false)
+        );
+        assert_eq!(speed.rate(true), 0.0);
+    }
+
+    #[test]
+    fn zero_lifts_a_direction_limit_but_not_the_total() {
+        let site = test_site("host", "a");
+        let jobs = [queued(&site, download("/next"), false)];
+        let running = [download("/one"), download("/two"), download("/three")];
+        let active = running
+            .iter()
+            .map(|paths| (paths, &site))
+            .collect::<Vec<_>>();
+        let unlimited = Limits {
+            transfers: 4,
+            uploads: 1,
+            downloads: 0,
+        };
+        assert!(next_job(&jobs, &site, None, unlimited, &active).is_some());
+        assert!(next_job(&jobs, &site, Some(3), unlimited, &active).is_none());
+        let total = Limits {
+            transfers: 3,
+            ..unlimited
+        };
+        assert!(next_job(&jobs, &site, None, total, &active).is_none());
+        assert!(
+            Limits {
+                transfers: 1,
+                uploads: 0,
+                downloads: 0
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            Limits {
+                transfers: 0,
+                uploads: 0,
+                downloads: 0
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Limits {
+                transfers: 1,
+                uploads: 11,
+                downloads: 0
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn overlapping_destinations_wait_even_when_the_job_has_priority() {
+        let site = test_site("host", "a");
+        let alias = test_site("alias", "a");
+        let separate_server = test_site("elsewhere", "b");
+        let paths = upload("/folder/item");
+        let running = upload("/folder");
+        let jobs = [
+            queued(&site, paths, true),
+            queued(&site, upload("/folder-two"), false),
+        ];
+        let limits = Limits {
+            transfers: 4,
+            uploads: 4,
+            downloads: 4,
+        };
+        assert_eq!(
+            next_job(&jobs, &site, None, limits, &[(&running, &alias)])
+                .unwrap()
+                .id,
+            jobs[1].id
+        );
+        assert_eq!(
+            next_job(&jobs, &site, None, limits, &[(&running, &separate_server)])
+                .unwrap()
+                .id,
+            jobs[0].id
+        );
+
+        let other_download = download("/data/item");
+        let local = [queued(&site, download("/data/item"), true)];
+        assert!(
+            next_job(
+                &local,
+                &site,
+                None,
+                limits,
+                &[(&other_download, &separate_server)]
+            )
+            .is_none()
+        );
+    }
+}

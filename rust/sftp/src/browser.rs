@@ -1,0 +1,1338 @@
+mod keys;
+pub use keys::{KeyPreferences, inspect_private_key};
+use std::fs;
+use std::io::{self, Write};
+use std::net::Ipv6Addr;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use russh::client;
+use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
+use russh_sftp::client::{RawSftpSession, SftpSession};
+use russh_sftp::protocol::FileAttributes;
+pub use russh_sftp::protocol::SftpString as RemotePath;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::files::{EntryKind, FileChange, owner_from_longname, require_basename};
+use crate::proxy::ProxyKind;
+use crate::trace::{Level, SessionMark, Trace};
+use crate::transfer::{
+    DestinationPolicy, TransferControl, TransferIssue, TransferPaths, TransferRequest,
+    TransferResult,
+};
+use crate::{RemoteEntry, finish_listing, open_raw_session, open_session, remote_entry};
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Endpoint {
+    host: String,
+    port: u16,
+    user: String,
+}
+
+impl Endpoint {
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn parse(address: &str, user: &str, port_field: &str) -> Result<Self> {
+        let address = address.trim();
+        let user = user.trim();
+        ensure!(
+            !user.is_empty() && !user.chars().any(char::is_control),
+            "Enter a valid username"
+        );
+        let address = match address.split_once("://") {
+            Some((scheme, address)) if scheme.eq_ignore_ascii_case("sftp") => address,
+            Some(_) => bail!("Only sftp:// addresses are supported"),
+            None => address,
+        };
+        let (host, inline_port) = if let Some(bracketed) = address.strip_prefix('[') {
+            let (literal, suffix) = bracketed
+                .split_once(']')
+                .context("Close the IPv6 address with ]")?;
+            let host = literal
+                .parse::<Ipv6Addr>()
+                .context("Invalid IPv6 address")?
+                .to_string();
+            let port = if suffix.is_empty() {
+                None
+            } else {
+                Some(parse_port(
+                    suffix
+                        .strip_prefix(':')
+                        .context("Expected a port after ]")?,
+                )?)
+            };
+            (host, port)
+        } else if let Ok(ip) = address.parse::<Ipv6Addr>() {
+            (ip.to_string(), None)
+        } else {
+            let (hostname, port) = match address.split_once(':') {
+                Some((host, port)) => (host, Some(parse_port(port)?)),
+                None => (address, None),
+            };
+            let labels = hostname.strip_suffix('.').unwrap_or(hostname);
+            ensure!(
+                !labels.is_empty()
+                    && labels.len() <= 253
+                    && labels.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    }),
+                "Enter a valid hostname or IP address"
+            );
+            (hostname.to_ascii_lowercase(), port)
+        };
+        let field_port = if port_field.trim().is_empty() {
+            None
+        } else {
+            Some(parse_port(port_field.trim())?)
+        };
+        ensure!(
+            inline_port
+                .zip(field_port)
+                .is_none_or(|(inline, field)| inline == field),
+            "The two ports differ"
+        );
+        Ok(Self {
+            host,
+            port: inline_port.or(field_port).unwrap_or(22),
+            user: user.into(),
+        })
+    }
+
+    pub fn address(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    fn pin_path(&self, store: &Path) -> PathBuf {
+        // A DNS name can reach 253 bytes. Split it so each file name stays within NAME_MAX.
+        let mut path = store.to_path_buf();
+        let mut label = String::new();
+        for chunk in self.host.as_bytes().chunks(60) {
+            label.clear();
+            for byte in chunk {
+                use std::fmt::Write as _;
+                let _ = write!(label, "{byte:02x}");
+            }
+            path.push(&label);
+        }
+        path.join(format!("{}.pub", self.port))
+    }
+}
+
+pub struct SavedHostKey {
+    pub address: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+}
+
+pub fn saved_host_keys(store: &Path) -> Result<(Vec<SavedHostKey>, usize)> {
+    let mut keys = Vec::new();
+    let mut unreadable = 0;
+    let mut pending = vec![(store.to_path_buf(), Vec::new())];
+    while let Some((directory, prefix)) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if directory == store && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if directory == store => {
+                return Err(error).context("Reading saved host keys");
+            }
+            Err(_) => {
+                unreadable += 1;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                unreadable += 1;
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                unreadable += 1;
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let path = entry.path();
+            if kind.is_dir()
+                && prefix.len() < 253
+                && name.len() <= 120
+                && name.len() % 2 == 0
+                && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                let mut host = prefix.clone();
+                host.extend(name.as_bytes().as_chunks::<2>().0.iter().map(|pair| {
+                    let hex = str::from_utf8(pair).expect("ASCII digits");
+                    u8::from_str_radix(hex, 16).expect("validated hexadecimal")
+                }));
+                if host.len() <= 253 {
+                    pending.push((path, host));
+                }
+            } else if kind.is_file()
+                && let Some(port) = name.strip_suffix(".pub")
+            {
+                let Ok(host) = str::from_utf8(&prefix) else {
+                    continue;
+                };
+                let Ok(endpoint) = Endpoint::parse(host, "host-key-review", port) else {
+                    continue;
+                };
+                if path != endpoint.pin_path(store) {
+                    continue;
+                }
+                match read_optional_pin(&path) {
+                    Ok(Some(key)) => keys.push(SavedHostKey {
+                        address: endpoint.address(),
+                        algorithm: key.algorithm().to_string(),
+                        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                    }),
+                    Ok(None) => {}
+                    Err(_) => unreadable += 1,
+                }
+            }
+        }
+    }
+    keys.sort_by(|left, right| left.address.cmp(&right.address));
+    Ok((keys, unreadable))
+}
+
+fn parse_port(value: &str) -> Result<u16> {
+    ensure!(
+        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+        "Enter a port from 1 to 65535"
+    );
+    let port = value
+        .parse::<u16>()
+        .context("Enter a port from 1 to 65535")?;
+    ensure!(port != 0, "Enter a port from 1 to 65535");
+    Ok(port)
+}
+
+#[derive(Clone)]
+pub enum Authentication {
+    Password,
+    KeyFile(PathBuf),
+}
+
+#[derive(Clone, Copy)]
+pub enum TrustDecision {
+    Reject,
+    Once,
+    Save,
+    Replace,
+}
+
+pub struct Secret {
+    pub value: String,
+    pub from_wallet: bool,
+}
+
+pub enum Prompt {
+    HostKey {
+        address: String,
+        algorithm: String,
+        fingerprint: String,
+        saved_fingerprint: Option<String>,
+        /// The key belongs to the SSH proxy (jump host), not to the SFTP server.
+        proxy: bool,
+        answer: oneshot::Sender<TrustDecision>,
+    },
+    Secret {
+        is_passphrase: bool,
+        key_name: Option<String>,
+        verified_fingerprint: Option<String>,
+        retry: bool,
+        answer: oneshot::Sender<Option<Secret>>,
+    },
+    Authenticating,
+}
+
+struct HostVerifier {
+    address: String,
+    path: PathBuf,
+    accepted: Arc<OnceLock<PublicKey>>,
+    prompts: mpsc::UnboundedSender<Prompt>,
+    proxy: bool,
+}
+
+impl HostVerifier {
+    fn new(
+        endpoint: &Endpoint,
+        trust_store: &Path,
+        prompts: &mpsc::UnboundedSender<Prompt>,
+        proxy: bool,
+    ) -> Self {
+        Self {
+            address: endpoint.address(),
+            path: endpoint.pin_path(trust_store),
+            accepted: Arc::new(OnceLock::new()),
+            prompts: prompts.clone(),
+            proxy,
+        }
+    }
+
+    fn who(&self) -> &'static str {
+        if self.proxy { "SSH proxy" } else { "SSH" }
+    }
+}
+
+impl client::Handler for HostVerifier {
+    type Error = anyhow::Error;
+
+    async fn check_server_key(&mut self, presented: &PublicKeyOrCertificate) -> Result<bool> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            bail!("Unexpected SSH host certificate");
+        };
+        // A rekey must present the same key as the original handshake, even for Trust Once.
+        if let Some(accepted) = self.accepted.get() {
+            ensure!(
+                accepted.key_data() == key.key_data(),
+                "The {} host key changed during the session",
+                self.who()
+            );
+            return Ok(true);
+        }
+        let saved = read_optional_pin(&self.path)?;
+        if !saved.as_ref().is_some_and(|saved| same_key(saved, key)) {
+            let (answer, response) = oneshot::channel();
+            self.prompts
+                .send(Prompt::HostKey {
+                    address: self.address.clone(),
+                    algorithm: key.algorithm().to_string(),
+                    fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                    saved_fingerprint: saved
+                        .as_ref()
+                        .map(|saved| saved.fingerprint(HashAlg::Sha256).to_string()),
+                    proxy: self.proxy,
+                    answer,
+                })
+                .map_err(|_| anyhow::anyhow!("Connection cancelled"))?;
+            match (
+                saved.as_ref(),
+                response.await.unwrap_or(TrustDecision::Reject),
+            ) {
+                (Some(previous), TrustDecision::Replace) => {
+                    write_pin(&self.path, key, Some(previous))?
+                }
+                (Some(_), _) => {
+                    bail!(
+                        "The saved {} host key has changed. Authentication was blocked.",
+                        self.who()
+                    )
+                }
+                (None, TrustDecision::Once) => {
+                    if let Some(saved) = read_optional_pin(&self.path)? {
+                        ensure!(
+                            same_key(&saved, key),
+                            "A different host key was saved while this dialog was open"
+                        );
+                    }
+                }
+                (None, TrustDecision::Save) => write_pin(&self.path, key, None)?,
+                (None, _) if self.proxy => bail!("The SSH proxy host key was rejected"),
+                (None, _) => bail!("Server host key was rejected"),
+            }
+        }
+        let _ = self.accepted.set(key.clone());
+        Ok(true)
+    }
+}
+
+fn read_optional_pin(path: &Path) -> Result<Option<PublicKey>> {
+    match fs::read_to_string(path) {
+        Ok(saved) => PublicKey::from_openssh(saved.trim())
+            .map(Some)
+            .context("Invalid saved SSH host key"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Reading the saved SSH host key"),
+    }
+}
+
+fn same_key(left: &PublicKey, right: &PublicKey) -> bool {
+    left.key_data() == right.key_data()
+}
+
+fn write_pin(path: &Path, key: &PublicKey, previous: Option<&PublicKey>) -> Result<()> {
+    let parent = path.parent().context("Missing trust directory")?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(parent)
+        .context("Creating the SSH trust directory")?;
+    // Keep a stable lock inode so concurrent instances serialize updates to this endpoint.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path.with_extension("lock"))
+        .context("Opening the SSH host key lock")?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .context("Locking the saved SSH host key")?;
+    if let Some(previous) = previous {
+        let current = read_optional_pin(path)?;
+        ensure!(
+            current
+                .as_ref()
+                .is_some_and(|current| same_key(current, previous)),
+            "The saved SSH host key was updated while this dialog was open. Reconnect and verify it again."
+        );
+    }
+    let mut pending =
+        tempfile::NamedTempFile::new_in(parent).context("Creating a temporary host pin")?;
+    writeln!(pending, "{}", key.to_openssh()?).context("Writing the host pin")?;
+    pending
+        .as_file()
+        .sync_all()
+        .context("Flushing the host pin")?;
+    if previous.is_some() {
+        pending
+            .persist(path)
+            .map_err(|error| error.error)
+            .context("Replacing the saved SSH host key")?;
+        return Ok(());
+    }
+    match pending.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            let current = read_optional_pin(path)?;
+            ensure!(
+                current
+                    .as_ref()
+                    .is_some_and(|current| same_key(current, key)),
+                "A different host key was saved while this dialog was open"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.error).context("Saving the SSH host key"),
+    }
+}
+
+#[derive(Clone)]
+pub struct DialOptions {
+    timeout: Duration,
+    retries: u8,
+    proxy: Option<crate::proxy::Proxy>,
+    /// Set when the proxy settings are unusable. Connections then fail rather than bypass the proxy.
+    proxy_error: Option<String>,
+    /// Keys an SSH proxy tries when it has no password: the agent and key files from Settings.
+    proxy_keys: KeyPreferences,
+    /// Where the connection reports what it does (Settings → Debug).
+    trace: Trace,
+}
+
+/// The tunnel a connection's SSH session runs over: a TCP socket or a forwarded channel.
+trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Tunnel for T {}
+
+struct Dialed {
+    stream: Box<dyn Tunnel>,
+    /// The SSH proxy session that carries `stream`; it must outlive the SFTP session.
+    jump: Option<client::Handle<HostVerifier>>,
+}
+
+impl DialOptions {
+    pub fn new(seconds: i32, retries: i32) -> Result<Self> {
+        ensure!(
+            (3..=60).contains(&seconds),
+            "Connection timeout must be 3–60 seconds"
+        );
+        ensure!((0..=3).contains(&retries), "Choose 0–3 connection retries");
+        Ok(Self {
+            timeout: Duration::from_secs(seconds as u64),
+            retries: retries as u8,
+            proxy: None,
+            proxy_error: None,
+            proxy_keys: KeyPreferences::default(),
+            trace: Trace::default(),
+        })
+    }
+
+    /// Routes new connections through `proxy`, or connects directly with `None`.
+    pub fn with_proxy(mut self, proxy: Option<crate::proxy::Proxy>) -> Self {
+        self.proxy = proxy;
+        self.proxy_error = None;
+        self
+    }
+
+    /// Blocks new connections with `message` until valid proxy settings arrive.
+    pub fn with_proxy_error(mut self, message: String) -> Self {
+        self.proxy = None;
+        self.proxy_error = Some(message);
+        self
+    }
+
+    /// Keeps the proxy settings of `other`.
+    pub fn with_proxy_of(mut self, other: &Self) -> Self {
+        self.proxy = other.proxy.clone();
+        self.proxy_error = other.proxy_error.clone();
+        self
+    }
+
+    /// The agent and key files an SSH proxy tries when no proxy password is set.
+    pub fn with_proxy_keys(mut self, keys: KeyPreferences) -> Self {
+        self.proxy_keys = keys;
+        self
+    }
+
+    /// Reports this connection's steps to `trace`.
+    pub fn with_trace(mut self, trace: Trace) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    pub fn proxy(&self) -> Option<&crate::proxy::Proxy> {
+        self.proxy.as_ref()
+    }
+
+    async fn connect(
+        &self,
+        endpoint: &Endpoint,
+        trust_store: &Path,
+        prompts: &mpsc::UnboundedSender<Prompt>,
+    ) -> Result<Dialed> {
+        if let Some(message) = &self.proxy_error {
+            anyhow::bail!("Proxy settings · {message}");
+        }
+        let trace = &self.trace;
+        match &self.proxy {
+            Some(proxy) if proxy.kind() == ProxyKind::Ssh => {
+                trace.log(Level::Info, "Trace:", || {
+                    format!("Connecting to the SSH proxy at {}", proxy.address())
+                });
+                let socket = self
+                    .retry(|| async {
+                        tokio::time::timeout(
+                            self.timeout,
+                            tokio::net::TcpStream::connect((proxy.host(), proxy.port())),
+                        )
+                        .await
+                        .with_context(|| format!("The SSH proxy at {} timed out", proxy.address()))?
+                        .with_context(|| {
+                            format!("Could not reach the proxy at {}", proxy.address())
+                        })
+                    })
+                    .await?;
+                self.jump(proxy, socket, endpoint, trust_store, prompts)
+                    .await
+            }
+            // The limit covers reaching the proxy and its tunnel to the server.
+            Some(proxy) => self
+                .retry(|| async {
+                    trace.log(Level::Info, "Trace:", || {
+                        format!(
+                            "Connecting to {} through the {:?} proxy at {}",
+                            endpoint.address(),
+                            proxy.kind(),
+                            proxy.address()
+                        )
+                    });
+                    tokio::time::timeout(self.timeout, proxy.connect(&endpoint.host, endpoint.port))
+                        .await
+                        .with_context(|| format!("The proxy at {} timed out", proxy.address()))?
+                })
+                .await
+                .map(|stream| Dialed {
+                    stream: Box::new(stream),
+                    jump: None,
+                }),
+            None => self
+                .retry(|| async {
+                    trace.log(Level::Info, "Trace:", || {
+                        format!("Connecting to {}", endpoint.address())
+                    });
+                    tokio::time::timeout(
+                        self.timeout,
+                        tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+                    )
+                    .await
+                    .context("Connection timed out")?
+                    .context("Could not reach the SFTP server")
+                })
+                .await
+                .map(|stream| {
+                    trace.log(Level::Verbose, "Trace:", || {
+                        match (stream.local_addr(), stream.peer_addr()) {
+                            (Ok(local), Ok(peer)) => {
+                                format!("TCP connection from {local} to {peer} established")
+                            }
+                            _ => "TCP connection established".to_owned(),
+                        }
+                    });
+                    Dialed {
+                        stream: Box::new(stream),
+                        jump: None,
+                    }
+                }),
+        }
+    }
+
+    async fn retry<T, F, A>(&self, mut attempt: A) -> Result<T>
+    where
+        A: FnMut() -> F,
+        F: Future<Output = Result<T>>,
+    {
+        for count in 0..=self.retries {
+            let result = attempt().await;
+            if result.is_ok() || count == self.retries {
+                return result;
+            }
+            if let Err(error) = &result {
+                self.trace.log(Level::Warning, "Warning:", || {
+                    format!(
+                        "Attempt {} of {} failed · {error:#}. Retrying in 1 second",
+                        count + 1,
+                        self.retries + 1
+                    )
+                });
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        unreachable!("the final connection attempt always returns")
+    }
+
+    /// Logs in to the SSH proxy over `socket` and forwards a channel to `endpoint`, like
+    /// `ssh -J`. The proxy's own host key goes through the same trust store and prompt.
+    async fn jump(
+        &self,
+        proxy: &crate::proxy::Proxy,
+        socket: tokio::net::TcpStream,
+        endpoint: &Endpoint,
+        trust_store: &Path,
+        prompts: &mpsc::UnboundedSender<Prompt>,
+    ) -> Result<Dialed> {
+        let proxy_endpoint = Endpoint {
+            host: proxy.host().to_owned(),
+            port: proxy.port(),
+            user: proxy.user().to_owned(),
+        };
+        let address = proxy_endpoint.address();
+        let config = client::Config {
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 3,
+            ..Default::default()
+        };
+        let verifier = HostVerifier::new(&proxy_endpoint, trust_store, prompts, true);
+        let mut jump = tokio::time::timeout(
+            Duration::from_secs(150),
+            client::connect_stream(Arc::new(config), socket, verifier),
+        )
+        .await
+        .with_context(|| format!("The SSH proxy at {address} timed out during the handshake"))?
+        .with_context(|| format!("Connecting to the SSH proxy at {address}"))?;
+        if proxy.password().is_empty() {
+            ensure!(
+                self.proxy_keys
+                    .clone()
+                    .authenticate(&mut jump, proxy.user(), prompts)
+                    .await?,
+                "The SSH proxy at {address} did not accept the SSH agent or key files for {}. Enter the proxy password in Settings.",
+                proxy.user()
+            );
+        } else {
+            let _ = prompts.send(Prompt::Authenticating);
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                jump.authenticate_password(proxy.user(), proxy.password()),
+            )
+            .await
+            .context("Authentication with the SSH proxy timed out")??;
+            ensure!(
+                result.success(),
+                "The SSH proxy at {address} rejected the user name or password"
+            );
+        }
+        self.trace.log(Level::Info, "Trace:", || {
+            format!(
+                "Logged in to the SSH proxy; forwarding to {}",
+                endpoint.address()
+            )
+        });
+        let channel = tokio::time::timeout(
+            self.timeout,
+            jump.channel_open_direct_tcpip(
+                endpoint.host.as_str(),
+                u32::from(endpoint.port),
+                "127.0.0.1",
+                0,
+            ),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "The SSH proxy timed out connecting to {}",
+                endpoint.address()
+            )
+        })?
+        .with_context(|| {
+            format!(
+                "The SSH proxy at {address} could not connect to {}",
+                endpoint.address()
+            )
+        })?;
+        Ok(Dialed {
+            stream: Box::new(channel.into_stream()),
+            jump: Some(jump),
+        })
+    }
+}
+
+impl Default for DialOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(12),
+            retries: 0,
+            proxy: None,
+            proxy_error: None,
+            proxy_keys: KeyPreferences::default(),
+            trace: Trace::default(),
+        }
+    }
+}
+
+pub struct BrowserSession {
+    ssh: client::Handle<HostVerifier>,
+    /// The SSH proxy session that carries `ssh`, dropped after it.
+    jump: Option<client::Handle<HostVerifier>>,
+    /// Browsing: listings, links, folders, renames and deletes. The low-level session keeps
+    /// each listing entry's `ls -l` line, which has the owner and group names.
+    sftp: RawSftpSession,
+    transfer_channel: Mutex<Option<Arc<SftpSession>>>,
+    identity: SiteIdentity,
+    trace: SessionMark,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SiteIdentity {
+    endpoint: Endpoint,
+    fingerprint: String,
+}
+
+impl SiteIdentity {
+    pub fn label(&self) -> String {
+        format!("{}@{}", self.endpoint.user, self.endpoint.address())
+    }
+
+    pub fn shares_server_with(&self, other: &Self) -> bool {
+        self.fingerprint == other.fingerprint
+            || (self.endpoint.host == other.endpoint.host
+                && self.endpoint.port == other.endpoint.port)
+    }
+}
+
+pub struct LinkTarget {
+    pub path: RemotePath,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+}
+
+/// Resolve only explicitly selected links. Recursive transfers still skip nested links.
+pub async fn resolve_link(sftp: &RawSftpSession, path: RemotePath) -> Result<LinkTarget> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let path = canonicalize(sftp, path)
+            .await
+            .context("Resolving the symbolic link")?;
+        ensure!(
+            path.as_bytes().starts_with(b"/"),
+            "Expected an absolute target path"
+        );
+        let attrs = sftp
+            .lstat(path.clone())
+            .await
+            .context("Reading the link target")?
+            .attrs;
+        let kind = if attrs.file_type().is_dir() {
+            EntryKind::Directory
+        } else if attrs.file_type().is_file() {
+            EntryKind::File
+        } else {
+            bail!("The target is not a regular file or directory");
+        };
+        Ok(LinkTarget {
+            path,
+            kind,
+            size: attrs.size,
+        })
+    })
+    .await
+    .context("Resolving the symbolic link timed out")?
+}
+
+impl BrowserSession {
+    pub async fn resolve_link(&self, path: RemotePath) -> Result<LinkTarget> {
+        resolve_link(&self.sftp, path).await
+    }
+
+    pub async fn connect(
+        endpoint: Endpoint,
+        authentication: Authentication,
+        trust_store: PathBuf,
+        prompts: mpsc::UnboundedSender<Prompt>,
+    ) -> Result<Self> {
+        Self::connect_with_options(
+            endpoint,
+            authentication,
+            trust_store,
+            prompts,
+            DialOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn connect_with_options(
+        endpoint: Endpoint,
+        authentication: Authentication,
+        trust_store: PathBuf,
+        prompts: mpsc::UnboundedSender<Prompt>,
+        dial: DialOptions,
+    ) -> Result<Self> {
+        Self::connect_with_keys(
+            endpoint,
+            authentication,
+            trust_store,
+            prompts,
+            dial,
+            KeyPreferences::default(),
+        )
+        .await
+    }
+
+    pub async fn connect_with_keys(
+        endpoint: Endpoint,
+        authentication: Authentication,
+        trust_store: PathBuf,
+        prompts: mpsc::UnboundedSender<Prompt>,
+        dial: DialOptions,
+        preferences: KeyPreferences,
+    ) -> Result<Self> {
+        let config = client::Config {
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 3,
+            ..Default::default()
+        };
+        let verifier = HostVerifier::new(&endpoint, &trust_store, &prompts, false);
+        let accepted = verifier.accepted.clone();
+        let trace = dial.trace.session();
+        // The user may take time comparing a fingerprint. The TCP dial has a separate bound.
+        let Dialed { stream, jump } = dial.connect(&endpoint, &trust_store, &prompts).await?;
+        let mut ssh = tokio::time::timeout(
+            Duration::from_secs(150),
+            client::connect_stream(Arc::new(config), stream, verifier),
+        )
+        .await
+        .context("SSH handshake or host verification timed out")??;
+        if let Some(key) = accepted.get() {
+            trace.trace().log(Level::Info, "Trace:", || {
+                format!(
+                    "Server host key {} {}",
+                    key.algorithm().as_str(),
+                    key.fingerprint(HashAlg::Sha256)
+                )
+            });
+        }
+        trace
+            .trace()
+            .log(Level::Info, "Trace:", || match &authentication {
+                Authentication::Password => format!("Authenticating as {}", endpoint.user),
+                Authentication::KeyFile(path) => format!(
+                    "Authenticating as {} with the key file {}",
+                    endpoint.user,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            });
+        let authenticated = match authentication {
+            Authentication::Password
+                if preferences
+                    .authenticate(&mut ssh, &endpoint.user, &prompts)
+                    .await? =>
+            {
+                trace.trace().log(Level::Verbose, "Trace:", || {
+                    "The SSH agent or a key file from Settings was accepted".to_owned()
+                });
+                true
+            }
+            Authentication::Password => {
+                trace.trace().log(Level::Verbose, "Trace:", || {
+                    "Trying password authentication".to_owned()
+                });
+                let fingerprint = accepted
+                    .get()
+                    .context("The SSH session has no verified host key")?
+                    .fingerprint(HashAlg::Sha256)
+                    .to_string();
+                let mut retry = false;
+                loop {
+                    let secret =
+                        request_secret(&prompts, None, Some(fingerprint.clone()), retry).await?;
+                    let _ = prompts.send(Prompt::Authenticating);
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        ssh.authenticate_password(&endpoint.user, secret.value),
+                    )
+                    .await
+                    .context("Authentication timed out")??;
+                    if result.success() || !secret.from_wallet || retry {
+                        break result.success();
+                    }
+                    retry = true;
+                }
+            }
+            Authentication::KeyFile(path) => {
+                keys::authenticate_file(&mut ssh, &endpoint.user, path, &prompts, false)
+                    .await?
+                    .is_some_and(|r| r.success())
+            }
+        };
+        ensure!(authenticated, "The server did not accept the credentials");
+        trace.trace().log(Level::Info, "Trace:", || {
+            "Authenticated; opening the SFTP channel".to_owned()
+        });
+        let sftp = tokio::time::timeout(Duration::from_secs(15), open_raw_session(&ssh))
+            .await
+            .context("SFTP session setup timed out")??;
+        let fingerprint = accepted
+            .get()
+            .context("The SSH session has no verified host key")?
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        Ok(Self {
+            ssh,
+            jump,
+            sftp,
+            transfer_channel: Mutex::new(None),
+            identity: SiteIdentity {
+                endpoint,
+                fingerprint,
+            },
+            trace,
+        })
+    }
+
+    pub fn identity(&self) -> &SiteIdentity {
+        &self.identity
+    }
+
+    pub async fn transfer(
+        &self,
+        paths: &TransferPaths,
+        request: TransferRequest<'_>,
+        policy: DestinationPolicy,
+        control: &TransferControl,
+    ) -> Result<TransferResult> {
+        let trace = self.trace.trace();
+        trace.log(Level::Info, "Command:", || {
+            let (verb, from, to) = match paths {
+                TransferPaths::Upload { local, remote } => (
+                    "put",
+                    local.to_string_lossy().into_owned(),
+                    remote.to_string_lossy().into_owned(),
+                ),
+                TransferPaths::Download { remote, local } => (
+                    "get",
+                    remote.to_string_lossy().into_owned(),
+                    local.to_string_lossy().into_owned(),
+                ),
+            };
+            let verb = match request {
+                TransferRequest::ScanTree => "scan",
+                TransferRequest::TreeMember {
+                    directory: true, ..
+                } => "mkdir",
+                _ => verb,
+            };
+            format!("{verb} \"{from}\" \"{to}\"")
+        });
+        let started = std::time::Instant::now();
+        let sftp = {
+            let mut channel = self.transfer_channel.lock().await;
+            if let Some(sftp) = channel.as_ref() {
+                sftp.clone()
+            } else {
+                trace.log(Level::Verbose, "Trace:", || {
+                    "Opening a transfer channel".to_owned()
+                });
+                let opened = tokio::time::timeout(Duration::from_secs(15), open_session(&self.ssh))
+                    .await
+                    .context("Connecting the transfer channel timed out")??;
+                let sftp = Arc::new(opened);
+                *channel = Some(sftp.clone());
+                sftp
+            }
+        };
+        let result = paths.transfer(&sftp, request, policy, control).await;
+        match &result {
+            Ok(TransferResult::Published(bytes)) => trace.log(Level::Info, "Response:", || {
+                let seconds = started.elapsed().as_secs_f64();
+                format!("{bytes} bytes transferred in {seconds:.2} s")
+            }),
+            Ok(TransferResult::Expanded(plan)) => trace.log(Level::Info, "Response:", || {
+                format!("{} entries to transfer", plan.entries.len())
+            }),
+            Err(error) => trace.log(Level::Warning, "Warning:", || {
+                format!("Transfer stopped · {error:#}")
+            }),
+        }
+        if let Err(error) = &result
+            && !matches!(
+                error.downcast_ref(),
+                Some(
+                    TransferIssue::Cancelled
+                        | TransferIssue::DestinationExists
+                        | TransferIssue::ReplacementUnavailable
+                )
+            )
+            && sftp.canonicalize(".").await.is_err()
+        {
+            let mut channel = self.transfer_channel.lock().await;
+            if channel
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &sftp))
+            {
+                let _ = sftp.close().await;
+                *channel = None;
+            }
+            if !control.is_publishing() {
+                return result.context(TransferIssue::ConnectionInterrupted);
+            }
+        }
+        if control.is_resuming()
+            && !control.is_publishing()
+            && let Err(error) = &result
+            && !matches!(error.downcast_ref(), Some(TransferIssue::Cancelled))
+        {
+            return result.context(TransferIssue::ResumeRejected);
+        }
+        result
+    }
+
+    pub async fn directory(&self, path: RemotePath) -> Result<(RemotePath, Vec<RemoteEntry>)> {
+        let trace = self.trace.trace();
+        trace.log(Level::Info, "Command:", || {
+            format!("ls \"{}\"", path.to_string_lossy())
+        });
+        let started = std::time::Instant::now();
+        let listing = tokio::time::timeout(Duration::from_secs(20), async {
+            let actual = canonicalize(&self.sftp, path.clone())
+                .await
+                .context("Resolving the remote path")?;
+            if actual.as_bytes() != path.as_bytes() {
+                trace.log(Level::Verbose, "Trace:", || {
+                    format!("Resolved to \"{}\"", actual.to_string_lossy())
+                });
+            }
+            let files = read_folder(&self.sftp, &actual)
+                .await
+                .context("Reading the remote directory")?;
+            Ok((actual, files))
+        })
+        .await
+        .context("Directory listing timed out")?;
+        let (actual, files) = match listing {
+            Ok(listing) => listing,
+            Err(error) => {
+                trace.log(Level::Warning, "Warning:", || {
+                    format!("Listing failed · {error:#}")
+                });
+                return Err(error);
+            }
+        };
+        if trace.raw_listing() {
+            for file in &files {
+                if file.longname.is_empty() {
+                    trace.listing(&file.filename.to_string_lossy());
+                } else {
+                    trace.listing(&file.longname);
+                }
+            }
+        }
+        let entries = files
+            .into_iter()
+            .map(|file| {
+                let names = owner_from_longname(&file.longname);
+                remote_entry(file.filename, &file.attrs, names)
+            })
+            .collect();
+        let sftp = &self.sftp;
+        let rows = finish_listing(&actual, entries, |path| async move {
+            sftp.stat(path)
+                .await
+                .is_ok_and(|found| found.attrs.file_type().is_dir())
+        })
+        .await;
+        trace.log(Level::Info, "Response:", || {
+            format!(
+                "{} entries in {} ms",
+                rows.len(),
+                started.elapsed().as_millis()
+            )
+        });
+        Ok((actual, rows))
+    }
+
+    pub async fn disconnect(&self) {
+        self.trace
+            .trace()
+            .log(Level::Info, "Trace:", || "Disconnecting".to_owned());
+        let _ = self.sftp.close_session();
+        let _ = self
+            .ssh
+            .disconnect(russh::Disconnect::ByApplication, "Disconnected", "en")
+            .await;
+        if let Some(jump) = &self.jump {
+            let _ = jump
+                .disconnect(russh::Disconnect::ByApplication, "Disconnected", "en")
+                .await;
+        }
+    }
+
+    pub async fn change(
+        &self,
+        directory: &RemotePath,
+        change: &FileChange<RemotePath>,
+    ) -> Result<()> {
+        match change {
+            FileChange::CreateDirectory(name) => {
+                require_basename(name.as_bytes())?;
+                self.trace.trace().log(Level::Info, "Command:", || {
+                    format!("mkdir \"{}\"", directory.join(name).to_string_lossy())
+                });
+                self.sftp
+                    .mkdir(directory.join(name), FileAttributes::empty())
+                    .await
+                    .context("Creating the remote folder")?;
+            }
+            FileChange::Rename {
+                source,
+                destination,
+            } => {
+                require_basename(source.as_bytes())?;
+                require_basename(destination.as_bytes())?;
+                self.trace.trace().log(Level::Info, "Command:", || {
+                    format!(
+                        "mv \"{}\" \"{}\"",
+                        directory.join(source).to_string_lossy(),
+                        directory.join(destination).to_string_lossy()
+                    )
+                });
+                // Standard SFTP v3 rename refuses existing targets. The POSIX extension overwrites them.
+                self.sftp
+                    .rename(directory.join(source), directory.join(destination))
+                    .await
+                    .context("Renaming the remote entry")?;
+            }
+            FileChange::Delete(entries) => {
+                for (completed, (name, kind)) in entries.iter().enumerate() {
+                    require_basename(name.as_bytes())?;
+                    let path = directory.join(name);
+                    self.trace.trace().log(Level::Info, "Command:", || {
+                        let verb = if *kind == EntryKind::Directory {
+                            "rmdir"
+                        } else {
+                            "rm"
+                        };
+                        format!("{verb} \"{}\"", path.to_string_lossy())
+                    });
+                    let result = if *kind == EntryKind::Directory {
+                        self.sftp.rmdir(path).await
+                    } else {
+                        self.sftp.remove(path).await
+                    };
+                    result.with_context(|| {
+                        format!(
+                            "Deleting {name} ({completed} of {} entries deleted)",
+                            entries.len()
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The absolute form of `path`, as the server resolves it.
+async fn canonicalize(sftp: &RawSftpSession, path: RemotePath) -> Result<RemotePath> {
+    let name = sftp.realpath(path).await?;
+    let file = name
+        .files
+        .into_iter()
+        .next()
+        .context("The server returned no path")?;
+    Ok(file.filename)
+}
+
+/// Every entry of a folder except `.` and `..`, each with the server's `ls -l` style line.
+async fn read_folder(
+    sftp: &RawSftpSession,
+    path: &RemotePath,
+) -> Result<Vec<russh_sftp::protocol::File>> {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    let handle = sftp.opendir(path.clone()).await?.handle;
+    let mut files = Vec::new();
+    loop {
+        match sftp.readdir(handle.clone()).await {
+            Ok(name) => files.extend(
+                name.files
+                    .into_iter()
+                    .filter(|file| file.filename != "." && file.filename != ".."),
+            ),
+            Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
+            Err(error) => {
+                let _ = sftp.close(handle).await;
+                return Err(error.into());
+            }
+        }
+    }
+    let _ = sftp.close(handle).await;
+    Ok(files)
+}
+
+async fn request_secret(
+    prompts: &mpsc::UnboundedSender<Prompt>,
+    key_name: Option<String>,
+    verified_fingerprint: Option<String>,
+    retry: bool,
+) -> Result<Secret> {
+    let (answer, response) = oneshot::channel();
+    prompts
+        .send(Prompt::Secret {
+            is_passphrase: key_name.is_some(),
+            key_name,
+            verified_fingerprint,
+            retry,
+            answer,
+        })
+        .map_err(|_| anyhow::anyhow!("Authentication cancelled"))?;
+    response
+        .await
+        .ok()
+        .flatten()
+        .context("Authentication cancelled")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::client::Handler;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    #[test]
+    fn parses_hostnames_ipv6_and_ports() {
+        for (host, port, expected) in [
+            ("Server.Example", "", "server.example:22"),
+            ("sftp://server.example:2222", "", "server.example:2222"),
+            ("2001:0db8::1", "2222", "[2001:db8::1]:2222"),
+            ("sftp://[::1]:2222", "2222", "[::1]:2222"),
+        ] {
+            assert_eq!(
+                Endpoint::parse(host, "user", port).unwrap().address(),
+                expected
+            );
+        }
+        for (host, port) in [
+            ("ftp://server.example", ""),
+            ("sftp://user@server.example", ""),
+            ("server.example/path", ""),
+            ("server.example:0", ""),
+            ("server.example:2222", "22"),
+            ("[::1", "22"),
+        ] {
+            assert!(
+                Endpoint::parse(host, "user", port).is_err(),
+                "{host} with port {port}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_untrusted_keys_and_does_not_replace_a_pin() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Endpoint::parse("example.test", "user", "2222")
+            .unwrap()
+            .pin_path(directory.path());
+        let (prompts, mut received) = mpsc::unbounded_channel();
+        let mut verifier = HostVerifier {
+            address: "example.test:2222".into(),
+            path: path.clone(),
+            accepted: Arc::new(OnceLock::new()),
+            prompts,
+            proxy: false,
+        };
+        let original = PublicKey::from(Ed25519Keypair::from_seed(&[1; 32]).public);
+        let replacement = PublicKey::from(Ed25519Keypair::from_seed(&[2; 32]).public);
+
+        let presented = original.clone().into();
+        let decline = async {
+            let Some(Prompt::HostKey { answer, .. }) = received.recv().await else {
+                panic!("expected a host key prompt");
+            };
+            answer
+                .send(TrustDecision::Reject)
+                .unwrap_or_else(|_| panic!("missing response receiver"));
+        };
+        let (decision, ()) = tokio::join!(verifier.check_server_key(&presented), decline);
+        assert!(decision.is_err());
+        assert!(!path.exists());
+
+        write_pin(&path, &original, None).unwrap();
+        assert!(verifier.check_server_key(&presented).await.unwrap());
+        let changed = replacement.clone().into();
+        assert!(verifier.check_server_key(&changed).await.is_err());
+        assert!(received.try_recv().is_err());
+        assert!(write_pin(&path, &replacement, None).is_err());
+
+        verifier.accepted = Arc::new(OnceLock::new());
+        let concurrent = PublicKey::from(Ed25519Keypair::from_seed(&[3; 32]).public);
+        let accept_stale = async {
+            let Some(Prompt::HostKey {
+                answer,
+                saved_fingerprint,
+                ..
+            }) = received.recv().await
+            else {
+                panic!("expected a changed host key prompt");
+            };
+            assert_eq!(
+                saved_fingerprint,
+                Some(original.fingerprint(HashAlg::Sha256).to_string())
+            );
+            write_pin(&path, &concurrent, Some(&original)).unwrap();
+            assert!(answer.send(TrustDecision::Replace).is_ok());
+        };
+        let (decision, ()) = tokio::join!(verifier.check_server_key(&changed), accept_stale);
+        assert!(
+            decision
+                .unwrap_err()
+                .to_string()
+                .contains("while this dialog was open")
+        );
+        assert!(same_key(
+            &read_optional_pin(&path).unwrap().unwrap(),
+            &concurrent
+        ));
+    }
+}

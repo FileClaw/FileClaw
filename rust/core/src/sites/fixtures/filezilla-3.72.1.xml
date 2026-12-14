@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FileZilla3 version="3.72.1" platform="*nix">
+	<Servers>
+		<Folder expanded="1">Lab<Folder expanded="1">Nested<Server>
+					<Host>example.test</Host>
+					<Port>40222</Port>
+					<Protocol>1</Protocol>
+					<Type>0</Type>
+					<User>fixture</User>
+					<Pass encoding="base64">dGVzdA==</Pass>
+					<Logontype>1</Logontype>
+					<Name>Unicode</Name>
+					<LocalDir>/tmp/local</LocalDir>
+					<RemoteDir>1 0 7 My docs 4 café</RemoteDir>
+				</Server>
+				<Server>
+					<Host>127.0.0.1</Host>
+					<Port>40223</Port>
+					<Protocol>1</Protocol>
+					<Type>0</Type>
+					<User>fixture</User>
+					<Keyfile>/tmp/fixture_key</Keyfile>
+					<Logontype>5</Logontype>
+					<Name>With key</Name>
+				</Server>
+			</Folder>
+		</Folder>
+	</Servers>
+</FileZilla3>

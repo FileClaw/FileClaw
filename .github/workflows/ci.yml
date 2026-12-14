@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust and Qt tests on Arch Linux
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    # A run without a usable build cache compiles the workspace for Clippy,
+    # the Rust tests and the CMake build.
+    timeout-minutes: 60
+    env:
+      QMAKE: /usr/bin/qmake6
+      # Incremental data and debug info only make the cached build bigger.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          # The base image leaves out locale sources. The file-list tests sort
+          # under several locales, so allow them and generate those.
+          sed -i '/^NoExtract/d' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed \
+            cargo-audit cmake extra-cmake-modules gcc git kio kirigami kservice ninja pkgconf \
+            qt6-base qt6-declarative rust shellcheck ttf-dejavu
+          pacman -S --noconfirm glibc
+          printf '%s UTF-8\n' en_US.UTF-8 da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 >/etc/locale.gen
+          locale-gen
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Arch updates Rust and Qt often. A build from another compiler is of no
+      # use, and the cxx-qt build scripts compile against Qt's headers, so
+      # both versions are part of the cache key.
+      - name: Name the toolchain for the build cache
+        id: toolchain
+        run: |
+          printf 'key=rust-%s-qt-%s\n' \
+            "$(rustc --version | cut -d' ' -f2)" "$(pacman -Q qt6-base | cut -d' ' -f2)" \
+            >>"$GITHUB_OUTPUT"
+
+      - name: Restore the Cargo build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            build/cargo
+          key: cargo-${{ steps.toolchain.outputs.key }}-${{ hashFiles('**/Cargo.lock') }}
+          # After a dependency change, start from the last build with the same
+          # toolchain: Cargo rebuilds only what changed.
+          restore-keys: cargo-${{ steps.toolchain.outputs.key }}-
+
+      - name: Check formatting and shell scripts
+        run: |
+          cargo fmt --all -- --check
+          shellcheck tools/*.sh
+
+      - name: Check dependencies for security advisories
+        run: cargo audit
+
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # Tests that need an SFTP fixture or a proxy are ignored by default.
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
+
+      - name: Build the app and the Qt test programs
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target fileclaw qml_tests file_list_model_test desktop_bridge_test
+
+      - name: Run Qt tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+          LC_ALL: en_US.UTF-8
+        run: |
+          XDG_CONFIG_HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME
+          build/qml_tests -input tests
+          build/file_list_model_test
+          build/desktop_bridge_test
+
+      # The Rust file-list sorter must order rows exactly as the previous QML
+      # sorter did, whatever the locale.
+      - name: Compare file-list sorting under other locales
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_QUICK_BACKEND: software
+        run: |
+          for locale in da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 C.UTF-8; do
+            LC_ALL=$locale build/qml_tests -input tests/tst_filelist_sort.qml
+          done
