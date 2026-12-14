@@ -27,6 +27,9 @@ with the rest of your Plasma desktop and works with SFTP only.
   log in, and warns you if that ever changes.
 - **Two file panes:** browse, create, rename and delete on both sides. Large
   folders stay quick to open and sort.
+- **Back and forward with your mouse:** the side buttons on your mouse go back
+  and forward through the folders you visited, in whichever pane is under the
+  pointer. Each side keeps its own history.
 - **Transfer queue:** upload and download files and whole folders, then pause,
   reorder, cancel or retry them.
 - **No half-finished files:** a file only appears under its real name once it
