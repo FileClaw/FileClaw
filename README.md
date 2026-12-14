@@ -12,6 +12,14 @@ with the rest of your Plasma desktop and works with SFTP only.
 > **Early development.** There is no release yet. Feedback and bug reports are
 > very welcome.
 
+![The main window](screenshots/main-window.png)
+
+| Site Manager | Transfer queue |
+|---|---|
+| ![The Site Manager](screenshots/site-manager.png) | ![The transfer queue](screenshots/transfers.png) |
+| **Settings** | **Import from FileZilla** |
+| ![Settings](screenshots/settings.png) | ![Importing sites from FileZilla](screenshots/import.png) |
+
 ## Features
 
 - **Quick connections:** type a server, user and password or key, and connect.
