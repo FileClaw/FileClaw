@@ -1,4 +1,4 @@
-# FileClaw
+# <img src="data/icons/fileclaw.svg" alt="" width="40" height="40" align="top"> FileClaw
 
 [![License: GPL v3 or later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![CI](https://github.com/mm-linux/FileClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/mm-linux/FileClaw/actions/workflows/ci.yml)
