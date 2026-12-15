@@ -1,7 +1,9 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import QtTest
 import FileClaw.Bridge
 import FileClaw.Testing
+import "../qml"
 
 // End-to-end checks against the disposable server from tools/sftp-fixture.sh,
 // through the calls Main.qml makes. They run when SFTP_FIXTURE_DIR and
@@ -186,6 +188,14 @@ Item {
         }
         LocalBrowser { id: queueLocal }
         SignalSpy { id: finished; target: queue; signalName: "queueFinished" }
+        // The queue pane, reading the rows the bridge publishes for each tab.
+        TransferQueue {
+            id: queueView
+            width: 600; height: 200
+            bridge: queue
+            canPrompt: false
+            processAction: Controls.Action {}
+        }
 
         function init() { if (!root.ready) skip(root.skipReason); }
 
@@ -210,6 +220,7 @@ Item {
 
             queue.queue_selection(queueTab, queueLocal, [one, two], true, true, false);
             tryVerify(() => ids("queued").length === 2, 20000, "queued two files");
+            compare(queueView.waiting, 2);
             queue.set_transfer_conflict_action([ids("queued")[0]], "skip");
             compare(queue.transferRows[0].conflictAction, "skip");
             compare(queue.transferRows[1].conflictAction, "ask");
@@ -221,6 +232,8 @@ Item {
             verify(queue.transferRows.every(row => row.conflictAction === "ask"));
             queue.process_queue(true);
             tryVerify(() => ids("successful").length === 2 && finished.count === 1, 20000, "one completion per batch");
+            compare(queueView.waiting, 0);
+            compare(queueView.rowsIn("successful").map(row => row.id).sort(), ids("successful").sort());
             queue.process_queue(false);
             queue.requeue_transfers(ids("successful"));
             tryVerify(() => ids("queued").length === 2, 20000, "requeued successful files");

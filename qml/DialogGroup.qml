@@ -5,6 +5,8 @@ import org.kde.kirigami as Kirigami
 
 Controls.GroupBox {
     id: group
+    // The settings page that shows this group; the page search reads its text.
+    property string page: ""
     Layout.fillWidth: true
     padding: Kirigami.Units.largeSpacing + Kirigami.Units.smallSpacing
     topPadding: implicitLabelHeight + Kirigami.Units.largeSpacing

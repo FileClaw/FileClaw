@@ -30,7 +30,26 @@ ColumnLayout {
     property var iconForFile: null
     // name => the desktop's description of that file type, or "" when unknown; null for none.
     property var typeForFile: null
+    // True when typeForFile gives the desktop's descriptions, as DesktopServices.fileType
+    // does: large folders then work out the Filetype column on the sort thread.
+    property bool desktopTypes: false
     readonly property bool dragging: dragItem.Drag.active
+    // Quick Search, in a bar above the status line: only entries whose names contain the
+    // text, or match it when it has * or ? wildcards, are shown.
+    readonly property string filterText: quickSearch.visible ? quickSearch.text : ""
+    readonly property bool filtered: listModel.filtering
+    readonly property bool searchFocused: quickSearch.fieldFocused
+    readonly property alias quickSearch: quickSearch
+    function openSearch() {
+        quickSearch.visible = true;
+        quickSearch.activate();
+    }
+    function closeSearch() {
+        const focused = quickSearch.fieldFocused;
+        quickSearch.visible = false;
+        quickSearch.clear();
+        if (focused) focusList();
+    }
 
     signal droppedFiles(var paths)
     signal dropFailed(string message)
@@ -63,14 +82,25 @@ ColumnLayout {
         selection.clear();
         anchorRow = -1;
         const rows = ids.map(id => listModel.rowOf(id)).filter(row => row >= 0).sort((a, b) => a - b);
-        for (const row of rows) {
-            const index = table.model.index(row, 0);
-            if (anchorRow < 0) {
-                selection.setCurrentIndex(index, ItemSelectionModel.NoUpdate);
-                anchorRow = row;
-            }
-            selection.select(index, ItemSelectionModel.Select | ItemSelectionModel.Rows);
-        }
+        if (!rows.length) return;
+        anchorRow = rows[0];
+        selection.setCurrentIndex(table.model.index(anchorRow, 0), ItemSelectionModel.NoUpdate);
+        selectRows(rows, ItemSelectionModel.Select);
+    }
+
+    // Selects whole `rows` with one selection change. Each change re-evaluates `selectedRows`,
+    // `selected` and `summary`, and Qt merges row-by-row selections in quadratic time.
+    function selectRows(rows, command) {
+        listModel.selectRows(selection, rows, command === ItemSelectionModel.ClearAndSelect);
+    }
+
+    // Every row except "..", as Ctrl+A does in FileZilla.
+    function selectAll() {
+        const first = listModel.parentRow ? 1 : 0;
+        if (listModel.count <= first) return;
+        selectRows(Array.from({ length: listModel.count - first }, (_, offset) => first + offset),
+                   ItemSelectionModel.ClearAndSelect);
+        anchorRow = first;
     }
 
     // The entries in display order. For tests: this builds every row.
@@ -108,8 +138,12 @@ ColumnLayout {
         if (folders) counts.push(folders === 1 ? qsTr("1 directory") : qsTr("%1 directories").arg(folders));
         const count = counts.join(qsTr(" and "));
         const description = selectedRows.length ? qsTr("Selected %1").arg(count) : count;
-        return files ? qsTr("%1. Total size: %2").arg(description).arg(SizeFormat.format(bytes, sizeFormat, Qt.locale(), true))
-                     : description || qsTr("Empty directory");
+        const text = files ? qsTr("%1. Total size: %2").arg(description).arg(SizeFormat.format(bytes, sizeFormat, Qt.locale(), true))
+                           : description;
+        if (listModel.filtering && !selectedRows.length)
+            //: The status line while Quick Search hides some entries.
+            return text ? qsTr("%1 (filtered)").arg(text) : qsTr("No entries match the Quick Search");
+        return text || qsTr("Empty directory");
     }
     readonly property bool dialogOpen: deleteDialog.visible || folderDialog.visible
     readonly property bool canEdit: available && !working
@@ -144,15 +178,18 @@ ColumnLayout {
     // extension, "File" with none.
     function typeName(row) {
         // Links to folders read as folders; the icon's arrow marks them as links.
-        if (displaysAsFolder(row)) return qsTr("Folder");
+        if (displaysAsFolder(row)) return typeLabels[0];
         const described = typeForFile ? typeForFile(row.name) : "";
         if (described) return described;
         const dot = row.name.lastIndexOf(".");
         if (dot > 0 && dot < row.name.length - 1)
-            //: The Filetype column for an unknown extension, as in "XYZ-file".
-            return qsTr("%1-file").arg(row.name.slice(dot + 1).toUpperCase());
-        return row.kind === "Link" ? qsTr("Link") : qsTr("File");
+            return typeLabels[3].arg(row.name.slice(dot + 1).toUpperCase());
+        return row.kind === "Link" ? typeLabels[1] : typeLabels[2];
     }
+    // Folder, link, file and unknown extension, in the order FileListModel.typeLabels takes.
+    readonly property var typeLabels: [qsTr("Folder"), qsTr("Link"), qsTr("File"),
+        //: The Filetype column for an unknown extension, as in "XYZ-file".
+        qsTr("%1-file")]
     property int anchorRow: -1
 
     function displayText(row, column) {
@@ -183,7 +220,10 @@ ColumnLayout {
         nameSort: fileList.nameSort
         folderSort: fileList.folderSort
         ownerNames: fileList.ownerNames
+        filterText: fileList.filterText
+        filterCaseSensitive: quickSearch.caseSensitive
         parentRow: fileList.available && !fileList.atRoot
+        typeLabels: fileList.desktopTypes ? fileList.typeLabels : []
         onTypesNeeded: setTypes(typeInputs().map(row => fileList.typeName(row)))
         onOrdered: {
             linkPreview.stop();
@@ -197,9 +237,12 @@ ColumnLayout {
     onRowsChanged: if (!listing) listModel.setRows(rows)
     Component.onCompleted: if (!listing) listModel.setRows(rows)
 
-    // Selected rows, leaving out "..".
-    readonly property var selectedRows: (orderVersion, Array.from(selection.selectedIndexes)
-        .filter(index => index.column === 0 && !(listModel.parentRow && index.row === 0)).map(index => index.row))
+    // Selected rows, leaving out "..". Reading `selectedIndexes` from JavaScript rebuilds the
+    // whole list for every element, which takes seconds for a few hundred rows, so this calls
+    // `selectedRows()` and reads `hasSelection` to update when the selection changes.
+    readonly property var selectedRows: (orderVersion, !selection.hasSelection ? []
+        : Array.from(selection.selectedRows(0), index => index.row)
+            .filter(row => !(listModel.parentRow && row === 0)).sort((a, b) => a - b))
     readonly property var selected: selectedRows.map(row => listModel.entry(row)).filter(row => row && row.entryId)
     readonly property bool canTransferSelection: canTransfer && selected.length > 0
         && selected.every(row => row.kind === "File" || row.kind === "Folder")
@@ -302,10 +345,9 @@ ColumnLayout {
         const index = table.model.index(row, 0);
         selection.setCurrentIndex(index, ItemSelectionModel.NoUpdate);
         if ((modifiers & Qt.ShiftModifier) && anchorRow >= 0) {
-            if (!(modifiers & Qt.ControlModifier)) selection.clearSelection();
-            for (let cursor = Math.min(row, anchorRow); cursor <= Math.max(row, anchorRow); ++cursor) {
-                selection.select(table.model.index(cursor, 0), ItemSelectionModel.Select | ItemSelectionModel.Rows);
-            }
+            const first = Math.min(row, anchorRow);
+            const range = Array.from({ length: Math.max(row, anchorRow) - first + 1 }, (_, offset) => first + offset);
+            selectRows(range, modifiers & Qt.ControlModifier ? ItemSelectionModel.Select : ItemSelectionModel.ClearAndSelect);
         } else {
             const action = modifiers & Qt.ControlModifier ? ItemSelectionModel.Toggle : ItemSelectionModel.ClearAndSelect;
             selection.select(index, action | ItemSelectionModel.Rows);
@@ -363,23 +405,31 @@ ColumnLayout {
     component FileMenuItem: Controls.MenuItem {
         Accessible.onPressAction: {
             if (action.enabled) {
-                fileMenu.dismiss();
+                menu.dismiss();
                 action.trigger();
             }
         }
     }
 
-    Controls.Menu {
-        id: fileMenu
-        objectName: "fileMenu"
-        parent: table
-        FileMenuItem { action: transferAction }
-        FileMenuItem { action: enqueueAction }
-        FileMenuItem { action: editAction }
-        Controls.MenuSeparator {}
-        FileMenuItem { action: newFolderAction }
-        FileMenuItem { action: renameAction }
-        FileMenuItem { action: deleteAction }
+    // The context menu is built when first opened, which keeps it out of startup.
+    property Controls.Menu fileMenu: null
+    function contextMenu() {
+        if (!fileMenu) fileMenu = fileMenuComponent.createObject(table);
+        return fileMenu;
+    }
+    Component {
+        id: fileMenuComponent
+        Controls.Menu {
+            objectName: "fileMenu"
+            parent: table
+            FileMenuItem { action: transferAction }
+            FileMenuItem { action: enqueueAction }
+            FileMenuItem { action: editAction }
+            Controls.MenuSeparator {}
+            FileMenuItem { action: newFolderAction }
+            FileMenuItem { action: renameAction }
+            FileMenuItem { action: deleteAction }
+        }
     }
 
     ColumnHeader {
@@ -451,6 +501,16 @@ ColumnLayout {
             activeFocusOnTab: true
             Accessible.role: Accessible.Table
             Accessible.name: fileList.remote ? qsTr("Remote files") : qsTr("Local files")
+            Controls.Label {
+                parent: table
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, parent.width - 2 * Kirigami.Units.largeSpacing)
+                visible: fileList.available && listModel.filtering && listModel.count === (listModel.parentRow ? 1 : 0)
+                text: qsTr("No entries match the Quick Search.")
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                opacity: 0.6
+            }
             DropArea {
                 parent: table
                 enabled: fileList.dragEnabled
@@ -536,13 +596,16 @@ ColumnLayout {
                 onTapped: point => {
                     if (!fileList.canEdit || table.cellAtPosition(point.position.x + table.contentX, point.position.y + table.contentY, true).y >= 0) return;
                     selection.clear();
-                    fileMenu.popup(table, point.position.x, point.position.y);
+                    fileList.contextMenu().popup(table, point.position.x, point.position.y);
                 }
             }
             Keys.onReturnPressed: fileList.openRow(currentRow, 0, 0)
             Keys.onSpacePressed: event => fileList.selectRow(currentRow, event.modifiers)
             Keys.onPressed: event => {
-                if (event.key === Qt.Key_Backspace && fileList.canEdit && !fileList.atRoot) {
+                if (event.matches(StandardKey.SelectAll)) {
+                    fileList.selectAll();
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_Backspace && fileList.canEdit && !fileList.atRoot) {
                     fileList.parentRequested();
                     event.accepted = true;
                 } else if (event.key === Qt.Key_Delete && deleteAction.enabled) {
@@ -556,7 +619,7 @@ ColumnLayout {
                     event.accepted = true;
                 } else if (fileList.canEdit && (event.key === Qt.Key_Menu ||
                            (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)))) {
-                    fileMenu.popup(table, 0, 0);
+                    fileList.contextMenu().popup(table, 0, 0);
                     event.accepted = true;
                 }
             }
@@ -657,7 +720,7 @@ ColumnLayout {
                         } else if (fileList.canEdit) {
                             if (!cell.selected) fileList.selectRow(cell.row, Qt.NoModifier);
                             const position = mapToItem(table, mouse.x, mouse.y);
-                            fileMenu.popup(table, position.x, position.y);
+                            fileList.contextMenu().popup(table, position.x, position.y);
                         }
                     }
                     onDoubleClicked: mouse => {
@@ -722,6 +785,14 @@ ColumnLayout {
                 text: qsTr("Not connected to any server")
             }
         }
+    }
+
+    QuickSearch {
+        id: quickSearch
+        objectName: "quickSearch"
+        visible: false
+        onLeave: fileList.focusList()
+        onClosed: fileList.closeSearch()
     }
 
     Controls.Label {

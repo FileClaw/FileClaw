@@ -1,0 +1,112 @@
+//! The Quick Search filter for file lists. Text without wildcards matches any name that
+//! contains it; with `*` (any run of characters) or `?` (one character) the pattern must
+//! match the whole name, so `*.txt` finds names ending in ".txt".
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameFilter {
+    pattern: Vec<char>,
+    glob: bool,
+    case_sensitive: bool,
+}
+
+impl NameFilter {
+    /// None for an empty pattern, which shows every name.
+    pub fn new(pattern: &str, case_sensitive: bool) -> Option<Self> {
+        if pattern.is_empty() {
+            return None;
+        }
+        let pattern = fold(pattern, case_sensitive);
+        Some(Self {
+            glob: pattern.iter().any(|&c| c == '*' || c == '?'),
+            pattern,
+            case_sensitive,
+        })
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        let name = fold(name, self.case_sensitive);
+        if self.glob {
+            glob_match(&self.pattern, &name)
+        } else {
+            contains(&name, &self.pattern)
+        }
+    }
+}
+
+fn fold(text: &str, case_sensitive: bool) -> Vec<char> {
+    if case_sensitive {
+        text.chars().collect()
+    } else {
+        text.chars().flat_map(char::to_lowercase).collect()
+    }
+}
+
+fn contains(haystack: &[char], needle: &[char]) -> bool {
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Matches `*` and `?` against the whole name, backtracking only to the last `*`.
+fn glob_match(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == name[n] => {
+                p += 1;
+                n += 1;
+            }
+            _ => match star {
+                Some((star_p, star_n)) => {
+                    p = star_p + 1;
+                    n = star_n + 1;
+                    star = Some((star_p, star_n + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NameFilter;
+
+    fn matches(pattern: &str, case_sensitive: bool, name: &str) -> bool {
+        NameFilter::new(pattern, case_sensitive).is_none_or(|filter| filter.matches(name))
+    }
+
+    #[test]
+    fn empty_pattern_shows_everything() {
+        assert!(NameFilter::new("", false).is_none());
+    }
+
+    #[test]
+    fn plain_text_matches_part_of_the_name() {
+        assert!(matches("port", false, "Report.pdf"));
+        assert!(matches("REPORT", false, "report.pdf"));
+        assert!(!matches("REPORT", true, "report.pdf"));
+        assert!(matches("Ä", false, "läuft.txt"));
+        assert!(!matches("xyz", false, "report.pdf"));
+    }
+
+    #[test]
+    fn wildcards_match_the_whole_name() {
+        assert!(matches("*.txt", false, "notes.TXT"));
+        assert!(!matches("*.txt", false, "notes.txt.bak"));
+        assert!(matches("report-??.pdf", false, "report-07.pdf"));
+        assert!(!matches("report-??.pdf", false, "report-7.pdf"));
+        assert!(matches("a*b*c", true, "axxbyyc"));
+        assert!(matches("a*b*c", true, "abcbc"));
+        assert!(!matches("a*b*c", true, "acb"));
+        assert!(matches("*", true, ""));
+        assert!(matches("**x", true, "x"));
+    }
+}

@@ -45,7 +45,45 @@ pub(super) struct Queue {
     /// Show the speed over the last two seconds instead of the average since the start.
     momentary: bool,
     edits: Registry,
+    /// Jobs changed since the rows were last published. While transfers run, progress
+    /// sampling publishes them, so a burst of small files does not rebuild every row for
+    /// each file.
+    rows_stale: bool,
+    /// The rows last published, the position of each job in them, and how many jobs
+    /// share each conflict batch, so progress can replace only the rows of running jobs.
+    published: QList<QVariant>,
+    groups: [QList<QVariant>; 3],
+    /// Each job's position in `published`, its category and its position in that group.
+    positions: HashMap<Uuid, (isize, usize, isize)>,
+    batches: HashMap<Uuid, usize>,
+    /// The rows of jobs that are neither running nor folders, by job, for reuse while
+    /// nothing they show has changed: a long queue then rebuilds only what changed.
+    cached_rows: HashMap<Uuid, CachedRow>,
 }
+
+/// A built row and everything it was built from, apart from the running transfer and
+/// folder progress that only running jobs and folders have.
+struct CachedRow {
+    job: Job,
+    processing: bool,
+    matching_site: bool,
+    /// Whether other jobs share its conflict batch: the row shows only that.
+    shares_batch: bool,
+    category: usize,
+    row: QVariant,
+}
+
+/// Whether other jobs share the conflict batch of `job`, so a batch action applies.
+fn shares_batch(job: &Job, batches: &HashMap<Uuid, usize>) -> bool {
+    job.conflict
+        .batch
+        .and_then(|batch| batches.get(&batch))
+        .is_some_and(|count| *count > 1)
+}
+
+/// The categories of `Queue::groups`, published as `queuedTransfers`, `failedTransfers`
+/// and `successfulTransfers`.
+const CATEGORIES: [&str; 3] = ["queued", "failed", "successful"];
 
 struct Active {
     paths: TransferPaths,
@@ -160,8 +198,7 @@ impl Queue {
             .any(|(session, _)| session.identity() == site)
     }
 
-    fn rows(&self, processing: bool, jobs: Vec<Job>) -> QVariant {
-        let mut rows = QList::<QVariant>::default();
+    fn rows(&mut self, processing: bool, jobs: Vec<Job>) -> (QVariant, [QVariant; 3]) {
         let mut folders = HashMap::<Uuid, FolderProgress>::new();
         let mut batches = HashMap::<Uuid, usize>::new();
         for job in &jobs {
@@ -172,168 +209,253 @@ impl Queue {
                 folders.entry(folder).or_default().record(job);
             }
         }
-        for job in jobs {
-            let folder = folders.get(&job.id);
-            let folder_status = match job.state {
-                State::Expanded { skipped } => Some(folder.map_or_else(
-                    || FolderProgress::default().status(skipped),
-                    |progress| progress.status(skipped),
-                )),
-                _ => None,
-            };
-            let matching_site = self.connected_to(&job.site);
-            let active = self.active.get(&job.id);
-            let cancelling = active.is_some_and(|active| active.cancelling);
-            let publishing = active.is_some_and(|active| active.control.is_publishing());
-            let paused = active.is_some_and(|active| active.control.is_paused());
-            let (category, status) = match &job.state {
-                State::Waiting if !matching_site => ("queued", "Waiting for the original site"),
-                State::Waiting if job.priority => ("queued", "Queued · High priority"),
-                State::Waiting => ("queued", "Queued"),
-                State::Active(_) if active.is_none() => ("failed", "Transfer outcome needs review"),
-                State::Active(_) if cancelling => ("queued", "Cancelling"),
-                State::Active(_) if publishing => ("queued", "Finalizing"),
-                State::Active(_) if paused => ("queued", "Paused"),
-                State::Active(_) if !processing => ("queued", "Pausing"),
-                State::Active(_) if matches!(job.kind, JobKind::Folder) => {
-                    ("queued", "Scanning folder")
-                }
-                State::Active(_) => ("queued", "Transferring"),
-                State::Expanded { .. } => folder_status.as_ref().map_or(
-                    ("failed", "Folder entries are unavailable"),
-                    |(category, status)| (*category, status.as_str()),
-                ),
-                State::Succeeded { .. } => ("successful", "Completed"),
-                State::Failed(reason) | State::Uncertain { reason, .. } => {
-                    ("failed", reason.as_str())
-                }
-                State::Interrupted { reason, .. } => (
-                    "failed",
-                    reason
-                        .as_deref()
-                        .unwrap_or("Interrupted before publication"),
-                ),
-                State::Cancelled => ("failed", "Cancelled"),
-                State::Skipped => ("failed", "Skipped"),
-                State::Conflict { replace: true } => ("failed", "Destination already exists"),
-                State::Conflict { replace: false } => {
-                    ("failed", "The server cannot safely replace the destination")
+        let mut rows = QList::<QVariant>::default();
+        rows.reserve(jobs.len() as isize);
+        let mut groups: [QList<QVariant>; 3] = Default::default();
+        let mut positions = HashMap::with_capacity(jobs.len());
+        for (position, job) in jobs.into_iter().enumerate() {
+            let id = job.id;
+            let folder = folders.get(&id);
+            let (category, row) = if folder.is_some() || self.active.contains_key(&job.id) {
+                self.row(processing, &job, folder, &batches)
+            } else {
+                let matching_site = self.connected_to(&job.site);
+                let shares_batch = shares_batch(&job, &batches);
+                match self.cached_rows.get(&id) {
+                    Some(entry)
+                        if entry.processing == processing
+                            && entry.matching_site == matching_site
+                            && entry.shares_batch == shares_batch
+                            && entry.job == job =>
+                    {
+                        (entry.category, entry.row.clone())
+                    }
+                    _ => {
+                        let (category, row) = self.row(processing, &job, None, &batches);
+                        let entry = CachedRow {
+                            job,
+                            processing,
+                            matching_site,
+                            shares_batch,
+                            category,
+                            row: row.clone(),
+                        };
+                        self.cached_rows.insert(id, entry);
+                        (category, row)
+                    }
                 }
             };
-            let (direction, source, destination) = match &job.paths {
-                TransferPaths::Upload { local, remote } => {
-                    ("Upload", local.to_string_lossy(), remote.to_string_lossy())
-                }
-                TransferPaths::Download { remote, local } => (
-                    "Download",
-                    remote.to_string_lossy(),
-                    local.to_string_lossy(),
-                ),
-            };
-            let bytes = match job.state {
-                State::Succeeded { bytes } => bytes,
-                _ => active.map_or(0, |item| item.bytes),
-            };
-            let rate = active.map_or(0.0, |item| item.speed.rate(self.momentary));
-            // Speed in bytes per second and seconds left; QML formats both.
-            let (speed, remaining) =
-                if rate > 0.0 && processing && matches!(job.state, State::Active(_)) {
-                    let remaining = job.size.map_or_else(String::new, |total| {
-                        format!("{:.0}", (total.saturating_sub(bytes) as f64 / rate).ceil())
-                    });
-                    (format!("{rate:.0}"), remaining)
-                } else {
-                    (String::new(), String::new())
-                };
-            let partials = job
-                .retained_partials
-                .iter()
-                .map(Vec::as_slice)
-                .chain(job.state.partial())
-                .map(String::from_utf8_lossy)
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut row = QMap::<QMapPair_QString_QVariant>::default();
-            for (key, value) in [
-                ("id", job.id.to_string()),
-                ("category", category.into()),
-                ("direction", direction.into()),
-                ("source", source.into_owned()),
-                ("destination", destination.into_owned()),
-                ("site", job.site.label()),
-                ("status", status.into()),
-                (
-                    "conflictAction",
-                    job.conflict
-                        .batch
-                        .map_or("", |_| job.conflict.action.key())
-                        .into(),
-                ),
-                ("speed", speed),
-                ("remaining", remaining),
-                ("bytes", bytes.to_string()),
-                ("partials", partials),
-                (
-                    "total",
-                    job.size.map_or_else(String::new, |size| size.to_string()),
-                ),
-            ] {
-                row.insert(QString::from(key), QVariant::from(&QString::from(value)));
-            }
-            for (key, value) in [
-                ("isDirectory", job.kind.is_directory()),
-                ("priority", job.priority),
-                (
-                    "canRemove",
-                    !matches!(job.state, State::Active(_) | State::Expanded { .. }),
-                ),
-                (
-                    "canCancel",
-                    folder.is_some_and(|group| group.can_cancel)
-                        || !cancelling
-                            && !publishing
-                            && matches!(job.state, State::Waiting | State::Active(_)),
-                ),
-                ("canRequeue", can_requeue(&job)),
-                ("canRetry", matching_site && job.state.restartable()),
-                (
-                    "canResume",
-                    matching_site
-                        && matches!(
-                            job.state,
-                            State::Interrupted {
-                                checkpoint: Some(_),
-                                ..
-                            }
-                        ),
-                ),
-                (
-                    "canPrioritize",
-                    folder.is_some_and(|group| group.can_prioritize)
-                        || matches!(job.state, State::Waiting),
-                ),
-                (
-                    "interrupted",
-                    matches!(job.state, State::Interrupted { .. }),
-                ),
-                ("canResolve", matches!(job.state, State::Conflict { .. })),
-                (
-                    "canApplyBatch",
-                    job.conflict
-                        .batch
-                        .and_then(|batch| batches.get(&batch))
-                        .is_some_and(|count| *count > 1),
-                ),
-                (
-                    "canReplace",
-                    matches!(job.state, State::Conflict { replace: true }),
-                ),
-            ] {
-                row.insert(QString::from(key), QVariant::from(&value));
-            }
-            rows.append(QVariant::from(&row));
+            positions.insert(id, (position as isize, category, groups[category].len()));
+            groups[category].append_clone(&row);
+            rows.append(row);
         }
-        QVariant::from(&rows)
+        self.published = rows;
+        self.groups = groups;
+        self.positions = positions;
+        self.batches = batches;
+        // Forget the rows of jobs that left the queue.
+        let positions = &self.positions;
+        self.cached_rows.retain(|id, _| positions.contains_key(id));
+        self.published_values()
+    }
+
+    /// `transferRows`, then the rows of each category, for the rows last built.
+    fn published_values(&self) -> (QVariant, [QVariant; 3]) {
+        (
+            QVariant::from(&self.published),
+            self.groups.each_ref().map(QVariant::from),
+        )
+    }
+
+    /// The published rows with those of running jobs rebuilt, or None when a running
+    /// job has no row yet. Progress changes only those rows.
+    fn refresh_active(
+        &mut self,
+        processing: bool,
+        store: &Store,
+    ) -> Option<(QVariant, [QVariant; 3])> {
+        let mut changes = Vec::with_capacity(self.active.len());
+        for id in self.active.keys() {
+            let (position, category, index) = *self.positions.get(id)?;
+            let job = store.job(*id)?;
+            // A running job is never an expanded folder, so it has no folder progress.
+            let (now, row) = self.row(processing, &job, None, &self.batches);
+            // A row that changes tabs needs every position recomputed.
+            if now != category {
+                return None;
+            }
+            changes.push((position, category, index, row));
+        }
+        for (position, category, index, row) in changes {
+            self.published.remove(position);
+            self.published.insert_clone(position, &row);
+            self.groups[category].remove(index);
+            self.groups[category].insert(index, row);
+        }
+        Some(self.published_values())
+    }
+
+    fn row(
+        &self,
+        processing: bool,
+        job: &Job,
+        folder: Option<&FolderProgress>,
+        batches: &HashMap<Uuid, usize>,
+    ) -> (usize, QVariant) {
+        let folder_status = match job.state {
+            State::Expanded { skipped } => Some(folder.map_or_else(
+                || FolderProgress::default().status(skipped),
+                |progress| progress.status(skipped),
+            )),
+            _ => None,
+        };
+        let matching_site = self.connected_to(&job.site);
+        let active = self.active.get(&job.id);
+        let cancelling = active.is_some_and(|active| active.cancelling);
+        let publishing = active.is_some_and(|active| active.control.is_publishing());
+        let paused = active.is_some_and(|active| active.control.is_paused());
+        let (category, status) = match &job.state {
+            State::Waiting if !matching_site => ("queued", "Waiting for the original site"),
+            State::Waiting if job.priority => ("queued", "Queued · High priority"),
+            State::Waiting => ("queued", "Queued"),
+            State::Active(_) if active.is_none() => ("failed", "Transfer outcome needs review"),
+            State::Active(_) if cancelling => ("queued", "Cancelling"),
+            State::Active(_) if publishing => ("queued", "Finalizing"),
+            State::Active(_) if paused => ("queued", "Paused"),
+            State::Active(_) if !processing => ("queued", "Pausing"),
+            State::Active(_) if matches!(job.kind, JobKind::Folder) => {
+                ("queued", "Scanning folder")
+            }
+            State::Active(_) => ("queued", "Transferring"),
+            State::Expanded { .. } => folder_status.as_ref().map_or(
+                ("failed", "Folder entries are unavailable"),
+                |(category, status)| (*category, status.as_str()),
+            ),
+            State::Succeeded { .. } => ("successful", "Completed"),
+            State::Failed(reason) | State::Uncertain { reason, .. } => ("failed", reason.as_str()),
+            State::Interrupted { reason, .. } => (
+                "failed",
+                reason
+                    .as_deref()
+                    .unwrap_or("Interrupted before publication"),
+            ),
+            State::Cancelled => ("failed", "Cancelled"),
+            State::Skipped => ("failed", "Skipped"),
+            State::Conflict { replace: true } => ("failed", "Destination already exists"),
+            State::Conflict { replace: false } => {
+                ("failed", "The server cannot safely replace the destination")
+            }
+        };
+        let (direction, source, destination) = match &job.paths {
+            TransferPaths::Upload { local, remote } => {
+                ("Upload", local.to_string_lossy(), remote.to_string_lossy())
+            }
+            TransferPaths::Download { remote, local } => (
+                "Download",
+                remote.to_string_lossy(),
+                local.to_string_lossy(),
+            ),
+        };
+        let bytes = match job.state {
+            State::Succeeded { bytes } => bytes,
+            _ => active.map_or(0, |item| item.bytes),
+        };
+        let rate = active.map_or(0.0, |item| item.speed.rate(self.momentary));
+        // Speed in bytes per second and seconds left; QML formats both.
+        let (speed, remaining) =
+            if rate > 0.0 && processing && matches!(job.state, State::Active(_)) {
+                let remaining = job.size.map_or_else(String::new, |total| {
+                    format!("{:.0}", (total.saturating_sub(bytes) as f64 / rate).ceil())
+                });
+                (format!("{rate:.0}"), remaining)
+            } else {
+                (String::new(), String::new())
+            };
+        let partials = job
+            .retained_partials
+            .iter()
+            .map(Vec::as_slice)
+            .chain(job.state.partial())
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut row = QMap::<QMapPair_QString_QVariant>::default();
+        for (key, value) in [
+            ("id", job.id.to_string()),
+            ("category", category.into()),
+            ("direction", direction.into()),
+            ("source", source.into_owned()),
+            ("destination", destination.into_owned()),
+            ("site", job.site.label()),
+            ("status", status.into()),
+            (
+                "conflictAction",
+                job.conflict
+                    .batch
+                    .map_or("", |_| job.conflict.action.key())
+                    .into(),
+            ),
+            ("speed", speed),
+            ("remaining", remaining),
+            ("bytes", bytes.to_string()),
+            ("partials", partials),
+            (
+                "total",
+                job.size.map_or_else(String::new, |size| size.to_string()),
+            ),
+        ] {
+            row.insert(QString::from(key), QVariant::from(&QString::from(value)));
+        }
+        for (key, value) in [
+            ("isDirectory", job.kind.is_directory()),
+            ("priority", job.priority),
+            (
+                "canRemove",
+                !matches!(job.state, State::Active(_) | State::Expanded { .. }),
+            ),
+            (
+                "canCancel",
+                folder.is_some_and(|group| group.can_cancel)
+                    || !cancelling
+                        && !publishing
+                        && matches!(job.state, State::Waiting | State::Active(_)),
+            ),
+            ("canRequeue", can_requeue(job)),
+            ("canRetry", matching_site && job.state.restartable()),
+            (
+                "canResume",
+                matching_site
+                    && matches!(
+                        job.state,
+                        State::Interrupted {
+                            checkpoint: Some(_),
+                            ..
+                        }
+                    ),
+            ),
+            (
+                "canPrioritize",
+                folder.is_some_and(|group| group.can_prioritize)
+                    || matches!(job.state, State::Waiting),
+            ),
+            (
+                "interrupted",
+                matches!(job.state, State::Interrupted { .. }),
+            ),
+            ("canResolve", matches!(job.state, State::Conflict { .. })),
+            ("canApplyBatch", shares_batch(job, batches)),
+            (
+                "canReplace",
+                matches!(job.state, State::Conflict { replace: true }),
+            ),
+        ] {
+            row.insert(QString::from(key), QVariant::from(&value));
+        }
+        let group = CATEGORIES
+            .iter()
+            .position(|name| *name == category)
+            .unwrap_or(1);
+        (group, QVariant::from(&row))
     }
 }
 
@@ -973,29 +1095,45 @@ impl ffi::ConnectionBrowser {
         self.publish_transfers();
     }
 
-    pub(super) fn dispatch_transfer(mut self: Pin<&mut Self>) {
-        self.as_mut().publish_transfers();
-        if !*self.processing() || !*self.queue_ready() {
+    pub(super) fn dispatch_transfer(self: Pin<&mut Self>) {
+        self.dispatch(true);
+    }
+
+    /// Start every eligible job, then publish the rows. With `publish_now` false and
+    /// transfers still running, the next progress sample publishes them instead.
+    fn dispatch(mut self: Pin<&mut Self>, publish_now: bool) {
+        if *self.processing() && *self.queue_ready() && !self.as_mut().start_eligible() {
             return;
         }
+        if publish_now || self.rust().transfers.active.is_empty() {
+            self.publish_transfers();
+        } else {
+            self.rust_mut().transfers.rows_stale = true;
+        }
+    }
+
+    /// False after a storage error, which publishes the rows itself.
+    fn start_eligible(mut self: Pin<&mut Self>) -> bool {
         let Ok(store) = self.rust().transfers.store().cloned() else {
-            return;
+            return true;
         };
-        let Ok(runtime) = runtime() else { return };
+        let Ok(runtime) = runtime() else { return true };
         // Choose across all connected sites in global priority and FIFO order.
         loop {
             let queue = &self.rust().transfers;
-            let jobs = store.jobs();
             let limits = store.limits();
-            let candidate = queue
-                .sessions
-                .values()
-                .filter_map(|(session, limit)| {
-                    let job = queue.eligible(session.identity(), *limit, &jobs, limits)?;
-                    let position = jobs.iter().position(|row| row.id == job.id)?;
-                    Some((!job.priority, position, job, session.clone()))
-                })
-                .min_by_key(|(normal, position, ..)| (*normal, *position));
+            // Borrow the jobs: copying a long queue for every started transfer is slow.
+            let candidate = store.with_jobs(|jobs| {
+                queue
+                    .sessions
+                    .values()
+                    .filter_map(|(session, limit)| {
+                        let job = queue.eligible(session.identity(), *limit, jobs, limits)?;
+                        let position = jobs.iter().position(|row| row.id == job.id)?;
+                        Some((!job.priority, position, job, session.clone()))
+                    })
+                    .min_by_key(|(normal, position, ..)| (*normal, *position))
+            });
             let Some((_, _, job, session)) = candidate else {
                 break;
             };
@@ -1004,10 +1142,10 @@ impl ffi::ConnectionBrowser {
                     .start_transfer(runtime, job, session.clone(), store.clone())
             {
                 self.storage_error(error);
-                return;
+                return false;
             }
         }
-        self.publish_transfers();
+        true
     }
 
     fn start_transfer(
@@ -1108,9 +1246,9 @@ impl ffi::ConnectionBrowser {
                 let auto_remove = object.rust().transfers.auto_remove_successful;
                 if stopping || (published && auto_remove) {
                     let result = object.rust().transfers.store().and_then(|store| {
-                        store.edit(|jobs| {
+                        store.remove_inactive(|jobs| {
                             let mut remove = HashSet::new();
-                            for row in jobs.iter() {
+                            for row in jobs {
                                 if row.id == id && (matches!(row.state, State::Succeeded { .. })
                                     || stopping && matches!(row.state, State::Cancelled | State::Waiting))
                                     || stopping && row.kind.parent() == Some(id) && matches!(row.state, State::Waiting)
@@ -1118,8 +1256,7 @@ impl ffi::ConnectionBrowser {
                                     remove.insert(row.id);
                                 }
                             }
-                            remove_inactive(jobs, &remove);
-                            Ok(())
+                            remove
                         })
                     });
                     if let Err(error) = result {
@@ -1130,7 +1267,7 @@ impl ffi::ConnectionBrowser {
                 if conflict && !stopping {
                     object.as_mut().prompt_conflict(id);
                 }
-                object.as_mut().dispatch_transfer();
+                object.as_mut().dispatch(false);
                 let queue = &object.rust().transfers;
                 if !stopping && !cancelled && job.conflict.batch.is_some() && *object.processing() && *object.queue_ready()
                     && queue.active.is_empty() && queue.store().is_ok_and(|store| {
@@ -1159,8 +1296,21 @@ impl ffi::ConnectionBrowser {
             active.publishing = publishing;
             active.paused = paused;
         }
-        if changed {
+        if self.rust().transfers.rows_stale {
             self.publish_transfers();
+        } else if changed {
+            let processing = *self.processing();
+            let store = self.rust().transfers.store.clone();
+            let rows = store.and_then(|store| {
+                self.as_mut()
+                    .rust_mut()
+                    .transfers
+                    .refresh_active(processing, &store)
+            });
+            match rows {
+                Some((rows, groups)) => self.set_transfer_groups(rows, groups),
+                None => self.publish_transfers(),
+            }
         }
     }
 
@@ -1173,10 +1323,19 @@ impl ffi::ConnectionBrowser {
             .map(|store| store.jobs())
             .unwrap_or_default();
         self.as_mut().sync_edits(&jobs);
-        let state = self.rust();
-        let rows = state.transfers.rows(*self.processing(), jobs);
-        let running = !state.transfers.active.is_empty();
+        self.as_mut().rust_mut().transfers.rows_stale = false;
+        let processing = *self.processing();
+        let (rows, groups) = self.as_mut().rust_mut().transfers.rows(processing, jobs);
+        let running = !self.rust().transfers.active.is_empty();
         self.as_mut().set_transfers_running(running);
+        self.set_transfer_groups(rows, groups);
+    }
+
+    fn set_transfer_groups(mut self: Pin<&mut Self>, rows: QVariant, groups: [QVariant; 3]) {
+        let [queued, failed, successful] = groups;
+        self.as_mut().set_queued_transfers(queued);
+        self.as_mut().set_failed_transfers(failed);
+        self.as_mut().set_successful_transfers(successful);
         self.set_transfer_rows(rows);
     }
 }

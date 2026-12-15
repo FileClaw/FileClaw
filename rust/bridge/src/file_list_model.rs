@@ -10,10 +10,12 @@ use cxx_qt_lib::{
     ItemFlag, ItemFlags, QByteArray, QHash, QHashPair_i32_QByteArray, QList, QMap,
     QMapPair_QString_QVariant, QModelIndex, QString, QStringList, QVariant,
 };
+use fileclaw_core::name_filter::NameFilter;
 use fileclaw_core::sorting::{self, Collation, Column, Folders, NameOrder, SortKeys, SortSpec};
 
 use crate::collation::LocaleCollation;
-use crate::file_list::{Listing, lookup};
+use crate::file_list::{Kind, Listing, lookup};
+use crate::qt::ffi as qt;
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -36,6 +38,12 @@ pub mod qobject {
         include!("cxx-qt-lib/qlist.h");
         type QList_i32 = cxx_qt_lib::QList<i32>;
         type QList_QVariant = cxx_qt_lib::QList<QVariant>;
+        include!(<QtCore/QItemSelectionModel>);
+        type QItemSelectionModel;
+        include!("fileclaw_bridge/src/qt.h");
+        #[namespace = "fileclaw"]
+        #[cxx_name = "select_rows"]
+        fn select_rows_in(selection: Pin<&mut QItemSelectionModel>, rows: &QList_i32, clear: bool);
     }
 
     extern "RustQt" {
@@ -56,12 +64,22 @@ pub mod qobject {
         #[qproperty(bool, owner_names, cxx_name = "ownerNames")]
         /// Show ".." as the first row.
         #[qproperty(bool, parent_row, cxx_name = "parentRow")]
+        /// Quick Search: show only entries whose names match. Empty shows every entry.
+        #[qproperty(QString, filter_text, cxx_name = "filterText")]
+        #[qproperty(bool, filter_case_sensitive, cxx_name = "filterCaseSensitive")]
+        /// True while a Quick Search filter is set.
+        #[qproperty(bool, filtering)]
         /// Rows shown, including "..".
         #[qproperty(i32, count)]
         /// True while a newer order is being computed in the background.
         #[qproperty(bool, sorting)]
         /// Changes when different rows are shown, but not when the same rows are reordered.
         #[qproperty(i32, rows_version, cxx_name = "rowsVersion")]
+        /// The Filetype column's words for a folder, a link, a file and an unknown
+        /// extension ("%1-file"), when it shows the desktop's type descriptions. Set, large
+        /// listings work out the column on the sort thread instead of asking with
+        /// `typesNeeded`.
+        #[qproperty(QStringList, type_labels, cxx_name = "typeLabels")]
         type FileListModel = super::FileListModelRust;
     }
 
@@ -103,7 +121,7 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "listingEntry"]
         fn listing_entry(self: &FileListModel, index: i32) -> QVariant;
-        /// Entries in the listing, without "..".
+        /// Entries in the listing, without "..", whether or not the filter shows them.
         #[qinvokable]
         #[cxx_name = "listingCount"]
         fn listing_count(self: &FileListModel) -> i32;
@@ -120,9 +138,23 @@ pub mod qobject {
         #[cxx_name = "hasName"]
         fn has_name(self: &FileListModel, name: &QString) -> bool;
         /// Files, folders and the files' total bytes (a decimal string) for `rows`, or for
-        /// every entry when `rows` is empty.
+        /// every entry the filter shows when `rows` is empty.
         #[qinvokable]
         fn summary(self: &FileListModel, rows: &QList_i32) -> QVariant;
+        /// Select whole `rows` in `selection` with one change, after clearing it when
+        /// `clear` is true.
+        ///
+        /// # Safety
+        ///
+        /// `selection` is null or a live selection model, as QML passes it.
+        #[qinvokable]
+        #[cxx_name = "selectRows"]
+        unsafe fn select_rows(
+            self: &FileListModel,
+            selection: *mut QItemSelectionModel,
+            rows: &QList_i32,
+            clear: bool,
+        );
         /// The name, kind and link flag of every entry in listing order, for `set_types`.
         #[qinvokable]
         #[cxx_name = "typeInputs"]
@@ -151,7 +183,60 @@ struct Job {
     keys: Arc<SortKeys>,
     collation: Arc<LocaleCollation>,
     spec: SortSpec,
+    /// The labels for working out the Filetype column here, when the sort needs it.
+    type_labels: Option<TypeLabels>,
     thread: CxxQtThread<qobject::FileListModel>,
+}
+
+/// The Filetype column's own words, as FileList.qml's `typeName` uses them.
+struct TypeLabels {
+    folder: String,
+    link: String,
+    file: String,
+    /// "%1-file", for an extension the desktop doesn't describe.
+    unknown: String,
+}
+
+impl TypeLabels {
+    fn from_list(labels: &QStringList) -> Option<Self> {
+        let labels: Vec<String> = labels.iter().map(|text| text.to_string()).collect();
+        let [folder, link, file, unknown] = <[String; 4]>::try_from(labels).ok()?;
+        Some(Self {
+            folder,
+            link,
+            file,
+            unknown,
+        })
+    }
+
+    /// The Filetype text of every entry of `listing`, the same as `typeName` in FileList.qml
+    /// with the desktop's descriptions.
+    fn texts(&self, listing: &Listing) -> Vec<String> {
+        (0..listing.len())
+            .map(|index| {
+                let name = &listing.sort_rows[index].name;
+                let kind = listing.kinds[index];
+                if kind == Kind::Folder || listing.links_to_directories[index] {
+                    return self.folder.clone();
+                }
+                let described =
+                    QList::<QString>::from(&qt::file_type_details(&QString::from(name)))
+                        .get(3)
+                        .map(|text| text.to_string())
+                        .unwrap_or_default();
+                if !described.is_empty() {
+                    return described;
+                }
+                match name.rfind('.') {
+                    Some(dot) if dot > 0 && dot + 1 < name.len() => {
+                        self.unknown.replace("%1", &name[dot + 1..].to_uppercase())
+                    }
+                    _ if kind == Kind::Link => self.link.clone(),
+                    _ => self.file.clone(),
+                }
+            })
+            .collect()
+    }
 }
 
 pub struct FileListModelRust {
@@ -163,13 +248,18 @@ pub struct FileListModelRust {
     folder_sort: i32,
     owner_names: bool,
     parent_row: bool,
+    filter_text: QString,
+    filter_case_sensitive: bool,
+    filtering: bool,
     count: i32,
     sorting: bool,
     rows_version: i32,
+    type_labels: QStringList,
     /// The rows from `set_rows`.
     supplied: Arc<Listing>,
-    /// The rows on screen and their order.
+    /// The rows on screen, all of them in sorted order, and those the filter shows.
     shown: Arc<Listing>,
+    sorted: Vec<u32>,
     order: Vec<u32>,
     /// Incremented per sort request; older results are dropped.
     generation: u64,
@@ -188,11 +278,16 @@ impl Default for FileListModelRust {
             folder_sort: 0,
             owner_names: true,
             parent_row: false,
+            filter_text: QString::default(),
+            filter_case_sensitive: false,
+            filtering: false,
             count: 0,
             sorting: false,
             rows_version: 0,
+            type_labels: QStringList::default(),
             supplied: empty.clone(),
             shown: empty,
+            sorted: Vec::new(),
             order: Vec::new(),
             generation: 0,
             worker: None,
@@ -224,11 +319,15 @@ impl cxx_qt::Initialize for qobject::FileListModel {
         self.as_mut()
             .on_owner_names_changed(|model| model.refresh())
             .release();
+        // These change which rows show, not their order.
         self.as_mut()
-            .on_parent_row_changed(|mut model| {
-                let (listing, order) = (model.rust().shown.clone(), model.rust().order.clone());
-                model.as_mut().show(listing, order);
-            })
+            .on_parent_row_changed(|model| model.reshow())
+            .release();
+        self.as_mut()
+            .on_filter_text_changed(|model| model.reshow())
+            .release();
+        self.as_mut()
+            .on_filter_case_sensitive_changed(|model| model.reshow())
             .release();
     }
 }
@@ -363,6 +462,18 @@ impl qobject::FileListModel {
             .any(|row| row.name == name)
     }
 
+    unsafe fn select_rows(
+        &self,
+        selection: *mut qobject::QItemSelectionModel,
+        rows: &QList<i32>,
+        clear: bool,
+    ) {
+        // SAFETY: QML passes a live selection model or null.
+        if let Some(selection) = unsafe { selection.as_mut() } {
+            qobject::select_rows_in(unsafe { Pin::new_unchecked(selection) }, rows, clear);
+        }
+    }
+
     fn summary(&self, rows: &QList<i32>) -> QVariant {
         let state = self.rust();
         let listing = &state.shown;
@@ -377,7 +488,7 @@ impl qobject::FileListModel {
             }
         };
         if rows.is_empty() {
-            (0..listing.len()).for_each(&mut count);
+            state.order.iter().for_each(|&index| count(index as usize));
         } else {
             rows.iter()
                 .filter_map(|&row| state.source_index(row))
@@ -445,7 +556,11 @@ impl qobject::FileListModel {
         let spec = state.spec();
         let locale = state.locale_name.to_string();
         let keys = listing.keys(&locale);
-        if keys.needs_types(&spec) {
+        // A large listing works out its Filetype column on the sort thread when it can.
+        let type_labels = (listing.len() > SYNCHRONOUS_ROWS && keys.needs_types(&spec))
+            .then(|| TypeLabels::from_list(&state.type_labels))
+            .flatten();
+        if type_labels.is_none() && keys.needs_types(&spec) {
             // The handler answers with set_types, which sorts again.
             self.as_mut().types_needed();
             if !keys.needs_types(&spec) {
@@ -466,6 +581,7 @@ impl qobject::FileListModel {
             keys,
             collation,
             spec,
+            type_labels,
             thread: self.qt_thread(),
         };
         self.as_mut().set_sorting(true);
@@ -478,6 +594,7 @@ impl qobject::FileListModel {
         if let Err(error) = worker.send(job) {
             // The worker is gone; sort here rather than show nothing.
             let job = error.0;
+            job.prepare_types();
             let order = sorting::sort(
                 &job.listing.sort_rows,
                 &job.keys,
@@ -490,7 +607,26 @@ impl qobject::FileListModel {
         }
     }
 
-    fn show(mut self: Pin<&mut Self>, listing: Arc<Listing>, order: Vec<u32>) {
+    /// Show the current rows again, after a change to ".." or the filter.
+    fn reshow(mut self: Pin<&mut Self>) {
+        let (listing, sorted) = (self.rust().shown.clone(), self.rust().sorted.clone());
+        self.as_mut().show(listing, sorted);
+    }
+
+    fn show(mut self: Pin<&mut Self>, listing: Arc<Listing>, sorted: Vec<u32>) {
+        let filter = NameFilter::new(
+            &self.rust().filter_text.to_string(),
+            self.rust().filter_case_sensitive,
+        );
+        let order = match &filter {
+            Some(filter) => sorted
+                .iter()
+                .copied()
+                .filter(|&index| filter.matches(&listing.sort_rows[index as usize].name))
+                .collect(),
+            None => sorted.clone(),
+        };
+        self.as_mut().set_filtering(filter.is_some());
         self.as_mut().begin_reset_model();
         let new_rows = !Arc::ptr_eq(&self.rust().shown, &listing);
         let mut state = self.as_mut().rust_mut();
@@ -501,6 +637,7 @@ impl qobject::FileListModel {
                 .name("file list free".into())
                 .spawn(move || drop(previous));
         }
+        state.sorted = sorted;
         state.order = order;
         let count = (state.order.len() + state.offset()) as i32;
         self.as_mut().set_count(count);
@@ -510,6 +647,19 @@ impl qobject::FileListModel {
         }
         self.as_mut().end_reset_model();
         self.ordered();
+    }
+}
+
+impl Job {
+    /// Supplies the Filetype column to the sort keys, if this sort needs it.
+    fn prepare_types(&self) {
+        if let Some(labels) = &self.type_labels
+            && self.keys.needs_types(&self.spec)
+        {
+            let types = labels.texts(&self.listing);
+            self.keys
+                .set_types(&*self.collation as &dyn Collation, &types);
+        }
     }
 }
 
@@ -523,6 +673,7 @@ fn spawn_worker() -> Sender<Job> {
                 while let Ok(newer) = receiver.try_recv() {
                     job = newer;
                 }
+                job.prepare_types();
                 let order = sorting::sort(
                     &job.listing.sort_rows,
                     &job.keys,

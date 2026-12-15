@@ -17,7 +17,31 @@ Controls.Control {
     // Each row's `icon` beside its name; off for lists of plain categories.
     property bool showIcons: true
     readonly property bool selectionVisible: visibleRows.some(item => item.row.id === selectedId)
-    readonly property var visibleRows: {
+    // IDs of the rows a search matched, or null to show every row. Their ancestors stay
+    // in view for context, and folding is ignored while the filter is set.
+    property var filterIds: null
+    // Shown in place of the rows when the filter matches none.
+    property string emptyText: qsTr("No matches")
+    readonly property bool filtering: filterIds !== null
+    readonly property var visibleRows: filtering ? filteredRows() : foldedRows()
+
+    function filteredRows() {
+        const matched = new Set(filterIds);
+        const keep = rows.map(row => matched.has(row.id));
+        // Walking back from a kept row, the next shallower row is its parent.
+        let needed = -1;
+        for (let i = rows.length - 1; i >= 0; --i) {
+            if (keep[i]) needed = rows[i].depth;
+            else if (rows[i].depth < needed) {
+                keep[i] = true;
+                needed = rows[i].depth;
+            }
+        }
+        const kept = rows.filter((row, i) => keep[i]);
+        return kept.map((row, i) => ({row, branch: i + 1 < kept.length && kept[i + 1].depth > row.depth, folded: false}));
+    }
+
+    function foldedRows() {
         const result = [];
         const hidden = new Set(collapsed);
         let skipDepth = -1;
@@ -50,13 +74,14 @@ Controls.Control {
     }
 
     function toggle(item) {
-        if (!item.branch) return;
+        if (!item.branch || filtering) return;
         collapsed = item.folded ? collapsed.filter(id => id !== item.row.id) : collapsed.concat(item.row.id);
         list.currentIndex = visibleRows.findIndex(node => node.row.id === item.row.id);
     }
 
     onSelectedIdChanged: Qt.callLater(reveal, selectedId)
     onRowsChanged: Qt.callLater(reveal, selectedId)
+    onFilterIdsChanged: Qt.callLater(reveal, selectedId)
     Layout.fillHeight: true
     Layout.fillWidth: true
     padding: 4
@@ -74,6 +99,15 @@ Controls.Control {
         Accessible.name: tree.description
         model: tree.visibleRows
         Controls.ScrollBar.vertical: Controls.ScrollBar { id: scroll }
+        Controls.Label {
+            anchors.fill: parent
+            anchors.margins: Kirigami.Units.largeSpacing
+            visible: list.count === 0 && tree.filtering
+            text: tree.emptyText
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: Qt.alpha(tree.palette.text, 0.6)
+        }
         Keys.onReturnPressed: if (currentItem) tree.chosen(currentItem.modelData.row.id)
         Keys.onSpacePressed: if (currentItem) tree.chosen(currentItem.modelData.row.id)
         Keys.onLeftPressed: {
@@ -137,11 +171,11 @@ Controls.Control {
                     Layout.preferredWidth: 16
                     Layout.preferredHeight: 20
                     source: node.modelData.folded ? "arrow-right" : "arrow-down"
-                    opacity: node.modelData.branch ? 1 : 0
+                    opacity: node.modelData.branch && !tree.filtering ? 1 : 0
                     selected: node.highlighted
                     MouseArea {
                         anchors.fill: parent
-                        enabled: node.modelData.branch
+                        enabled: node.modelData.branch && !tree.filtering
                         onClicked: tree.toggle(node.modelData)
                     }
                 }

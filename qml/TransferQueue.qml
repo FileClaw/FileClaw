@@ -8,6 +8,12 @@ import "SizeFormat.js" as SizeFormat
 
 ColumnLayout {
     id: queue
+    // The row menu is built when first opened, which keeps it out of startup.
+    property var jobMenu: null
+    function contextMenu() {
+        if (!jobMenu) jobMenu = jobMenuComponent.createObject(list);
+        return jobMenu;
+    }
     readonly property alias listZoom: zoom
     property alias zoomLevel: zoom.level
 
@@ -63,8 +69,22 @@ ColumnLayout {
     property string logText
     readonly property bool logShown: showLogTab && tabs.currentIndex === 3
     onShowLogTabChanged: if (!showLogTab && tabs.currentIndex === 3) tabs.currentIndex = 0
-    readonly property var jobs: Array.from(bridge.transferRows || [])
-    readonly property int waiting: jobs.filter(row => row.category === "queued").length
+    // The rows of each tab. The bridge sends one list per tab, so a progress update converts
+    // only the rows of the tab shown, and each binding reads only the list it needs.
+    readonly property bool grouped: bridge.queuedTransfers !== undefined
+    readonly property var ungrouped: {
+        const groups = { queued: [], failed: [], successful: [] };
+        if (!grouped)
+            for (const row of Array.from(bridge.transferRows || [])) groups[row.category]?.push(row);
+        return groups;
+    }
+    function rowsIn(category) {
+        if (!grouped) return ungrouped[category];
+        // The lists are set one after another, so one can still be missing.
+        return (category === "queued" ? bridge.queuedTransfers
+              : category === "failed" ? bridge.failedTransfers : bridge.successfulTransfers) || [];
+    }
+    readonly property int waiting: rowsIn("queued").length
     readonly property string summary: waiting ? qsTr("Queue: %1").arg(waiting) : qsTr("Queue: empty")
     readonly property var headings: [qsTr("Server/Local file"), qsTr("Direction"), qsTr("Remote file"),
                                      qsTr("Size"), qsTr("Priority"), qsTr("Status")]
@@ -127,7 +147,10 @@ ColumnLayout {
     spacing: 0
 
     Timer {
-        interval: 250
+        // Each refresh costs time in proportion to the queue, so very long queues refresh less
+        // often: 250 ms up to 5,000 waiting jobs, then up to once a second at 20,000.
+        // Transfers start as soon as a slot frees up either way; only the rows wait.
+        interval: Math.max(250, Math.min(1000, Math.round(queue.waiting / 20)))
         repeat: true
         running: queue.bridge.transfersRunning
         onTriggered: queue.bridge.sample_transfer_progress()
@@ -207,8 +230,9 @@ ColumnLayout {
             Accessible.name: tabs.currentItem ? tabs.currentItem.text : qsTr("Transfer queue")
             readonly property var visibleJobs: {
                 const category = ["queued", "failed", "successful"][Math.min(tabs.currentIndex, 2)];
-                const rows = queue.jobs.filter(row => row.category === category);
                 const column = queue.sortColumn;
+                // One copy: indexing the bridge's list directly re-reads it for every row.
+                const rows = Array.from(queue.rowsIn(category));
                 if (column < 0) return rows;
                 const direction = queue.ascending ? 1 : -1;
                 return rows.sort((a, b) => {
@@ -230,6 +254,13 @@ ColumnLayout {
             Controls.ScrollBar.vertical: Controls.ScrollBar {}
 
             property var selectedIds: []
+            // The same IDs as an object's keys, for quick lookups: rows check it on every progress
+            // update. QML's Set and Map search linearly, so they are slow for large selections.
+            readonly property var selectedSet: {
+                const set = Object.create(null);
+                for (const id of selectedIds) set[id] = true;
+                return set;
+            }
             property int anchorIndex: -1
             function select(index, modifiers) {
                 currentIndex = index;
@@ -243,7 +274,7 @@ ColumnLayout {
                 } else {
                     anchorIndex = index;
                     selectedIds = !(modifiers & Qt.ControlModifier) ? [id]
-                        : selectedIds.includes(id) ? selectedIds.filter(item => item !== id) : selectedIds.concat(id);
+                        : selectedSet[id] === true ? selectedIds.filter(item => item !== id) : selectedIds.concat(id);
                 }
                 forceActiveFocus();
             }
@@ -253,7 +284,7 @@ ColumnLayout {
                 readonly property var modelData: list.visibleJobs[index] || list.emptyJob
                 width: list.contentWidth
                 height: contents.implicitHeight
-                color: list.selectedIds.includes(modelData.id) && (list.activeFocus || jobMenu.visible)
+                color: list.selectedSet[modelData.id] === true && (list.activeFocus || (queue.jobMenu?.visible ?? false))
                     ? Qt.alpha(Kirigami.Theme.highlightColor, 0.3) : "transparent"
                 Column {
                     id: contents
@@ -301,17 +332,18 @@ ColumnLayout {
                 onTapped: point => {
                     const pos = point.position;
                     const index = list.indexAt(pos.x + list.contentX, pos.y + list.contentY);
-                    if (list.selectedIds.includes(list.visibleJobs[index]?.id)) list.currentIndex = index;
+                    if (list.selectedSet[list.visibleJobs[index]?.id] === true) list.currentIndex = index;
                     else list.select(index, Qt.NoModifier);
                     list.forceActiveFocus();
                     list.showActions(pos);
                 }
             }
             function showActions(pos) {
+                const jobMenu = queue.contextMenu();
                 jobMenu.entry = visibleJobs[currentIndex] || emptyJob;
                 jobMenu.rows = visibleJobs.slice();
-                jobMenu.selection = selectedIds.includes(jobMenu.entry.id)
-                    ? visibleJobs.filter(row => selectedIds.includes(row.id))
+                jobMenu.selection = selectedSet[jobMenu.entry.id] === true
+                    ? visibleJobs.filter(row => selectedSet[row.id] === true)
                     : jobMenu.entry.id ? [jobMenu.entry] : [];
                 if (pos) jobMenu.popup(list, pos.x, pos.y);
                 else if (currentItem) jobMenu.popup(currentItem, 8, currentItem.height);
@@ -330,168 +362,171 @@ ColumnLayout {
                     event.accepted = true;
                 }
             }
-            PaneMenu {
-                id: jobMenu
-                objectName: "transferMenu"
-                delegate: Controls.MenuItem { visible: !subMenu || jobMenu.queued }
-                // Near the window edge Qt can keep the menu open for presses
-                // beyond its painted bounds. Leave both menus interactive.
-                property MouseArea outside: MouseArea {
-                    parent: jobMenu.visible ? jobMenu.Controls.Overlay.overlay : null
-                    anchors.fill: parent
-                    visible: jobMenu.visible
-                    z: Math.max(jobMenu.z, priorityMenu.z, completionMenu.z) + 1
-                    acceptedButtons: Qt.AllButtons
-                    function inside(menu, mouse) {
-                        if (!menu.visible) return false;
-                        const pos = mapToItem(menu.background, mouse.x, mouse.y);
-                        return pos.x >= 0 && pos.y >= 0
-                            && pos.x < menu.background.width && pos.y < menu.background.height;
-                    }
-                    onPressed: mouse => {
-                        if (inside(jobMenu, mouse) || inside(priorityMenu, mouse) || inside(completionMenu, mouse)) {
-                            mouse.accepted = false;
-                            return;
+            Component {
+                id: jobMenuComponent
+                PaneMenu {
+                    id: jobMenu
+                    objectName: "transferMenu"
+                    delegate: Controls.MenuItem { visible: !subMenu || jobMenu.queued }
+                    // Near the window edge Qt can keep the menu open for presses
+                    // beyond its painted bounds. Leave both menus interactive.
+                    property MouseArea outside: MouseArea {
+                        parent: jobMenu.visible ? jobMenu.Controls.Overlay.overlay : null
+                        anchors.fill: parent
+                        visible: jobMenu.visible
+                        z: Math.max(jobMenu.z, priorityMenu.z, completionMenu.z) + 1
+                        acceptedButtons: Qt.AllButtons
+                        function inside(menu, mouse) {
+                            if (!menu.visible) return false;
+                            const pos = mapToItem(menu.background, mouse.x, mouse.y);
+                            return pos.x >= 0 && pos.y >= 0
+                                && pos.x < menu.background.width && pos.y < menu.background.height;
                         }
-                        jobMenu.dismiss();
-                    }
-                }
-                // Keep IDs and export data stable while progress updates or sorting move rows.
-                property var entry: list.emptyJob
-                property var rows: []
-                property var selection: []
-                readonly property bool queued: tabs.currentIndex === 0
-                readonly property bool successful: tabs.currentIndex === 2
-                readonly property var removable: rows.filter(row => row.canRemove)
-                readonly property var selectedRemovable: selection.filter(row => row.canRemove)
-                readonly property var repeatable: rows.filter(row => row.canRequeue)
-                readonly property var selectedRepeatable: selection.filter(row => row.canRequeue)
-                readonly property var prioritizable: selection.filter(row => row.canPrioritize)
-                Controls.MenuItem {
-                    visible: jobMenu.queued
-                    text: qsTr("Process Queue")
-                    checkable: true
-                    checked: !!queue.bridge.processing
-                    enabled: visible && queue.processAction.enabled
-                    onTriggered: queue.processAction.trigger()
-                }
-                Controls.MenuItem {
-                    text: jobMenu.queued ? qsTr("Stop and remove all…") : qsTr("Remove all…")
-                    enabled: queue.bridge.queueReady && (jobMenu.queued ? jobMenu.rows : jobMenu.removable).length > 0
-                    onTriggered: removal.confirm(jobMenu.queued ? jobMenu.rows : jobMenu.removable, jobMenu.queued)
-                }
-                Controls.MenuItem {
-                    visible: !jobMenu.queued
-                    text: qsTr("Reset and requeue all")
-                    enabled: visible && queue.bridge.queueReady && jobMenu.repeatable.length > 0
-                    onTriggered: queue.requeue(jobMenu.repeatable)
-                }
-                Controls.MenuSeparator {}
-                Controls.MenuItem {
-                    text: qsTr("Remove selected")
-                    enabled: queue.bridge.queueReady && jobMenu.selectedRemovable.length > 0
-                    onTriggered: removal.confirm(jobMenu.selectedRemovable, false)
-                }
-                Controls.MenuItem {
-                    visible: !jobMenu.queued
-                    text: qsTr("Reset and requeue selected files")
-                    enabled: visible && queue.bridge.queueReady && jobMenu.selectedRepeatable.length > 0
-                    onTriggered: queue.requeue(jobMenu.selectedRepeatable)
-                }
-                Controls.MenuItem {
-                    visible: jobMenu.queued
-                    readonly property var eligible: jobMenu.prioritizable.filter(row => row.conflictAction)
-                    enabled: visible && queue.bridge.queueReady && eligible.length > 0
-                    text: qsTr("Default file exists action…")
-                    onTriggered: existsDialog.choose(eligible)
-                }
-                Controls.Menu {
-                    id: priorityMenu
-                    objectName: "priorityMenu"
-                    title: qsTr("Set Priority")
-                    enabled: jobMenu.queued && jobMenu.prioritizable.length > 0
-                    Repeater {
-                        model: [qsTr("Normal"), qsTr("High")]
-                        Controls.MenuItem {
-                            required property int index
-                            required property string modelData
-                            text: modelData
-                            checkable: true
-                            checked: jobMenu.prioritizable.every(row => !!row.priority === (index === 1))
-                            onTriggered: queue.bridge.set_transfer_priorities(jobMenu.prioritizable.map(row => row.id), index === 1)
+                        onPressed: mouse => {
+                            if (inside(jobMenu, mouse) || inside(priorityMenu, mouse) || inside(completionMenu, mouse)) {
+                                mouse.accepted = false;
+                                return;
+                            }
+                            jobMenu.dismiss();
                         }
                     }
-                }
-                Controls.Menu {
-                    id: completionMenu
-                    objectName: "completionMenu"
-                    title: qsTr("Action after queue completion")
-                    Repeater {
-                        model: [qsTr("None"), qsTr("Show notification bubble"), qsTr("Request attention"),
-                                qsTr("Close %1").arg(Qt.application.name), qsTr("Run command…"),
-                                qsTr("Play sound"), qsTr("Close %1 once").arg(Qt.application.name)]
-                        Controls.MenuItem {
-                            required property int index
-                            required property string modelData
-                            text: modelData
-                            checkable: true
-                            checked: queue.completionAction === index
-                            onTriggered: {
-                                if (index === 4) commandDialog.open();
-                                else queue.completionAction = index;
+                    // Keep IDs and export data stable while progress updates or sorting move rows.
+                    property var entry: list.emptyJob
+                    property var rows: []
+                    property var selection: []
+                    readonly property bool queued: tabs.currentIndex === 0
+                    readonly property bool successful: tabs.currentIndex === 2
+                    readonly property var removable: rows.filter(row => row.canRemove)
+                    readonly property var selectedRemovable: selection.filter(row => row.canRemove)
+                    readonly property var repeatable: rows.filter(row => row.canRequeue)
+                    readonly property var selectedRepeatable: selection.filter(row => row.canRequeue)
+                    readonly property var prioritizable: selection.filter(row => row.canPrioritize)
+                    Controls.MenuItem {
+                        visible: jobMenu.queued
+                        text: qsTr("Process Queue")
+                        checkable: true
+                        checked: !!queue.bridge.processing
+                        enabled: visible && queue.processAction.enabled
+                        onTriggered: queue.processAction.trigger()
+                    }
+                    Controls.MenuItem {
+                        text: jobMenu.queued ? qsTr("Stop and remove all…") : qsTr("Remove all…")
+                        enabled: queue.bridge.queueReady && (jobMenu.queued ? jobMenu.rows : jobMenu.removable).length > 0
+                        onTriggered: removal.confirm(jobMenu.queued ? jobMenu.rows : jobMenu.removable, jobMenu.queued)
+                    }
+                    Controls.MenuItem {
+                        visible: !jobMenu.queued
+                        text: qsTr("Reset and requeue all")
+                        enabled: visible && queue.bridge.queueReady && jobMenu.repeatable.length > 0
+                        onTriggered: queue.requeue(jobMenu.repeatable)
+                    }
+                    Controls.MenuSeparator {}
+                    Controls.MenuItem {
+                        text: qsTr("Remove selected")
+                        enabled: queue.bridge.queueReady && jobMenu.selectedRemovable.length > 0
+                        onTriggered: removal.confirm(jobMenu.selectedRemovable, false)
+                    }
+                    Controls.MenuItem {
+                        visible: !jobMenu.queued
+                        text: qsTr("Reset and requeue selected files")
+                        enabled: visible && queue.bridge.queueReady && jobMenu.selectedRepeatable.length > 0
+                        onTriggered: queue.requeue(jobMenu.selectedRepeatable)
+                    }
+                    Controls.MenuItem {
+                        visible: jobMenu.queued
+                        readonly property var eligible: jobMenu.prioritizable.filter(row => row.conflictAction)
+                        enabled: visible && queue.bridge.queueReady && eligible.length > 0
+                        text: qsTr("Default file exists action…")
+                        onTriggered: existsDialog.choose(eligible)
+                    }
+                    Controls.Menu {
+                        id: priorityMenu
+                        objectName: "priorityMenu"
+                        title: qsTr("Set Priority")
+                        enabled: jobMenu.queued && jobMenu.prioritizable.length > 0
+                        Repeater {
+                            model: [qsTr("Normal"), qsTr("High")]
+                            Controls.MenuItem {
+                                required property int index
+                                required property string modelData
+                                text: modelData
+                                checkable: true
+                                checked: jobMenu.prioritizable.every(row => !!row.priority === (index === 1))
+                                onTriggered: queue.bridge.set_transfer_priorities(jobMenu.prioritizable.map(row => row.id), index === 1)
                             }
                         }
                     }
-                }
-                Controls.MenuSeparator { visible: jobMenu.successful }
-                Controls.MenuItem {
-                    visible: jobMenu.successful
-                    enabled: visible
-                    text: qsTr("Automatically remove successful transfers")
-                    checkable: true
-                    checked: queue.autoRemoveSuccessful
-                    onTriggered: queue.autoRemoveSuccessful = !queue.autoRemoveSuccessful
-                }
-                Controls.MenuItem {
-                    text: qsTr("Cancel transfer")
-                    visible: jobMenu.selection.length === 1 && jobMenu.entry.canCancel
-                    enabled: visible
-                    Accessible.ignored: !visible
-                    onTriggered: queue.bridge.cancel_transfer(jobMenu.entry.id)
-                }
-                Controls.MenuItem {
-                    text: qsTr("Resume")
-                    visible: jobMenu.selection.length === 1 && jobMenu.entry.canResume
-                    enabled: visible && queue.bridge.queueReady
-                    Accessible.ignored: !visible
-                    onTriggered: queue.bridge.resume_transfer(jobMenu.entry.id)
-                }
-                Controls.MenuItem {
-                    text: jobMenu.entry.interrupted ? qsTr("Restart…") : qsTr("Retry")
-                    visible: jobMenu.selection.length === 1 && jobMenu.entry.canRetry
-                    enabled: visible && queue.bridge.queueReady
-                    Accessible.ignored: !visible
-                    onTriggered: {
-                        if (jobMenu.entry.interrupted) {
-                            restart.ids = [jobMenu.entry.id];
-                            restart.open();
-                        } else {
-                            queue.bridge.retry_transfer(jobMenu.entry.id);
+                    Controls.Menu {
+                        id: completionMenu
+                        objectName: "completionMenu"
+                        title: qsTr("Action after queue completion")
+                        Repeater {
+                            model: [qsTr("None"), qsTr("Show notification bubble"), qsTr("Request attention"),
+                                    qsTr("Close %1").arg(Qt.application.name), qsTr("Run command…"),
+                                    qsTr("Play sound"), qsTr("Close %1 once").arg(Qt.application.name)]
+                            Controls.MenuItem {
+                                required property int index
+                                required property string modelData
+                                text: modelData
+                                checkable: true
+                                checked: queue.completionAction === index
+                                onTriggered: {
+                                    if (index === 4) commandDialog.open();
+                                    else queue.completionAction = index;
+                                }
+                            }
                         }
                     }
-                }
-                Controls.MenuItem {
-                    text: qsTr("Resolve…")
-                    visible: jobMenu.selection.length === 1 && jobMenu.entry.canResolve
-                    enabled: visible
-                    Accessible.ignored: !visible
-                    onTriggered: conflict.showFor(jobMenu.entry.id, jobMenu.entry.destination,
-                        jobMenu.entry.direction === "Upload", jobMenu.entry.canReplace, jobMenu.entry.canApplyBatch)
-                }
-                Controls.MenuItem {
-                    text: qsTr("Export…")
-                    enabled: jobMenu.rows.length > 0
-                    onTriggered: queue.exportRequested(jobMenu.rows)
+                    Controls.MenuSeparator { visible: jobMenu.successful }
+                    Controls.MenuItem {
+                        visible: jobMenu.successful
+                        enabled: visible
+                        text: qsTr("Automatically remove successful transfers")
+                        checkable: true
+                        checked: queue.autoRemoveSuccessful
+                        onTriggered: queue.autoRemoveSuccessful = !queue.autoRemoveSuccessful
+                    }
+                    Controls.MenuItem {
+                        text: qsTr("Cancel transfer")
+                        visible: jobMenu.selection.length === 1 && jobMenu.entry.canCancel
+                        enabled: visible
+                        Accessible.ignored: !visible
+                        onTriggered: queue.bridge.cancel_transfer(jobMenu.entry.id)
+                    }
+                    Controls.MenuItem {
+                        text: qsTr("Resume")
+                        visible: jobMenu.selection.length === 1 && jobMenu.entry.canResume
+                        enabled: visible && queue.bridge.queueReady
+                        Accessible.ignored: !visible
+                        onTriggered: queue.bridge.resume_transfer(jobMenu.entry.id)
+                    }
+                    Controls.MenuItem {
+                        text: jobMenu.entry.interrupted ? qsTr("Restart…") : qsTr("Retry")
+                        visible: jobMenu.selection.length === 1 && jobMenu.entry.canRetry
+                        enabled: visible && queue.bridge.queueReady
+                        Accessible.ignored: !visible
+                        onTriggered: {
+                            if (jobMenu.entry.interrupted) {
+                                restart.ids = [jobMenu.entry.id];
+                                restart.open();
+                            } else {
+                                queue.bridge.retry_transfer(jobMenu.entry.id);
+                            }
+                        }
+                    }
+                    Controls.MenuItem {
+                        text: qsTr("Resolve…")
+                        visible: jobMenu.selection.length === 1 && jobMenu.entry.canResolve
+                        enabled: visible
+                        Accessible.ignored: !visible
+                        onTriggered: conflict.showFor(jobMenu.entry.id, jobMenu.entry.destination,
+                            jobMenu.entry.direction === "Upload", jobMenu.entry.canReplace, jobMenu.entry.canApplyBatch)
+                    }
+                    Controls.MenuItem {
+                        text: qsTr("Export…")
+                        enabled: jobMenu.rows.length > 0
+                        onTriggered: queue.exportRequested(jobMenu.rows)
+                    }
                 }
             }
         }
@@ -512,7 +547,7 @@ ColumnLayout {
             Controls.TabButton {
                 required property int index
                 required property string modelData
-                readonly property int count: index > 2 ? 0 : queue.jobs.filter(row => row.category === ["queued", "failed", "successful"][index]).length
+                readonly property int count: index > 2 ? 0 : queue.rowsIn(["queued", "failed", "successful"][index]).length
                 objectName: index > 2 ? "messageLogTab" : ""
                 visible: index < 3 || queue.showLogTab
                 width: visible ? implicitWidth : 0

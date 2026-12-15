@@ -10,7 +10,7 @@ use super::{JournalEvent, TransferControl};
 
 const CHECKPOINT_BYTES: u64 = 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 pub struct Recovery {
     pub partial: Vec<u8>,
     pub offset: u64,

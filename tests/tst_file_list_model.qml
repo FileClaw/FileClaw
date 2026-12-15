@@ -31,6 +31,26 @@ Item {
     }
     SignalSpy { id: sorting; target: files.model; signalName: "sortingChanged" }
 
+    // The Filetype column worked out on the sort thread, next to the same column from QML.
+    DesktopServices { id: services }
+    LocalBrowser { id: typedLocal }
+    LocalBrowser { id: plainLocal }
+    FileList {
+        id: typed
+        width: 300; height: 200; visible: false
+        listing: typedLocal.listing; revision: typedLocal.revision
+        available: true; working: false; remote: false; canTransfer: false; atRoot: false
+        typeForFile: name => services.fileType(name)
+        desktopTypes: true
+    }
+    FileList {
+        id: plain
+        width: 300; height: 200; visible: false
+        listing: plainLocal.listing; revision: plainLocal.revision
+        available: true; working: false; remote: false; canTransfer: false; atRoot: false
+        typeForFile: name => services.fileType(name)
+    }
+
     TestCase {
         name: "FileListModel"
         when: windowShown
@@ -69,12 +89,56 @@ Item {
             compare(name(7), "d5a");
             compare(model.rowNamed("d5a"), 7);
 
+            // Quick Search filters the sorted rows without sorting them again.
+            files.openSearch();
+            const search = findChild(files, "quickSearchField");
+            search.text = "f12?.txt";
+            compare(model.count, 11);
+            compare(name(1), "f120.txt");
+            compare(name(10), "f129.txt");
+            compare(model.summary([]).files, 10);
+            compare(model.listingCount(), fileCount + folderCount + 1);
+            files.closeSearch();
+            compare(model.count, fileCount + folderCount + 2);
+
             // Reversing sorts the same rows again without changing rowsVersion.
             const same = model.rowsVersion;
             files.ascending = false;
             tryVerify(() => !model.sorting, 20000);
             compare(name(1), "f8999.txt");
             compare(model.rowsVersion, same);
+        }
+
+        function test_typeSortOnTheSortThread() {
+            const scratch = testFiles.scratch();
+            verify(testFiles.fill(scratch, fileCount, folderCount));
+            // Names whose type the extension alone doesn't decide, and the fallbacks.
+            for (const extra of ["CMakeLists.txt", "Makefile", "a.C", "b.c", "x.tar.gz", "noext",
+                                 "trail.", "song.qqq", "kort.ÆØÅ"])
+                verify(testFiles.write(scratch + "/" + extra, ""));
+            const names = list => {
+                const out = [];
+                for (let row = 0; row < list.model.count; ++row) out.push(list.model.entry(row).name);
+                return out;
+            };
+            const typesNeeded = Qt.createQmlObject(
+                'import QtTest; SignalSpy { signalName: "typesNeeded" }', this);
+            typesNeeded.target = typed.model;
+            typedLocal.navigate(scratch);
+            plainLocal.navigate(scratch);
+            const total = fileCount + folderCount + 10;
+            tryVerify(() => typed.model.count === total && plain.model.count === total
+                      && !typed.model.sorting && !plain.model.sorting, 20000, "both listings arrive");
+            for (const ascending of [true, false]) {
+                typed.ascending = plain.ascending = ascending;
+                typed.sortKey = plain.sortKey = 1;
+                tryVerify(() => !typed.model.sorting && !plain.model.sorting, 20000);
+                compare(names(typed), names(plain), ascending ? "ascending" : "descending");
+                typed.sortKey = plain.sortKey = 0;
+                tryVerify(() => !typed.model.sorting && !plain.model.sorting, 20000);
+            }
+            compare(typesNeeded.count, 0, "the sort thread worked out the types itself");
+            typesNeeded.destroy();
         }
     }
 }

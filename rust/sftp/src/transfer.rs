@@ -29,7 +29,7 @@ pub enum DestinationPolicy {
     Replace,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub enum TransferPaths {
     Upload {
         #[serde(with = "local_bytes")]

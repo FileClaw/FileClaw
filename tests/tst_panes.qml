@@ -215,7 +215,7 @@ Item {
         }
         function test_queueMenuEdges() {
             for (const y of [10, 100, 35]) {
-                const menu = findChild(queue, y === 10 ? "columnsMenu" : "transferMenu");
+                const menu = y === 10 ? findChild(queue, "columnsMenu") : queue.contextMenu();
                 for (const edge of ["left", "right", "top", "bottom"]) {
                     mouseClick(queue, 200, y, Qt.RightButton);
                     tryCompare(menu, "opened", true);
@@ -232,7 +232,7 @@ Item {
             }
         }
         function test_dismissQueue() {
-            const menu = findChild(queue, "transferMenu");
+            const menu = queue.contextMenu();
             for (const y of [35, 100, 35]) {
                 mouseClick(queue, 50, y, Qt.RightButton);
                 tryCompare(menu, "opened", true);
@@ -345,7 +345,7 @@ Item {
 
         function test_viewEditMenu() {
             const menuItem = text => {
-                const menu = findChild(sorter, "fileMenu");
+                const menu = sorter.contextMenu();
                 for (let i = 0; i < menu.count; ++i) if (menu.itemAt(i).text === text) return menu.itemAt(i);
                 return null;
             };
@@ -360,6 +360,51 @@ Item {
             edit.action.trigger();
             compare(edited.count, 1);
             compare(edited.signalArguments[0][0].length, 2);
+        }
+
+        // A shift-click over hundreds of rows changes the selection once, not once per row.
+        function test_shiftSelectsRangeAtOnce() {
+            files.rows = Array.from({ length: 900 }, (_, i) => ({ entryId: String(i), name: "dir" + i,
+                kind: "Folder", bytes: "", modified: String(i), permissions: "", owner: "" }));
+            const changes = createTemporaryObject(spy, this, { target: files, signalName: "selectedChanged" });
+            files.selectRow(10, Qt.NoModifier);
+            compare(files.selected.length, 1);
+            changes.clear();
+            files.selectRow(609, Qt.ShiftModifier);
+            compare(changes.count, 1);
+            compare(files.selected.length, 600);
+            compare(files.selected.map(row => row.entryId),
+                    files.orderedEntries().slice(10, 610).map(row => row.entryId));
+            // Shift from the same anchor replaces the range; Ctrl+Shift adds to it.
+            files.selectRow(5, Qt.ShiftModifier);
+            compare(files.selected.length, 6);
+            files.selectRow(800, Qt.ShiftModifier | Qt.ControlModifier);
+            compare(files.selected.length, 796);
+            changes.clear();
+            files.restoreSelection(Array.from({ length: 300 }, (_, i) => String(i * 3)));
+            compare(changes.count, 2); // cleared, then selected
+            compare(files.selected.length, 300);
+            files.rows = [];
+        }
+        Component { id: spy; SignalSpy {} }
+
+        function test_selectAllSkipsParentRow() {
+            files.rows = Array.from({ length: 900 }, (_, i) => ({ entryId: String(i), name: "dir" + i,
+                kind: "Folder", bytes: "", modified: String(i), permissions: "", owner: "" }));
+            const changes = createTemporaryObject(spy, this, { target: files, signalName: "selectedChanged" });
+            const table = findChild(files, "columnHeader").view;
+            files.selectRow(5, Qt.NoModifier);
+            table.forceActiveFocus();
+            changes.clear();
+            keySequence(StandardKey.SelectAll);
+            compare(changes.count, 1);
+            // Every entry, without the ".." row.
+            compare(files.selected.length, 900);
+            verify(!files.selectedRows.includes(0));
+            // Shift extends from the first entry afterwards.
+            files.selectRow(3, Qt.ShiftModifier);
+            compare(files.selected.length, 3);
+            files.rows = [];
         }
 
         function test_linkSorting() {
@@ -500,7 +545,7 @@ Item {
         SignalSpy { id: created; target: files; signalName: "createDirectory" }
         function test_newFolder() {
             const table = findChild(files, "columnHeader").view;
-            const menu = findChild(files, "fileMenu");
+            const menu = files.contextMenu();
             for (const cancel of [true, false]) {
                 mouseClick(table, 80, 85, Qt.RightButton);
                 tryCompare(menu, "opened", true);
@@ -578,7 +623,7 @@ Item {
         }
         function test_renameActions() {
             const table = findChild(files, "columnHeader").view;
-            const menu = findChild(files, "fileMenu");
+            const menu = files.contextMenu();
             files.columnLayout = JSON.stringify({order: [1, 0, 2, 3, 4, 5], widths: [200, 90, 100, 100, 100, 100]});
             files.rows = [{entryId: "doc", name: "Report.txt", bytes: "1", kind: "File",
                            modified: "", permissions: "", owner: ""}];
@@ -737,7 +782,7 @@ Item {
             fail("Missing queue action " + text);
         }
         function test_queueTabs() {
-            const menu = findChild(queue, "transferMenu");
+            const menu = queue.contextMenu();
             const tabs = findChild(queue, "queueTabs");
             const original = backend.transferRows;
             for (const [index, category] of ["queued", "failed", "successful"].entries()) {
@@ -779,7 +824,7 @@ Item {
             backend.transferRows = original;
         }
         function test_queue() {
-            const menu = findChild(queue, "transferMenu");
+            const menu = queue.contextMenu();
             mouseClick(queue, 50, 35, Qt.RightButton);
             tryCompare(menu, "opened", true);
             waitForRendering(menu.contentItem);

@@ -3,8 +3,11 @@
 // Thin calls into Qt that cxx-qt-lib has no Rust version of. The rules that
 // use them live in Rust.
 
+#include <algorithm>
+
 #include <QtCore/QCoreApplication>
 #include <QtCore/QDir>
+#include <QtCore/QItemSelectionModel>
 #include <QtCore/QLocale>
 #include <QtCore/QMimeDatabase>
 #include <QtCore/QSettings>
@@ -16,6 +19,7 @@
 #include <QtGui/QIcon>
 #include <QtGui/QWindow>
 #include <QtWidgets/QApplication>
+#include <QtGui/QAbstractFileIconProvider>
 #include <QtGui/QFileSystemModel>
 
 namespace fileclaw {
@@ -65,6 +69,31 @@ inline QStringList
 icon_theme_search_paths()
 {
     return QIcon::themeSearchPaths();
+}
+
+// Selects whole `rows` with one selection change, joining consecutive rows into one
+// range. Selecting row by row from QML costs quadratic time in Qt's range merging:
+// seconds for a few thousand rows.
+inline void
+select_rows(QItemSelectionModel& selection, const QList<int>& rows, bool clear)
+{
+    const QAbstractItemModel* model = selection.model();
+    if (!model)
+        return;
+    QList<int> sorted = rows;
+    std::sort(sorted.begin(), sorted.end());
+    const int count = model->rowCount();
+    const int last_column = std::max(0, model->columnCount() - 1);
+    QItemSelection ranges;
+    for (qsizetype i = 0; i < sorted.size();) {
+        const int first = sorted[i];
+        int last = first;
+        while (++i < sorted.size() && sorted[i] <= last + 1)
+            last = std::max(last, sorted[i]);
+        if (first >= 0 && last < count)
+            ranges.append(QItemSelectionRange(model->index(first, 0), model->index(last, last_column)));
+    }
+    selection.select(ranges, clear ? QItemSelectionModel::ClearAndSelect : QItemSelectionModel::Select);
 }
 
 inline void
@@ -118,11 +147,31 @@ install_translation(const QString& code)
     return false;
 }
 
-// Folders only, with or without hidden ones.
+// Icons and type descriptions for a file-system model whose view shows neither. Qt's
+// default looks up the MIME type of every entry, on the GUI thread too: about 200 ms when
+// a folder holds 20,000 files, though the folder tree shows only folders. The type must
+// not be empty: Qt then leaves the entries out.
+class NoFileDetails : public QAbstractFileIconProvider
+{
+public:
+    QIcon icon(IconType) const override { return {}; }
+    QIcon icon(const QFileInfo&) const override { return {}; }
+    QString type(const QFileInfo& info) const override
+    {
+        return info.isDir() ? QStringLiteral("Folder") : QStringLiteral("File");
+    }
+};
+
+// Folders only, with or without hidden ones, and without the icons and file types that
+// the folder tree doesn't show.
 template<typename Model>
 void
 show_hidden_folders(Model& model, bool show)
 {
+    static NoFileDetails provider;
+    if (model.iconProvider() != &provider) {
+        model.setIconProvider(&provider);
+    }
     QDir::Filters filters = QDir::Dirs | QDir::AllDirs | QDir::NoDotAndDotDot;
     if (show) {
         filters |= QDir::Hidden;

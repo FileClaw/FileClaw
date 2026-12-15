@@ -178,29 +178,45 @@ Kirigami.ApplicationWindow {
         onRemoteHiddenChanged: Qt.callLater(window.syncHidden)
     }
 
-    DesktopPreferences {
+    // Settings is built when first opened: creating it takes about a third of startup.
+    QtObject {
         id: desktopPreferences
-        parent: Controls.Overlay.overlay
-        preferences: desktopSettings
-        transfers: queueOwner
-        keyBrowser: window.browser
-        hostKeys: visible && page === "sftp" ? window.browser.review_host_keys(window.trustDirectory) : null
-        onCopyFingerprint: fingerprint => window.desktopServices.copyText(fingerprint)
-        diagnosticsAvailable: browser.diagnosticLog.length > 0
-        trayAvailable: window.trayIcon.available
-        fileEditor: window.fileEditor
-        languages: window.desktopServices.languages()
-        onForgetPasswords: {
-            const forgotten = window.browser.forget_saved_passwords();
-            if (forgotten > 0) {
-                window.removeSavedPasswords();
-                window.showPassiveNotification(qsTr("Removed saved passwords for %n site(s).", "", forgotten));
-            }
+        readonly property bool visible: preferencesLoader.item?.visible ?? false
+        function showPage(key) {
+            preferencesLoader.active = true;
+            preferencesLoader.item.showPage(key);
         }
-        onCopyDiagnostics: window.copyDiagnostics()
-        onPreferencesCommitted: window.applyConnectionPreferences()
-        proxyPassword: window.proxyPassword
-        onProxyPasswordEdited: password => window.storeProxyPassword(password)
+    }
+    Loader {
+        id: preferencesLoader
+        active: false
+        sourceComponent: preferencesComponent
+    }
+    Component {
+        id: preferencesComponent
+        DesktopPreferences {
+            parent: Controls.Overlay.overlay
+            preferences: desktopSettings
+            transfers: queueOwner
+            keyBrowser: window.browser
+            hostKeys: visible && page === "sftp" ? window.browser.review_host_keys(window.trustDirectory) : null
+            onCopyFingerprint: fingerprint => window.desktopServices.copyText(fingerprint)
+            diagnosticsAvailable: browser.diagnosticLog.length > 0
+            trayAvailable: window.trayIcon.available
+            fileEditor: window.fileEditor
+            languages: window.desktopServices.languages()
+            onForgetPasswords: {
+                const forgotten = window.browser.forget_saved_passwords();
+                if (forgotten > 0) {
+                    window.removeSavedPasswords();
+                    window.showPassiveNotification(qsTr("Removed saved passwords for %n site(s).", "", forgotten));
+                }
+            }
+            onCopyDiagnostics: window.copyDiagnostics()
+            onPreferencesCommitted: window.applyConnectionPreferences()
+            proxyPassword: window.proxyPassword
+            onProxyPasswordEdited: password => window.storeProxyPassword(password)
+        }
     }
 
     // The proxy password is read from the desktop's password storage once at startup.
@@ -255,7 +271,9 @@ Kirigami.ApplicationWindow {
     function syncDebugMenu() {
         const bar = window.menuBar;
         let index = -1;
-        for (let i = 0; i < bar.count; ++i) if (bar.menuAt(i) === debugMenu) index = i;
+        for (let i = 0; i < bar.count; ++i) if (debugMenu && bar.menuAt(i) === debugMenu) index = i;
+        // Built the first time it is shown, since most people never turn it on.
+        if (desktopSettings.debugMenu && !debugMenu) debugMenu = debugMenuComponent.createObject(window);
         if (desktopSettings.debugMenu && index < 0) bar.insertMenu(bar.count - 1, debugMenu);
         else if (!desktopSettings.debugMenu && index >= 0) bar.takeMenu(index);
     }
@@ -266,64 +284,67 @@ Kirigami.ApplicationWindow {
     function folderOf(path) {
         return "file://" + path.replace(/\/[^/]*$/, "");
     }
-    Controls.Menu {
-        id: debugMenu
-        objectName: "debugMenu"
-        title: qsTr("Debug")
+    property Controls.Menu debugMenu: null
+    Component {
+        id: debugMenuComponent
         Controls.Menu {
-            title: qsTr("Debug information in message log")
-            Repeater {
-                model: window.debugLevels
-                Controls.MenuItem {
-                    required property string modelData
-                    required property int index
-                    text: modelData
-                    checkable: true
-                    checked: desktopSettings.debugLevel === index
-                    onTriggered: {
-                        desktopSettings.debugLevel = index;
-                        window.applyDebugOptions();
+            objectName: "debugMenu"
+            title: qsTr("Debug")
+            Controls.Menu {
+                title: qsTr("Debug information in message log")
+                Repeater {
+                    model: window.debugLevels
+                    Controls.MenuItem {
+                        required property string modelData
+                        required property int index
+                        text: modelData
+                        checkable: true
+                        checked: desktopSettings.debugLevel === index
+                        onTriggered: {
+                            desktopSettings.debugLevel = index;
+                            window.applyDebugOptions();
+                        }
                     }
                 }
             }
-        }
-        Controls.MenuItem {
-            text: qsTr("Show raw directory listing")
-            checkable: true
-            checked: desktopSettings.rawListing
-            onTriggered: {
-                desktopSettings.rawListing = checked;
-                window.applyDebugOptions();
+            Controls.MenuItem {
+                text: qsTr("Show raw directory listing")
+                checkable: true
+                checked: desktopSettings.rawListing
+                onTriggered: {
+                    desktopSettings.rawListing = checked;
+                    window.applyDebugOptions();
+                }
             }
-        }
-        Controls.MenuSeparator {}
-        Controls.MenuItem {
-            text: qsTr("Copy message log")
-            icon.name: "edit-copy"
-            enabled: browser.messageLog.length > 0
-            onTriggered: {
-                desktopServices.copyText(browser.messageLog);
-                showPassiveNotification(qsTr("Message log copied"));
+            Controls.MenuSeparator {}
+            Controls.MenuItem {
+                text: qsTr("Copy message log")
+                icon.name: "edit-copy"
+                enabled: browser.messageLog.length > 0
+                onTriggered: {
+                    desktopServices.copyText(browser.messageLog);
+                    showPassiveNotification(qsTr("Message log copied"));
+                }
             }
-        }
-        Controls.MenuItem {
-            text: qsTr("Clear message log")
-            icon.name: "edit-clear-history"
-            enabled: browser.messageLog.length > 0
-            onTriggered: browser.clear_message_log()
-        }
-        Controls.MenuSeparator {}
-        Controls.MenuItem {
-            text: qsTr("Open settings folder")
-            icon.name: "folder-open"
-            enabled: siteFile.length > 0
-            onTriggered: Qt.openUrlExternally(window.folderOf(siteFile))
-        }
-        Controls.MenuItem {
-            text: qsTr("Open transfer queue folder")
-            icon.name: "folder-open"
-            enabled: queueDirectory.length > 0
-            onTriggered: Qt.openUrlExternally(window.folderOf(queueDirectory + "/"))
+            Controls.MenuItem {
+                text: qsTr("Clear message log")
+                icon.name: "edit-clear-history"
+                enabled: browser.messageLog.length > 0
+                onTriggered: browser.clear_message_log()
+            }
+            Controls.MenuSeparator {}
+            Controls.MenuItem {
+                text: qsTr("Open settings folder")
+                icon.name: "folder-open"
+                enabled: siteFile.length > 0
+                onTriggered: Qt.openUrlExternally(window.folderOf(siteFile))
+            }
+            Controls.MenuItem {
+                text: qsTr("Open transfer queue folder")
+                icon.name: "folder-open"
+                enabled: queueDirectory.length > 0
+                onTriggered: Qt.openUrlExternally(window.folderOf(queueDirectory + "/"))
+            }
         }
     }
 
@@ -718,7 +739,7 @@ Kirigami.ApplicationWindow {
                 remoteFiles.restoreSelection(tab.remoteSelection);
             });
         }
-        siteManager.entryId = tab.profile;
+        siteManager.select(tab.profile);
     }
 
     readonly property bool tabsReady: actionsReady && !startupTarget && (!browser.busy || browser.connected)
@@ -894,16 +915,43 @@ Kirigami.ApplicationWindow {
         onAccepted: window.selectQuickKey(selectedFile)
     }
 
-    SiteManager {
+    // Site Manager is built when first used; the window needs only its site list before then.
+    QtObject {
         id: siteManager
-        privateKeyFiles: window.privateKeyFiles
-        transfers: queueOwner
-        currentLocalPath: local.treePath
-        parent: Controls.Overlay.overlay
-        bridge: browser
-        trustDirectory: window.trustDirectory
-        connectSite: id => window.connectSite(id)
-        savePasswords: desktopSettings.savePasswords
+        readonly property var entries: Array.from(browser.siteRows || [])
+        readonly property bool visible: siteManagerLoader.item?.visible ?? false
+        // The site to select when Site Manager is next built.
+        property string pendingEntry: ""
+        function load() {
+            siteManagerLoader.active = true;
+            return siteManagerLoader.item;
+        }
+        function select(id) {
+            if (siteManagerLoader.item) siteManagerLoader.item.entryId = id;
+            else pendingEntry = id;
+        }
+        function open() { load().open(); }
+        function copyConnection() { load().copyConnection(); }
+        function importSites() { load().importSites(); }
+    }
+    Loader {
+        id: siteManagerLoader
+        active: false
+        sourceComponent: siteManagerComponent
+        onLoaded: item.entryId = siteManager.pendingEntry
+    }
+    Component {
+        id: siteManagerComponent
+        SiteManager {
+            privateKeyFiles: window.privateKeyFiles
+            transfers: queueOwner
+            currentLocalPath: local.treePath
+            parent: Controls.Overlay.overlay
+            bridge: browser
+            trustDirectory: window.trustDirectory
+            connectSite: id => window.connectSite(id)
+            savePasswords: desktopSettings.savePasswords
+        }
     }
 
     readonly property bool actionsReady: !exiting && !exitDialog.visible && !editsExitDialog.visible && !alreadyConnectedDialog.visible && !clearPrivateData.visible && !hostDialog.visible && !secretDialog.visible
@@ -1013,6 +1061,22 @@ Kirigami.ApplicationWindow {
         checkable: true
         checked: desktopSettings.showQuick
         onTriggered: desktopSettings.showQuick = checked
+    }
+    // The file list the user worked in last; Ctrl+F searches it.
+    property Item lastFileList: localFiles
+    // Ctrl+F opens that list's Quick Search bar, or moves to it. Pressed in the bar, it closes it.
+    Controls.Action {
+        id: quickSearchAction
+        text: qsTr("Quick Search")
+        icon.name: ""
+        shortcut: StandardKey.Find
+        enabled: window.actionsReady
+        onTriggered: {
+            const list = remoteFiles.listFocused || remoteFiles.searchFocused ? remoteFiles
+                : localFiles.listFocused || localFiles.searchFocused ? localFiles : window.lastFileList;
+            if (list.searchFocused) list.closeSearch();
+            else list.openSearch();
+        }
     }
     Controls.Action {
         id: localHiddenAction
@@ -1227,6 +1291,7 @@ Kirigami.ApplicationWindow {
             Controls.MenuItem { action: showRemoteTreeAction }
             Controls.MenuItem { action: showQueueAction }
             Controls.MenuSeparator {}
+            Controls.MenuItem { action: quickSearchAction }
             Controls.MenuItem { action: localHiddenAction }
             Controls.MenuItem { action: remoteHiddenAction }
             Controls.MenuItem { action: refreshAction }
@@ -1410,7 +1475,7 @@ Kirigami.ApplicationWindow {
                 tab.net.forget_reconnect();
                 if (sites || !(tab.net.connected || tab.net.busy)) tab.profile = "";
             }
-            siteManager.entryId = "";
+            siteManager.select("");
         }
         if (sites) {
             if (browser.clear_sites() >= 0) window.removeSavedPasswords();
@@ -2096,6 +2161,8 @@ Kirigami.ApplicationWindow {
 
                                 FileList {
                                     id: localFiles
+                                    onListFocusedChanged: if (listFocused) window.lastFileList = localFiles
+                                    onSearchFocusedChanged: if (searchFocused) window.lastFileList = localFiles
                                     Controls.SplitView.minimumHeight: 128
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true
@@ -2108,6 +2175,7 @@ Kirigami.ApplicationWindow {
                                     dateFormat: window.dateFormat
                                     iconForFile: name => window.desktopServices.fileIcon(name)
                                     typeForFile: name => window.desktopServices.fileType(name)
+                                    desktopTypes: true
                                     folderSort: desktopSettings.folderSort
                                     nameSort: desktopSettings.nameSort
                                     Controls.SplitView.fillHeight: true
@@ -2249,6 +2317,8 @@ Kirigami.ApplicationWindow {
 
                                 FileList {
                                     id: remoteFiles
+                                    onListFocusedChanged: if (listFocused) window.lastFileList = remoteFiles
+                                    onSearchFocusedChanged: if (searchFocused) window.lastFileList = remoteFiles
                                     Controls.SplitView.minimumHeight: 128
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true
@@ -2262,6 +2332,7 @@ Kirigami.ApplicationWindow {
                                     dateFormat: window.dateFormat
                                     iconForFile: name => window.desktopServices.fileIcon(name)
                                     typeForFile: name => window.desktopServices.fileType(name)
+                                    desktopTypes: true
                                     folderSort: desktopSettings.folderSort
                                     nameSort: desktopSettings.nameSort
                                     ownerNames: desktopSettings.ownerNames

@@ -86,6 +86,11 @@ mod ffi {
         #[qproperty(QVariant, tree_rows, cxx_name = "treeRows")]
         #[qproperty(QString, revision)]
         #[qproperty(QVariant, transfer_rows, cxx_name = "transferRows")]
+        /// `transferRows` split by category, so a view converts only the rows of the tab
+        /// it shows. One list each: QML reads lists nested in a map slowly.
+        #[qproperty(QVariant, queued_transfers, cxx_name = "queuedTransfers")]
+        #[qproperty(QVariant, failed_transfers, cxx_name = "failedTransfers")]
+        #[qproperty(QVariant, successful_transfers, cxx_name = "successfulTransfers")]
         #[qproperty(bool, queue_ready, cxx_name = "queueReady")]
         #[qproperty(QString, transfer_error, cxx_name = "transferError")]
         #[qproperty(i32, transfer_limit, cxx_name = "transferLimit")]
@@ -588,6 +593,9 @@ pub struct ConnectionBrowserRust {
     show_hidden: bool,
     transfers: transfers::Queue,
     transfer_rows: QVariant,
+    queued_transfers: QVariant,
+    failed_transfers: QVariant,
+    successful_transfers: QVariant,
     queue_ready: bool,
     transfer_error: QString,
     transfer_limit: i32,
@@ -679,6 +687,9 @@ impl Default for ConnectionBrowserRust {
             show_hidden: false,
             transfers: transfers::Queue::default(),
             transfer_rows: QVariant::default(),
+            queued_transfers: QVariant::default(),
+            failed_transfers: QVariant::default(),
+            successful_transfers: QVariant::default(),
             queue_ready: false,
             transfer_error: QString::default(),
             transfer_limit: 1,

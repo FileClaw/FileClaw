@@ -4,6 +4,7 @@ pub mod editor;
 pub mod edits;
 pub mod export;
 pub mod language;
+pub mod name_filter;
 pub mod queue;
 pub mod sites;
 pub mod sorting;

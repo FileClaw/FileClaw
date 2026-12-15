@@ -56,6 +56,54 @@ EditorDialog {
         { id: "debug", name: qsTr("Debug"), depth: 0 }
     ]
     readonly property var actionKeys: ["ask", "replace", "rename", "skip"]
+    // The page search: null when the field is empty, otherwise the IDs of the pages whose
+    // name or settings contain every word typed, in tree order.
+    // The desktop's editor for text files. Asking KDE can take about 50 ms after its list of
+    // applications changes, so the dialog asks only once the Editing page or a search needs it.
+    readonly property string textEditor: (page === "editing" || pageSearch.text.length > 0) && fileEditor
+                                         ? fileEditor.textEditor : ""
+    readonly property var matchingPages: {
+        const words = searchable(pageSearch.text).split(/\s+/).filter(word => word.length > 0);
+        if (!words.length) return null;
+        return pages.filter(entry => {
+            // The index was built before the editor's name was known.
+            const editor = entry.id === "editing" ? "\n" + searchable(textEditor) : "";
+            const text = searchable(entry.name) + "\n" + (pageIndex[entry.id] ?? "") + editor;
+            return words.every(word => text.includes(word));
+        }).map(entry => entry.id);
+    }
+    onMatchingPagesChanged: {
+        if (matchingPages?.length && !matchingPages.includes(page)) page = matchingPages[0];
+    }
+    // Case and accents do not matter: "Proxy" finds "proxy", "desactive" finds "désactivé".
+    function searchable(text) {
+        return String(text).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
+    }
+    // pageTexts() as of the dialog's opening. Reading control internals inside a binding
+    // would make Qt warn about them.
+    property var pageIndex: ({})
+    // Lowercased text of each page's groups: titles, labels, options and placeholders. What
+    // the user typed into a field is left out.
+    function pageTexts() {
+        const texts = {};
+        const collect = (item, out) => {
+            for (const key of ["title", "text", "placeholderText"]) {
+                if (key === "text" && "readOnly" in item) continue;
+                if (typeof item[key] === "string" && item[key]) out.push(item[key]);
+            }
+            if (Array.isArray(item.model))
+                for (const choice of item.model)
+                    out.push(typeof choice === "string" ? choice : choice?.[item.textRole] ?? choice?.text ?? "");
+            for (const child of item.children) collect(child, out);
+        };
+        for (const group of settingsColumn.children) {
+            if (!group.page) continue;
+            const out = [];
+            collect(group, out);
+            texts[group.page] = (texts[group.page] ?? "") + "\n" + searchable(out.join("\n"));
+        }
+        return texts;
+    }
     readonly property bool transferPage: page === "transfers" || page === "conflicts"
     // The proxy password lives in the desktop's password storage, not in the settings file.
     property string proxyPassword: ""
@@ -287,6 +335,7 @@ EditorDialog {
     }
 
     onAboutToShow: {
+        pageSearch.clear();
         keyFiles = Array.from(preferences.privateKeyFiles);
         useAgent.checked = preferences.useSshAgent;
         keyError = "";
@@ -350,6 +399,7 @@ EditorDialog {
         proxyUser.text = preferences.proxyUser;
         proxyPasswordField.text = proxyPassword;
         updateButtons();
+        pageIndex = pageTexts();
     }
     onAccepted: apply()
 
@@ -358,13 +408,33 @@ EditorDialog {
         ColumnLayout {
             Layout.preferredWidth: 218
             Layout.fillHeight: true
-            Controls.Label { text: qsTr("Select page:") }
+            Kirigami.SearchField {
+                id: pageSearch
+                Layout.fillWidth: true
+                placeholderText: qsTr("Search settings…")
+                Accessible.name: qsTr("Search settings")
+                Keys.onDownPressed: tree.contentItem.forceActiveFocus()
+                Keys.onReturnPressed: tree.contentItem.forceActiveFocus()
+                Keys.onEnterPressed: tree.contentItem.forceActiveFocus()
+                Keys.onEscapePressed: event => {
+                    // The first Escape clears the search; the next one closes the dialog.
+                    if (text) clear();
+                    else event.accepted = false;
+                }
+            }
+            Shortcut {
+                sequences: [StandardKey.Find]
+                enabled: dialog.opened
+                onActivated: pageSearch.forceActiveFocus()
+            }
             DialogTree {
                 id: tree
                 description: qsTr("Settings categories")
                 showIcons: false
                 rows: dialog.pages
                 selectedId: dialog.page
+                filterIds: dialog.matchingPages
+                emptyText: qsTr("No settings match the search.")
                 onChosen: key => dialog.page = key
             }
         }
@@ -376,11 +446,13 @@ EditorDialog {
             contentWidth: availableWidth
             Controls.ScrollBar.horizontal.policy: Controls.ScrollBar.AlwaysOff
             ColumnLayout {
+                id: settingsColumn
                 width: scroll.availableWidth
                 spacing: 14
 
                 DialogGroup {
-                    visible: dialog.page === "connection"
+                    page: "connection"
+                    visible: dialog.page === page
                     title: qsTr("Connection timeout")
                     ColumnLayout {
                         width: parent.width
@@ -393,7 +465,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "connection"
+                    page: "connection"
+                    visible: dialog.page === page
                     title: qsTr("Reconnection settings")
                     ColumnLayout {
                         width: parent.width
@@ -406,7 +479,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "proxy"
+                    page: "proxy"
+                    visible: dialog.page === page
                     title: qsTr("Generic proxy")
                     ColumnLayout {
                         width: parent.width
@@ -474,7 +548,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "sftp"
+                    page: "sftp"
+                    visible: dialog.page === page
                     title: qsTr("Public key authentication")
                     ColumnLayout {
                         width: parent.width
@@ -574,7 +649,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "sftp"
+                    page: "sftp"
+                    visible: dialog.page === page
                     title: qsTr("Saved SFTP host keys")
                     ColumnLayout {
                         width: parent.width
@@ -640,7 +716,8 @@ EditorDialog {
                     text: qsTr("Transfer settings are unavailable while the queue is offline.")
                 }
                 DialogGroup {
-                    visible: dialog.page === "transfers"
+                    page: "transfers"
+                    visible: dialog.page === page
                     enabled: dialog.transfers.queueReady
                     title: qsTr("Simultaneous transfers")
                     GridLayout {
@@ -663,12 +740,14 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "transfers"
+                    page: "transfers"
+                    visible: dialog.page === page
                     title: qsTr("Per-site limits")
                     Hint { width: parent.width; text: qsTr("To limit a single server, open its Transfer Settings tab in Site Manager. A site cannot exceed the global limits.") }
                 }
                 DialogGroup {
-                    visible: dialog.page === "transfers"
+                    page: "transfers"
+                    visible: dialog.page === page
                     enabled: dialog.transfers.queueReady
                     title: qsTr("Speed limits")
                     GridLayout {
@@ -697,7 +776,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "transfers"
+                    page: "transfers"
+                    visible: dialog.page === page
                     enabled: dialog.transfers.queueReady
                     title: qsTr("Filter invalid characters in filenames")
                     ColumnLayout {
@@ -725,7 +805,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "transfers"
+                    page: "transfers"
+                    visible: dialog.page === page
                     enabled: dialog.transfers.queueReady
                     title: qsTr("Preallocation")
                     ColumnLayout {
@@ -735,7 +816,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "conflicts"
+                    page: "conflicts"
+                    visible: dialog.page === page
                     enabled: dialog.transfers.queueReady
                     title: qsTr("Default file exists action")
                     GridLayout {
@@ -750,12 +832,14 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "conflicts"
+                    page: "conflicts"
+                    visible: dialog.page === page
                     title: qsTr("Replacing files")
                     Hint { width: parent.width; text: qsTr("Rename keeps both files by adding a number to the new filename. If the server cannot safely replace a file, you will be asked to rename or skip it.") }
                 }
                 DialogGroup {
-                    visible: dialog.page === "interface"
+                    page: "interface"
+                    visible: dialog.page === page
                     title: qsTr("Layout")
                     GridLayout {
                         width: parent.width
@@ -786,7 +870,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "interface"
+                    page: "interface"
+                    visible: dialog.page === page
                     title: qsTr("Behaviour")
                     ColumnLayout {
                         width: parent.width
@@ -818,7 +903,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "interface"
+                    page: "interface"
+                    visible: dialog.page === page
                     title: qsTr("Transfer queue")
                     ColumnLayout {
                         width: parent.width
@@ -827,7 +913,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "passwords"
+                    page: "passwords"
+                    visible: dialog.page === page
                     title: qsTr("Passwords")
                     ColumnLayout {
                         width: parent.width
@@ -844,7 +931,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "editing"
+                    page: "editing"
+                    visible: dialog.page === page
                     title: qsTr("Default editor")
                     ColumnLayout {
                         width: parent.width
@@ -853,8 +941,8 @@ EditorDialog {
                         Controls.RadioButton {
                             id: editorSystem
                             Controls.ButtonGroup.group: editorChoice
-                            text: dialog.fileEditor && dialog.fileEditor.textEditor
-                                  ? qsTr("Use system's default editor for text files (%1)").arg(dialog.fileEditor.textEditor)
+                            text: dialog.textEditor
+                                  ? qsTr("Use system's default editor for text files (%1)").arg(dialog.textEditor)
                                   : qsTr("Use system's default editor for text files")
                         }
                         Controls.RadioButton { id: editorCustom; Controls.ButtonGroup.group: editorChoice; text: qsTr("Use custom editor:") }
@@ -889,7 +977,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "editing"
+                    page: "editing"
+                    visible: dialog.page === page
                     title: qsTr("Choosing the program")
                     ColumnLayout {
                         width: parent.width
@@ -901,7 +990,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "editing"
+                    page: "editing"
+                    visible: dialog.page === page
                     title: qsTr("Editing remote files")
                     ColumnLayout {
                         width: parent.width
@@ -910,7 +1000,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "associations"
+                    page: "associations"
+                    visible: dialog.page === page
                     title: qsTr("Custom filetype associations")
                     ColumnLayout {
                         width: parent.width
@@ -938,7 +1029,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "language"
+                    page: "language"
+                    visible: dialog.page === page
                     title: qsTr("Select language")
                     ColumnLayout {
                         width: parent.width
@@ -985,7 +1077,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "dates"
+                    page: "dates"
+                    visible: dialog.page === page
                     title: qsTr("Date formatting")
                     ColumnLayout {
                         width: parent.width
@@ -1006,7 +1099,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "dates"
+                    page: "dates"
+                    visible: dialog.page === page
                     title: qsTr("Time formatting")
                     ColumnLayout {
                         width: parent.width
@@ -1027,7 +1121,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "dates"
+                    page: "dates"
+                    visible: dialog.page === page
                     title: qsTr("Preview")
                     ColumnLayout {
                         width: parent.width
@@ -1077,7 +1172,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "sizes"
+                    page: "sizes"
+                    visible: dialog.page === page
                     title: qsTr("Size formatting")
                     ColumnLayout {
                         width: parent.width
@@ -1099,7 +1195,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "sizes"
+                    page: "sizes"
+                    visible: dialog.page === page
                     title: qsTr("Examples")
                     Column {
                         width: parent.width
@@ -1116,7 +1213,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "files"
+                    page: "files"
+                    visible: dialog.page === page
                     title: qsTr("Sorting")
                     GridLayout {
                         width: parent.width
@@ -1142,7 +1240,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "files"
+                    page: "files"
+                    visible: dialog.page === page
                     title: qsTr("Owner/Group column")
                     ColumnLayout {
                         width: parent.width
@@ -1163,7 +1262,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "files"
+                    page: "files"
+                    visible: dialog.page === page
                     title: qsTr("Double-click action")
                     GridLayout {
                         width: parent.width
@@ -1185,7 +1285,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "files"
+                    page: "files"
+                    visible: dialog.page === page
                     title: qsTr("Hidden files")
                     ColumnLayout {
                         width: parent.width
@@ -1194,7 +1295,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "debug"
+                    page: "debug"
+                    visible: dialog.page === page
                     title: qsTr("Debugging settings")
                     ColumnLayout {
                         width: parent.width
@@ -1232,7 +1334,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "logging"
+                    page: "logging"
+                    visible: dialog.page === page
                     title: qsTr("Message log")
                     ColumnLayout {
                         width: parent.width
@@ -1241,7 +1344,8 @@ EditorDialog {
                     }
                 }
                 DialogGroup {
-                    visible: dialog.page === "logging"
+                    page: "logging"
+                    visible: dialog.page === page
                     title: qsTr("Diagnostics")
                     ColumnLayout {
                         width: parent.width

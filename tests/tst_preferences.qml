@@ -48,7 +48,7 @@ Item {
         preferences: prefs; transfers: queue; keyBrowser: keys; hostKeys: null; diagnosticsAvailable: false
         proxyPassword: "secret"
         fileEditor: QtObject {
-            property string textEditor: "Kate"
+            property string textEditor: "Mousepad"
             function checkCommand(text) { return !text.trim() ? "No command is given." : text.includes("missing") ? "The program missing could not be found." : ""; }
             function checkAssociations(text) { return text.includes("broken") ? "Line 1 needs an extension followed by a command." : ""; }
         }
@@ -204,7 +204,7 @@ Item {
             dialog.showPage("editing");
             tryCompare(dialog, "opened", true);
             const ok = dialog.footer.standardButton(Controls.DialogButtonBox.Ok);
-            verify(findText(dialog.contentItem, "Use system's default editor for text files (Kate)").checked);
+            verify(findText(dialog.contentItem, "Use system's default editor for text files (Mousepad)").checked);
             verify(findText(dialog.contentItem, "Use filetype associations if available").checked);
             verify(findText(dialog.contentItem, "Watch locally edited files and prompt to upload modifications").checked);
             findText(dialog.contentItem, "Use custom editor:").checked = true;
@@ -391,6 +391,57 @@ Item {
             compare(forgets.length, 1);
             dialog.forgetPasswords.disconnect(record);
             prefs.savePasswords = true;
+            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            tryCompare(dialog, "visible", false);
+        }
+
+        function test_pageSearch() {
+            dialog.showPage("connection");
+            tryCompare(dialog, "opened", true);
+            const search = findNamed(dialog.contentItem, "Search settings");
+            const list = findNamed(dialog.contentItem, "Settings categories");
+            const shown = () => list.model.map(item => item.row.id);
+            compare(dialog.matchingPages, null);
+            compare(shown().length, dialog.pages.length);
+
+            // A page's own name matches, and its parent stays in view.
+            search.text = "SFTP";
+            verify(dialog.matchingPages.includes("sftp"));
+            compare(shown()[0], "connection");
+            verify(shown().includes("sftp"));
+            verify(!shown().includes("language"));
+
+            // So do the settings on a page, without regard to case, accents or word order.
+            search.text = "seconds TIMEOUT";
+            compare(dialog.matchingPages, ["connection"]);
+            compare(dialog.page, "connection");
+            search.text = "sócks";
+            verify(dialog.matchingPages.includes("proxy"));
+            compare(dialog.page, "proxy");
+            compare(shown(), ["connection", "proxy"]);
+
+            // The desktop's text editor is found by name, though the dialog opened elsewhere.
+            search.text = "MOUSEPAD";
+            compare(dialog.matchingPages, ["editing"]);
+            compare(dialog.page, "editing");
+
+            // What the user typed into a field is not searched.
+            search.text = "example.org";
+            compare(dialog.matchingPages, []);
+            compare(list.count, 0);
+
+            // Escape clears the search first and closes the dialog only after that.
+            search.forceActiveFocus();
+            keyClick(Qt.Key_Escape);
+            compare(search.text, "");
+            compare(shown().length, dialog.pages.length);
+            verify(dialog.opened);
+            search.text = "language";
+            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            tryCompare(dialog, "visible", false);
+            dialog.showPage("connection");
+            tryCompare(dialog, "opened", true);
+            compare(search.text, "");
             dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
             tryCompare(dialog, "visible", false);
         }

@@ -32,6 +32,15 @@ TestCase {
         compare(tree.browsePath, scratch + "/inner");
         compare(tree.pathForIndex(tree.browseIndex), scratch + "/inner");
         compare(tree.pathForIndex(tree.index(-1, -1)), "");
+
+        // The tree skips the desktop's file types, which cost a MIME lookup per entry, but
+        // still names a type: with an empty one Qt leaves entries out of the tree.
+        for (const name of ["alpha", "beta", "gamma"])
+            verify(files.makeDirectory(scratch + "/listed/" + name));
+        verify(files.write(scratch + "/listed/notes.txt", "x"));
+        verify(tree.navigate(scratch + "/listed"));
+        tryVerify(() => tree.rowCount(tree.browseIndex) === 3, 5000, "the three subfolders and no file");
+        compare(tree.data(tree.index(0, 2, tree.browseIndex)), "Folder");
     }
 
     function test_services() {
