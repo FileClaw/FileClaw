@@ -1,0 +1,14 @@
+[package]
+name = "fileclaw-desktop"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FileClaw's desktop services over D-Bus: secret storage, sleep inhibition and notifications"
+
+[dependencies]
+serde = "1"
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+zeroize = "1"
+zruntime = { version = "0.2", default-features = false, features = ["helper"] }

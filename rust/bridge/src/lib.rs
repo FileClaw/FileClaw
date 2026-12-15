@@ -21,16 +21,29 @@ use tokio::task::JoinHandle;
 
 mod collation;
 mod desktop;
+mod desktop_services;
+mod desktop_session;
+// The `launchFailed` signal is emitted from kio.h, where Rust cannot see it.
+#[allow(dead_code)]
+mod file_editor;
 mod file_list;
 mod file_list_model;
 mod local;
+mod local_filesystem;
+mod qt;
 mod remote_tree;
+mod secret_store;
 mod sites;
 mod transfers;
+// The tray menu emits its signals from tray.h, where Rust cannot see it.
+#[allow(dead_code)]
+mod tray_icon;
 
 use file_list::Snapshot;
 use local::LocalBrowserRust;
 use remote_tree::RemoteTree;
+
+pub use desktop_services::apply_saved_language;
 
 #[cxx_qt::bridge]
 mod ffi {

@@ -1,5 +1,31 @@
+[package]
+name = "fileclaw"
+version = "0.1.0"
+description = "SFTP client for the Plasma desktop"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+build = "rust/app/build.rs"
+
+[[bin]]
+name = "fileclaw"
+path = "rust/app/main.rs"
+
+[dependencies]
+cxx = "1"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = { version = "=0.10.0", features = ["qt_gui", "qt_qml"] }
+fileclaw_bridge = { path = "rust/bridge" }
+
+[build-dependencies]
+cxx-qt-build = "=0.10.0"
+
 [workspace]
-members = ["rust/core", "rust/sftp", "rust/bridge"]
+# The QML test runner is a crate of its own: the app's build links its Qt
+# code into every target of its package.
+members = ["rust/core", "rust/sftp", "rust/desktop", "rust/bridge", "rust/qml-tests"]
 resolver = "3"
 
 [workspace.package]

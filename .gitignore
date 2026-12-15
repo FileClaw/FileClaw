@@ -1,22 +1,24 @@
-# CMake, Rust and Qt build output
+# Rust and Qt build output
 /build/
 /target/
-# Local install staging
+# Local install staging and makepkg output
 /stage/
+/src/
+/pkg/
+/*.pkg.tar.*
 # qmlls settings hold an absolute path to this checkout's build directory.
 .qmlls.ini
-# Qt Creator, clangd and CMake user files
+# Qt Creator and clangd user files
 *.user
 /compile_commands.json
 /.cache/
-/CMakeUserPresets.json
 
-# Local helper that builds and opens the app from build/
+# Local helper that builds and opens the app
 /run.py
 # Private planning notes and development history
 /WORK_PLAN.md
 /docs/
-# The prototype sort benchmark; tools/sort-bench/production.cpp replaced it.
+# Local sort benchmark prototypes
 /tools/sort-bench/run.py
 /tools/sort-bench/main.cpp
 /tools/sort-bench/sort.rs

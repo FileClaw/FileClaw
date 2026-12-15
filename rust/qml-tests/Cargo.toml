@@ -1,0 +1,23 @@
+[package]
+name = "fileclaw-qml-tests"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Runs the QML tests in tests/ with FileClaw's Rust bridge linked in."
+
+[[bin]]
+name = "qml_tests"
+path = "src/main.rs"
+
+[dependencies]
+cxx = "1"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = "=0.10.0"
+fileclaw_bridge = { path = "../bridge" }
+tempfile = "3"
+
+[build-dependencies]
+cxx-qt-build = "=0.10.0"

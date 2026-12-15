@@ -1,0 +1,85 @@
+#pragma once
+
+// Starting the app: the calls into Qt that cxx-qt-lib has no Rust version of.
+// What to start with is decided in main.rs.
+
+#include "cxx-qt-lib/qcoreapplication.h"
+#include "fileclaw_bridge/src/desktop_services.cxxqt.h"
+#include "fileclaw_bridge/src/desktop_session.cxxqt.h"
+#include "fileclaw_bridge/src/file_editor.cxxqt.h"
+#include "fileclaw_bridge/src/local_filesystem.cxxqt.h"
+#include "fileclaw_bridge/src/secret_store.cxxqt.h"
+#include "fileclaw_bridge/src/tray_icon.cxxqt.h"
+#include <QtCore/QStandardPaths>
+#include <QtCore/QTimer>
+#include <QtGui/QIcon>
+#include <QtQml/QQmlApplicationEngine>
+#include <QtQuick/QQuickWindow>
+#include <QtWidgets/QApplication>
+#include <memory>
+
+namespace fileclaw {
+
+// A QApplication, not a QGuiApplication: the KDE desktop style and Plasma's
+// file picker need one.
+inline std::unique_ptr<QGuiApplication>
+new_application(const QVector<QByteArray>& args, const QString& version)
+{
+    auto storage = std::make_unique<rust::cxxqtlib1::ApplicationArgsData>(args);
+    auto application = std::make_unique<QApplication>(storage->size(), storage->data());
+    storage->setParent(application.get());
+    storage.release();
+    QCoreApplication::setApplicationName(QStringLiteral("FileClaw"));
+    QCoreApplication::setApplicationVersion(version);
+    QCoreApplication::setOrganizationName(QStringLiteral("FileClaw"));
+    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("fileclaw"), QIcon(QStringLiteral(":/icons/fileclaw.svg"))));
+    return application;
+}
+
+// Where the app keeps its settings and its data, such as ~/.config/FileClaw/FileClaw.
+inline QString
+config_location()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+}
+
+inline QString
+data_location()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+}
+
+// Makes the desktop objects Main.qml takes as required properties, owned by
+// the application so they outlive the engine, then loads Main with them and
+// `values`.
+inline void
+load_main(QQmlApplicationEngine& engine, const QVariantMap& values)
+{
+    auto* app = QCoreApplication::instance();
+    auto* filesystem = new LocalFilesystem(app);
+    filesystem->setShowHidden(false);
+    auto properties = values;
+    properties.insert(QStringLiteral("desktopServices"), QVariant::fromValue(static_cast<QObject*>(new DesktopServices(app))));
+    properties.insert(QStringLiteral("wallet"), QVariant::fromValue(static_cast<QObject*>(new SecretStore(app))));
+    properties.insert(QStringLiteral("sleepInhibitor"), QVariant::fromValue(static_cast<QObject*>(new SleepInhibitor(app))));
+    properties.insert(QStringLiteral("fileEditor"), QVariant::fromValue(static_cast<QObject*>(new FileEditor(app))));
+    properties.insert(QStringLiteral("trayIcon"), QVariant::fromValue(static_cast<QObject*>(new TrayIcon(app))));
+    properties.insert(QStringLiteral("filesystem"), QVariant::fromValue(static_cast<QObject*>(filesystem)));
+    engine.setInitialProperties(properties);
+    engine.loadFromModule("FileClaw.App", "Main");
+}
+
+// Saves the window as an image after `delay` milliseconds and quits: 0 when
+// it was saved, 1 when not.
+inline void
+save_snapshot_later(QQmlApplicationEngine& engine, const QString& file, ::std::int32_t delay)
+{
+    QTimer::singleShot(delay, &engine, [&engine, file] {
+        const auto roots = engine.rootObjects();
+        auto* window = roots.isEmpty() ? nullptr : qobject_cast<QQuickWindow*>(roots.first());
+        const bool saved = window && window->grabWindow().save(file);
+        QCoreApplication::exit(saved ? 0 : 1);
+    });
+}
+
+}

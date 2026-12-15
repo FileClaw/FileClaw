@@ -50,10 +50,18 @@ There is no release yet. If you want to try FileClaw now, you can build it
 yourself on Arch Linux or CachyOS:
 
 ```sh
-sudo pacman -S --needed cmake extra-cmake-modules kio kirigami kservice ninja qt6-base qt6-declarative rust
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target fileclaw
-QT_QUICK_CONTROLS_STYLE=org.kde.desktop build/fileclaw
+sudo pacman -S --needed kio kirigami kservice qt6-base qt6-declarative rust
+cargo build --release
+QT_QUICK_CONTROLS_STYLE=org.kde.desktop target/release/fileclaw
+```
+
+To install it as a package instead, run `makepkg -si` in this folder.
+
+To run the tests:
+
+```sh
+cargo test --workspace
+cargo run -p fileclaw-qml-tests
 ```
 
 ## Support

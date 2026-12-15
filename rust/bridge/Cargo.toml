@@ -5,9 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-
-[lib]
-crate-type = ["staticlib"]
+# Lets CXX-Qt link the bridge's QML module into the app and the test runners.
+links = "fileclaw_bridge"
 
 [dependencies]
 anyhow.workspace = true
@@ -19,9 +18,12 @@ tokio.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 fileclaw-core = { path = "../core" }
 fileclaw-sftp = { path = "../sftp" }
+fileclaw-desktop = { path = "../desktop" }
+tempfile = "3"
+zeroize = "1"
 icu_collator = "2"
 icu_casemap = "2"
 icu_locale_core = "2"
 
 [build-dependencies]
-cxx-qt-build = { version = "=0.10.0", features = ["link_qt_object_files"] }
+cxx-qt-build = "=0.10.0"

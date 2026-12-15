@@ -5,12 +5,13 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-    ignore:
-      # The CXX-Qt crates are pinned exactly and must move together with the
-      # cxx-qt-cmake GIT_TAG in CMakeLists.txt, so update them by hand.
-      - dependency-name: "cxx-qt"
-      - dependency-name: "cxx-qt-lib"
-      - dependency-name: "cxx-qt-build"
+    groups:
+      # The CXX-Qt crates are pinned exactly and must move together.
+      cxx-qt:
+        patterns:
+          - "cxx-qt"
+          - "cxx-qt-lib"
+          - "cxx-qt-build"
 
   - package-ecosystem: github-actions
     directory: "/"

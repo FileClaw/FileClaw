@@ -3,7 +3,7 @@ import QtTest
 import "../qml"
 
 // The Rust sorter must order rows exactly as the QML sorter it replaced. Run under several
-// locales: LC_ALL=da_DK.UTF-8 build/qml_tests -input tests/tst_filelist_sort.qml
+// locales: LC_ALL=da_DK.UTF-8 target/debug/qml_tests -input tests/tst_filelist_sort.qml
 Item {
     width: 600
     height: 400

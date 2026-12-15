@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:base
     # A run without a usable build cache compiles the workspace for Clippy,
-    # the Rust tests and the CMake build.
+    # the Rust tests and the app.
     timeout-minutes: 60
     env:
       QMAKE: /usr/bin/qmake6
@@ -33,7 +33,7 @@ jobs:
           # under several locales, so allow them and generate those.
           sed -i '/^NoExtract/d' /etc/pacman.conf
           pacman -Syu --noconfirm --needed \
-            cargo-audit cmake extra-cmake-modules gcc git kio kirigami kservice ninja pkgconf \
+            cargo-audit gcc git kio kirigami kservice pkgconf \
             qt6-base qt6-declarative rust shellcheck ttf-dejavu
           pacman -S --noconfirm glibc
           printf '%s UTF-8\n' en_US.UTF-8 da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 >/etc/locale.gen
@@ -61,7 +61,6 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-            build/cargo
           key: cargo-${{ steps.toolchain.outputs.key }}-${{ hashFiles('**/Cargo.lock') }}
           # After a dependency change, start from the last build with the same
           # toolchain: Cargo rebuilds only what changed.
@@ -82,12 +81,11 @@ jobs:
       - name: Run Rust tests
         run: cargo test --locked --workspace
 
-      - name: Build the app and the Qt test programs
-        run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target fileclaw qml_tests file_list_model_test desktop_bridge_test
+      - name: Build the app and the QML test runner
+        run: cargo build --locked --workspace --bins
 
-      - name: Run Qt tests
+      # Tests that need the secret service or the SFTP fixture skip themselves.
+      - name: Run QML tests
         env:
           QT_QPA_PLATFORM: offscreen
           QT_QUICK_BACKEND: software
@@ -95,9 +93,7 @@ jobs:
         run: |
           XDG_CONFIG_HOME="$(mktemp -d)"
           export XDG_CONFIG_HOME
-          build/qml_tests -input tests
-          build/file_list_model_test
-          build/desktop_bridge_test
+          target/debug/qml_tests -input tests
 
       # The Rust file-list sorter must order rows exactly as the previous QML
       # sorter did, whatever the locale.
@@ -107,5 +103,5 @@ jobs:
           QT_QUICK_BACKEND: software
         run: |
           for locale in da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 C.UTF-8; do
-            LC_ALL=$locale build/qml_tests -input tests/tst_filelist_sort.qml
+            LC_ALL=$locale target/debug/qml_tests -input tests/tst_filelist_sort.qml
           done
