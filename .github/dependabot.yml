@@ -5,13 +5,13 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-    groups:
-      # The CXX-Qt crates are pinned exactly and must move together.
-      cxx-qt:
-        patterns:
-          - "cxx-qt"
-          - "cxx-qt-lib"
-          - "cxx-qt-build"
+    ignore:
+      # The CXX-Qt crates are pinned exactly in three manifests and must move
+      # together. Dependabot cannot update them as a group, so update them by
+      # hand.
+      - dependency-name: "cxx-qt"
+      - dependency-name: "cxx-qt-lib"
+      - dependency-name: "cxx-qt-build"
 
   - package-ecosystem: github-actions
     directory: "/"
