@@ -3,7 +3,8 @@
 #
 #   tools/release-notes.sh v0.2.0
 #
-# Pull requests become "- Title (#12)" without the author and full link,
+# Pull requests become "- Title (#12)" without the author, with #12 written
+# as a Markdown link because release notes do not link a bare "#12".
 # Dependabot's updates get their own list, and the list of new contributors
 # is left out. The repository is GH_REPO, or the one this checkout is from.
 # Needs the GitHub CLI, signed in.
@@ -17,13 +18,14 @@ gh api -X POST "repos/$repo/releases/generate-notes" -f tag_name="$tag" -q .body
         # "* Title by @author in https://github.com/owner/repo/pull/12"
         /^\* .* by @[^ ]+ in https:\/\/github\.com\/[^ ]+\/pull\/[0-9]+$/ {
             n = split($0, words, " ")
-            number = words[n]
+            url = words[n]
+            number = url
             sub(/.*\//, "", number)
             author = words[n - 2]
             title = $0
             sub(/^\* /, "", title)
             sub(/ by @[^ ]+ in [^ ]+$/, "", title)
-            line = "- " title " (#" number ")"
+            line = "- " title " ([#" number "](" url "))"
             if (author ~ /^@dependabot/)
                 dependencies = dependencies line "\n"
             else
