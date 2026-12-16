@@ -12,6 +12,9 @@ pub enum EntryKind {
 pub struct FileDetails {
     /// Presentation hint only. The entry itself remains a link for every file operation.
     pub link_to_directory: bool,
+    /// How many entries a local folder, or a link to one, holds, counted as the pane shows
+    /// them. None for files, remote folders and folders that cannot be read.
+    pub items: Option<u64>,
     pub modified: Option<i64>,
     pub permissions: Option<u32>,
     pub owner: Option<(u32, u32)>,

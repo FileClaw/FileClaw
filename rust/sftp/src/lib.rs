@@ -170,6 +170,7 @@ pub(crate) fn remote_entry(
             permissions: attrs.permissions,
             owner: attrs.uid.zip(attrs.gid),
             owner_names,
+            items: None,
         },
         name,
         kind: attrs.file_type(),

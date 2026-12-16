@@ -197,12 +197,18 @@ ColumnLayout {
         qsTr("%1-file")]
     property int anchorRow: -1
 
+    function itemCount(count) {
+        return count === 1 ? qsTr("1 item") : qsTr("%1 items").arg(count);
+    }
+
     function displayText(row, column) {
         // Descriptions come from the desktop, so only visible rows look them up.
         if (column === 2) return row?.entryId ? typeName(row) : "";
         const value = row?.[fileList.fields[column]] ?? "";
         if (column === 3 && value) return DateFormat.format(value, dateFormat, Qt.locale());
         if (column === 1 && value) return SizeFormat.format(value, sizeFormat, Qt.locale(), false);
+        // Local folders and links to them show how many entries they hold.
+        if (column === 1 && row?.items) return itemCount(Number(row.items));
         return value;
     }
 

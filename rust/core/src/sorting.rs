@@ -74,6 +74,8 @@ pub struct SortRow {
     /// True for folders and links to folders.
     pub folder: bool,
     pub size: Option<u64>,
+    /// The number of entries in a folder, when known. Folders sort by it in the size column.
+    pub items: Option<u64>,
     /// Seconds since the epoch. A missing time sorts as zero.
     pub modified: Option<i64>,
     pub permissions: String,
@@ -177,7 +179,10 @@ pub fn sort<'a>(
     };
     let by_column = |a: usize, b: usize| -> Ordering {
         match spec.column {
-            Column::Size => rows[a].size.cmp(&rows[b].size),
+            Column::Size => rows[a]
+                .size
+                .cmp(&rows[b].size)
+                .then(rows[a].items.cmp(&rows[b].items)),
             Column::Modified => rows[a]
                 .modified
                 .unwrap_or(0)

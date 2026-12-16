@@ -174,6 +174,7 @@ impl Listing {
                 name: display_name(&entry.name),
                 folder: kind == Kind::Folder || link_to_directory,
                 size: entry.size,
+                items: entry.details.items,
                 modified: entry.details.modified,
                 permissions: entry
                     .details
@@ -235,6 +236,7 @@ impl Listing {
                 name: text("name"),
                 folder: kind == Kind::Folder || link_to_directory,
                 size: text("bytes").parse().ok(),
+                items: text("items").parse().ok(),
                 modified: text("modified").parse().ok(),
                 permissions: text("permissions"),
                 owner,
@@ -305,6 +307,8 @@ impl Listing {
         );
         let bytes = row.size.map(|size| size.to_string()).unwrap_or_default();
         insert("bytes", QVariant::from(&QString::from(&bytes)));
+        let items = row.items.map(|items| items.to_string()).unwrap_or_default();
+        insert("items", QVariant::from(&QString::from(&items)));
         let modified = row
             .modified
             .map(|time| time.to_string())

@@ -165,8 +165,31 @@ impl LocalDirectory {
                         FileType::from_raw_mode(stat.st_mode) == FileType::Directory
                     });
             }
+            if entry.kind == EntryKind::Directory || entry.details.link_to_directory {
+                entry.details.items = self.count_items(&entry.name, show_hidden);
+            }
         }
         Ok(entries)
+    }
+
+    /// The number of entries in the folder `name`, or a link to one, as a listing with
+    /// `show_hidden` would show them. None if it cannot be read.
+    fn count_items(&self, name: &std::ffi::OsStr, show_hidden: bool) -> Option<u64> {
+        let fd = fs::openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut count = 0;
+        for entry in Dir::read_from(&fd).ok()? {
+            let bytes = entry.ok()?.file_name().to_bytes().to_vec();
+            if is_basename(&bytes) && (show_hidden || !bytes.starts_with(b".")) {
+                count += 1;
+            }
+        }
+        Some(count)
     }
 
     pub fn entries(&self, show_hidden: bool) -> Result<Vec<Entry<OsString>>> {
@@ -370,6 +393,45 @@ mod tests {
         assert_eq!(resolved.path(), root.join("storage/projects"));
         let up = LocalDirectory::open(&resolved.path().join(".."))?;
         assert_eq!(up.path(), root.join("storage"));
+        Ok(())
+    }
+
+    #[test]
+    fn counts_the_entries_of_folders_and_links_to_folders() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        create_dir(root.join("folder"))?;
+        write(root.join("folder/one"), b"1")?;
+        write(root.join("folder/.hidden"), b"2")?;
+        create_dir(root.join("folder/inner"))?;
+        create_dir(root.join("empty"))?;
+        write(root.join("file"), b"data")?;
+        symlink("folder", root.join("link"))?;
+        let directory = LocalDirectory::open(root)?;
+        let items = |show_hidden: bool| -> Result<Vec<(String, Option<u64>)>> {
+            let mut found: Vec<_> = directory
+                .panel_entries(show_hidden)?
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.name.to_string_lossy().into_owned(),
+                        entry.details.items,
+                    )
+                })
+                .collect();
+            found.sort();
+            Ok(found)
+        };
+        let expected = |count: u64| {
+            vec![
+                ("empty".to_owned(), Some(0)),
+                ("file".to_owned(), None),
+                ("folder".to_owned(), Some(count)),
+                ("link".to_owned(), Some(count)),
+            ]
+        };
+        assert_eq!(items(false)?, expected(2));
+        assert_eq!(items(true)?, expected(3));
         Ok(())
     }
 

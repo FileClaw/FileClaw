@@ -460,6 +460,11 @@ Item {
             sorter.sizeFormat = { mode: 1, thousandsSeparator: true, decimals: 1 };
             compare(sorter.displayText(sorter.rows[1], 1), "2" + Qt.locale().decimalPoint + "0 KiB");
             compare(sorter.displayText(sorter.rows[0], 1), "5 B");
+            // Local folders show how many entries they hold instead of a size.
+            compare(sorter.displayText({ kind: "Folder", bytes: "", items: "8" }, 1), "8 items");
+            compare(sorter.displayText({ kind: "Folder", bytes: "", items: "1" }, 1), "1 item");
+            compare(sorter.displayText({ kind: "Folder", bytes: "", items: "0" }, 1), "0 items");
+            compare(sorter.displayText({ kind: "Folder", bytes: "", items: "" }, 1), "");
             sorter.nameSort = 0;
             sorter.folderSort = 0;
         }
