@@ -1,8 +1,8 @@
 name: Release
 
 # Pushing a tag such as v0.1.0 builds the AppImage and publishes it as a
-# pre-release. Running the workflow by hand only builds it, as a download on
-# the run's page, to try before tagging.
+# pre-release, with notes from tools/release-notes.sh. Running the workflow by
+# hand only builds it, as a download on the run's page, to try before tagging.
 on:
   push:
     tags: ["v*"]
@@ -82,9 +82,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: tools
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: appimage
+          path: dist
 
       - name: Create the GitHub release
         env:
@@ -92,6 +98,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          tools/release-notes.sh "$TAG" >notes.md
+          cd dist
           sha256sum ./*.AppImage >SHA256SUMS
           gh release create "$TAG" ./*.AppImage SHA256SUMS \
-            --verify-tag --prerelease --generate-notes --title "FileClaw ${TAG#v}"
+            --verify-tag --prerelease --notes-file ../notes.md --title "FileClaw ${TAG#v}"
