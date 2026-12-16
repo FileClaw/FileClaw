@@ -9,8 +9,8 @@ FileClaw keeps the layout FileZilla users are used to: your computer's files on
 the left, the server's files on the right, and the transfers below. It fits in
 with the rest of your Plasma desktop and works with SFTP only.
 
-> **Early development.** There is no release yet. Feedback and bug reports are
-> very welcome.
+> **Early development.** Expect rough edges and changes between releases.
+> Feedback and bug reports are very welcome.
 
 ![The main window](screenshots/main-window.png)
 
@@ -46,8 +46,21 @@ with the rest of your Plasma desktop and works with SFTP only.
 
 ## Download
 
-There is no release yet. If you want to try FileClaw now, you can build it
-yourself on Arch Linux or CachyOS:
+Download the AppImage from the
+[releases page](https://github.com/mm-linux/FileClaw/releases). It runs on
+distributions with glibc 2.43 or newer, such as Arch Linux, CachyOS,
+Fedora 44 and Ubuntu 26.04. Make it executable and start it:
+
+```sh
+chmod +x FileClaw-*-x86_64.AppImage
+./FileClaw-*-x86_64.AppImage
+```
+
+Each release lists a SHA-256 checksum for the AppImage in `SHA256SUMS`.
+
+### Build it yourself
+
+On Arch Linux or CachyOS:
 
 ```sh
 sudo pacman -S --needed kio kirigami kservice qt6-base qt6-declarative rust
@@ -57,9 +70,8 @@ QT_QUICK_CONTROLS_STYLE=org.kde.desktop target/release/fileclaw
 
 To install it as a package instead, run `makepkg -si` in this folder.
 
-To build an AppImage, which also runs on other distributions with glibc 2.43
-or newer, run `tools/appimage.sh`. It builds in an Ubuntu 26.04 container with
-Docker or Podman and writes the AppImage to `build/appimage/`.
+To build the AppImage, run `tools/appimage.sh`. It builds in an Ubuntu 26.04
+container with Docker or Podman and writes the AppImage to `build/appimage/`.
 
 To run the tests:
 
