@@ -57,6 +57,10 @@ QT_QUICK_CONTROLS_STYLE=org.kde.desktop target/release/fileclaw
 
 To install it as a package instead, run `makepkg -si` in this folder.
 
+To build an AppImage, which also runs on other distributions with glibc 2.43
+or newer, run `tools/appimage.sh`. It builds in an Ubuntu 26.04 container with
+Docker or Podman and writes the AppImage to `build/appimage/`.
+
 To run the tests:
 
 ```sh

@@ -50,5 +50,6 @@ check() {
 package() {
   _checkout
   install -Dm755 "$srcdir/target/release/fileclaw" "$pkgdir/usr/bin/fileclaw"
+  install -Dm644 data/fileclaw.desktop "$pkgdir/usr/share/applications/fileclaw.desktop"
   install -Dm644 data/icons/fileclaw.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/fileclaw.svg"
 }

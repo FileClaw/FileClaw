@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FileClaw
+GenericName=SFTP Client
+Comment=Transfer files to and from SFTP servers
+Exec=fileclaw
+Icon=fileclaw
+Terminal=false
+Categories=Qt;KDE;Network;FileTransfer;
+Keywords=sftp;ssh;transfer;upload;download;server;
+StartupNotify=true
