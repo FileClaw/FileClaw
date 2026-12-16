@@ -292,6 +292,7 @@ EditorDialog {
         preferences.paneLayout = paneLayout.currentIndex;
         preferences.logPosition = logPosition.currentIndex;
         preferences.swapPanes = swapPanes.checked;
+        preferences.compactRows = compactRows.checked;
         preferences.trayIcon = trayIcon.checked;
         preferences.preventSleep = preventSleep.checked;
         preferences.alreadyConnected = alreadyConnected.currentIndex;
@@ -354,6 +355,7 @@ EditorDialog {
         paneLayout.currentIndex = preferences.paneLayout;
         logPosition.currentIndex = preferences.logPosition;
         swapPanes.checked = preferences.swapPanes;
+        compactRows.checked = preferences.compactRows;
         trayIcon.checked = preferences.trayIcon;
         preventSleep.checked = preferences.preventSleep;
         alreadyConnected.currentIndex = preferences.alreadyConnected;
@@ -859,6 +861,11 @@ EditorDialog {
                             model: [qsTr("Above the file lists"), qsTr("Next to the transfer queue"), qsTr("As tab in the transfer queue pane")]
                         }
                         Controls.CheckBox { id: swapPanes; Layout.columnSpan: 2; text: qsTr("Swap local and remote panes") }
+                        Controls.CheckBox {
+                            id: compactRows
+                            Layout.columnSpan: 2
+                            text: qsTr("Compact file list rows")
+                        }
                         Hint {
                             Layout.columnSpan: 2
                             text: [qsTr("Classic: local and remote side by side, each directory tree above its file list."),

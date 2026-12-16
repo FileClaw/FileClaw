@@ -26,6 +26,9 @@ ColumnLayout {
     required property bool canTransfer
     // Settings → Interface can turn off dragging files out of and dropping files onto the list.
     property bool dragEnabled: true
+    // Settings → Interface can let a tall icon fill its row instead of padding it.
+    property bool compactRows: false
+    onCompactRowsChanged: Qt.callLater(table.forceLayout)
     // name => the desktop theme's icon name for that file type; null for a generic file icon.
     property var iconForFile: null
     // name => the desktop's description of that file type, or "" when unknown; null for none.
@@ -440,7 +443,7 @@ ColumnLayout {
         rowAt: (listModel.rowsVersion, row => listModel.listingEntry(row))
         cellText: fileList.displayText
         rowFont: zoom.rowFont
-        firstColumnIconWidth: zoom.iconSize + Kirigami.Units.smallSpacing
+        firstColumnIconWidth: zoom.fileIconSize + Kirigami.Units.smallSpacing
         headings: fileList.columns.slice(0, fileList.columnCount)
         defaults: [0, fileList.sizeWidth || 82, fileList.typeWidth || 88, 158, 112, 124]
         minimumFlexible: 140
@@ -637,7 +640,7 @@ ColumnLayout {
                     objectName: "renameEditor"
                     anchors.fill: parent
                     // Leave the file or folder icon visible beside the name being edited.
-                    anchors.leftMargin: cell.leftPadding + zoom.iconSize + Kirigami.Units.smallSpacing
+                    anchors.leftMargin: cell.leftPadding + zoom.fileIconSize + Kirigami.Units.smallSpacing
                     // The row is shorter than the field's natural height. Without vertical padding the
                     // text and its selection sit centred in the row instead of being pushed up.
                     topPadding: 0
@@ -676,7 +679,16 @@ ColumnLayout {
                 }
                 leftPadding: Kirigami.Units.smallSpacing
                 rightPadding: Kirigami.Units.smallSpacing
-                implicitHeight: Math.max(Math.round(24 * zoom.factor), contentItem.implicitHeight + 4)
+                // Like Dolphin's details view: the taller of icon and text line, with 2 px above and
+                // below. Compact rows pad only the text, so a taller icon fills the row. Rows are
+                // rounded to whole device pixels so they keep an even pitch on scaled screens.
+                implicitHeight: {
+                    const ratio = Screen.devicePixelRatio || 1;
+                    const text = zoom.rowMetrics.height;
+                    const height = fileList.compactRows ? Math.max(zoom.fileIconSize, text + 4)
+                                                        : Math.max(zoom.fileIconSize, text) + 4;
+                    return Math.round(height * ratio) / ratio;
+                }
                 Accessible.role: Accessible.Cell
                 Accessible.name: cell.value
                 Accessible.onPressAction: fileList.selectRow(cell.row, Qt.NoModifier)
@@ -736,28 +748,39 @@ ColumnLayout {
                 }
                 contentItem: RowLayout {
                     spacing: Kirigami.Units.smallSpacing
-                    Kirigami.Icon {
+                    Item {
                         visible: cell.field === 0
-                        implicitWidth: zoom.iconSize
-                        implicitHeight: implicitWidth
-                        readonly property string kind: cell.entry?.kind || ""
-                        source: !kind || fileList.displaysAsFolder(cell.entry) ? "folder"
-                              : fileList.iconForFile ? fileList.iconForFile(cell.entry.name) : "text-x-generic"
-                        Loader {
-                            active: parent.visible && parent.kind === "Link"
-                            anchors.left: parent.left
-                            anchors.bottom: parent.bottom
-                            width: Math.max(8, Math.round(parent.width * 0.58))
+                        // A narrow column must not squeeze the icon out of shape.
+                        Layout.minimumWidth: zoom.fileIconSize
+                        Layout.preferredWidth: zoom.fileIconSize
+                        Layout.preferredHeight: zoom.fileIconSize
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            width: zoom.fileIconSourceSize
                             height: width
-                            sourceComponent: Rectangle {
-                                radius: 1
-                                color: "white"
-                                Text {
-                                    anchors.centerIn: parent
-                                    text: "↗"
-                                    color: "#20242a"
-                                    font.bold: true
-                                    font.pixelSize: parent.width
+                            scale: zoom.fileIconSize / zoom.fileIconSourceSize
+                            // Ask the theme for the exact size, as Dolphin does. Rounding 24 down to 22
+                            // picks a toolbar-sized icon, which some themes draw as a monochrome outline.
+                            roundToIconSize: false
+                            readonly property string kind: cell.entry?.kind || ""
+                            source: !kind || fileList.displaysAsFolder(cell.entry) ? "folder"
+                                  : fileList.iconForFile ? fileList.iconForFile(cell.entry.name) : "text-x-generic"
+                            Loader {
+                                active: parent.visible && parent.kind === "Link"
+                                anchors.left: parent.left
+                                anchors.bottom: parent.bottom
+                                width: Math.max(8, Math.round(parent.width * 0.5))
+                                height: width
+                                sourceComponent: Rectangle {
+                                    radius: 1
+                                    color: "white"
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: "↗"
+                                        color: "#20242a"
+                                        font.bold: true
+                                        font.pixelSize: parent.width
+                                    }
                                 }
                             }
                         }

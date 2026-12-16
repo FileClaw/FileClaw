@@ -16,7 +16,7 @@ Item {
         property bool restoreSite: true; property bool autoConnect: false
         property bool startupSiteManager: false; property int paneLayout: 0; property int logPosition: 0
         property bool swapPanes: false; property bool trayIcon: false; property bool preventSleep: true
-        property int alreadyConnected: 0; property bool dragDisabled: false; property bool momentarySpeed: false
+        property int alreadyConnected: 0; property bool dragDisabled: false; property bool momentarySpeed: false; property bool compactRows: false
         property int folderActivation: 0; property int folderSort: 0; property int nameSort: 0
         property bool ownerNames: true
         property int sizeFormat: 0; property bool thousandsSeparator: true; property int sizeDecimals: 1
@@ -165,10 +165,13 @@ Item {
             already.currentIndex = 1;
             findText(dialog.contentItem, "Swap local and remote panes").checked = true;
             findText(dialog.contentItem, "Disable drag and drop of files and folders").checked = true;
+            verify(!findText(dialog.contentItem, "Compact file list rows").checked);
+            findText(dialog.contentItem, "Compact file list rows").checked = true;
             findText(dialog.contentItem, "Display momentary transfer speed instead of average speed").checked = true;
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare([prefs.paneLayout, prefs.logPosition, prefs.alreadyConnected], [3, 2, 1]);
             verify(prefs.swapPanes && prefs.dragDisabled && prefs.momentarySpeed && prefs.preventSleep && !prefs.trayIcon);
+            verify(prefs.compactRows);
             // The View menu's toggles are untouched by applying this page.
             verify(prefs.showToolbar && prefs.showQuick && prefs.showLog && prefs.showQueue);
 

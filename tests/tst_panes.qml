@@ -120,6 +120,16 @@ Item {
             }
         }
 
+        function test_compactRows() {
+            const view = findChild(sorter, "columnHeader").view;
+            waitForRendering(view, 100);
+            const height = view.itemAtCell(Qt.point(0, 0)).height;
+            sorter.compactRows = true;
+            tryVerify(() => view.itemAtCell(Qt.point(0, 0)).height < height);
+            sorter.compactRows = false;
+            tryVerify(() => view.itemAtCell(Qt.point(0, 0)).height === height);
+        }
+
         function test_clickEmptySpace() {
             const table = findChild(sorter, "columnHeader").view;
             waitForRendering(table, 100);

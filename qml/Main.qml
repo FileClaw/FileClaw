@@ -145,6 +145,7 @@ Kirigami.ApplicationWindow {
         // 0 ask, 1 connect in a new tab, 2 connect in the current tab.
         property int alreadyConnected: 1
         property bool dragDisabled: false
+        property bool compactRows: false
         property bool momentarySpeed: false
         onPaneLayoutChanged: window.resetPaneSizes()
         onSwapPanesChanged: window.resetPaneSizes()
@@ -2167,6 +2168,7 @@ Kirigami.ApplicationWindow {
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true
                                     dragEnabled: !desktopSettings.dragDisabled
+                                    compactRows: desktopSettings.compactRows
                                     onParentRequested: local.navigate("..")
                                     atRoot: local.path === "/"
                                     fileActivation: desktopSettings.fileActivation
@@ -2323,6 +2325,7 @@ Kirigami.ApplicationWindow {
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true
                                     dragEnabled: !desktopSettings.dragDisabled
+                                    compactRows: desktopSettings.compactRows
                                     onParentRequested: browser.navigate("..")
                                     atRoot: browser.remotePath === "/"
                                     onDroppedFiles: paths => queueOwner.queue_selection(browser, local, paths, true, true, true)
