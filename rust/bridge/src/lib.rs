@@ -127,7 +127,8 @@ mod ffi {
             destination: &QString,
             upload: bool,
             replace: bool,
-            can_batch: bool,
+            source: &QString,
+            stamps: &QStringList,
         );
 
         #[qsignal]
@@ -420,7 +421,7 @@ mod ffi {
         fn set_transfer_priorities(
             self: Pin<&mut ConnectionBrowser>,
             ids: &QStringList,
-            high: bool,
+            level: &QString,
         );
         #[qinvokable]
         fn remove_transfers(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
@@ -440,6 +441,15 @@ mod ffi {
             action: &QString,
             name: &QString,
             apply_batch: bool,
+        );
+        #[qinvokable]
+        fn resolve_transfer_always(
+            self: Pin<&mut ConnectionBrowser>,
+            id: &QString,
+            action: &QString,
+            name: &QString,
+            queue_only: bool,
+            direction_only: bool,
         );
 
         #[qobject]

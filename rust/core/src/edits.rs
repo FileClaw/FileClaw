@@ -1,5 +1,5 @@
 //! Remote edit sessions outlive the browser tab that initiated the download.
-use crate::store::{ConflictHandling, Job, JobKind, State, Store};
+use crate::store::{ConflictHandling, Job, JobKind, Priority, State, Store};
 use anyhow::{Context, Result, ensure};
 use fileclaw_sftp::browser::{RemotePath, SiteIdentity};
 use fileclaw_sftp::files::is_basename;
@@ -40,7 +40,7 @@ fn enqueue(store: &Store, site: SiteIdentity, paths: TransferPaths) -> Result<Uu
             site,
             paths,
             size: None,
-            priority: true,
+            priority: Priority::High,
             policy: DestinationPolicy::Replace,
             state: State::Waiting,
             kind: JobKind::File,

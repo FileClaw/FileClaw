@@ -902,9 +902,16 @@ ColumnLayout {
         anchors.centerIn: parent
         width: Math.min(420, parent.width - 32)
         modal: true
+        objectName: "deleteDialog"
         title: fileList.remote ? qsTr("Delete remote entries permanently?") : qsTr("Delete local entries permanently?")
         property var entryIds: []
         property string entryNames
+        function confirm() {
+            fileList.deleteEntries(entryIds);
+            close();
+        }
+        // Enter deletes, as the highlighted default button; Escape cancels.
+        onOpened: deleteButton.forceActiveFocus()
 
         contentItem: ColumnLayout {
             Controls.Label {
@@ -920,13 +927,20 @@ ColumnLayout {
             }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
-                Controls.Button { text: qsTr("Cancel"); onClicked: deleteDialog.close() }
                 Controls.Button {
+                    text: qsTr("Cancel")
+                    onClicked: deleteDialog.close()
+                    Keys.onReturnPressed: deleteDialog.close()
+                    Keys.onEnterPressed: deleteDialog.close()
+                }
+                Controls.Button {
+                    id: deleteButton
+                    objectName: "deleteButton"
                     text: qsTr("Delete permanently")
-                    onClicked: {
-                        fileList.deleteEntries(deleteDialog.entryIds);
-                        deleteDialog.close();
-                    }
+                    highlighted: true
+                    onClicked: deleteDialog.confirm()
+                    Keys.onReturnPressed: deleteDialog.confirm()
+                    Keys.onEnterPressed: deleteDialog.confirm()
                 }
             }
         }

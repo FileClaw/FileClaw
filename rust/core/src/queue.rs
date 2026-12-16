@@ -1,7 +1,7 @@
 use crate::store::{ConflictAction, ConflictHandling, Job, Limits, State};
 use anyhow::{Result, ensure};
 use fileclaw_sftp::browser::SiteIdentity;
-use fileclaw_sftp::transfer::{DestinationPolicy, TransferIssue, TransferPaths};
+use fileclaw_sftp::transfer::{DestinationPolicy, FileStamp, TransferIssue, TransferPaths};
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -104,7 +104,7 @@ pub fn next_job<'a>(
         .filter(|(paths, _)| matches!(paths, TransferPaths::Upload { .. }))
         .count();
     let downloading = active.len() - uploading;
-    let mut matching = jobs.iter().filter(|job| {
+    let matching = jobs.iter().filter(|job| {
         if &job.site != site || !matches!(job.state, State::Waiting) {
             return false;
         }
@@ -117,11 +117,11 @@ pub fn next_job<'a>(
                 !destinations_overlap(&job.paths, &job.site, paths, active_site)
             })
     });
-    let first = matching.next()?;
-    if first.priority {
-        return Some(first);
-    }
-    matching.find(|job| job.priority).or(Some(first))
+    // The highest level wins; among equals, the earliest in the queue.
+    matching.fold(None, |best: Option<&Job>, job| match best {
+        Some(best) if best.priority >= job.priority => Some(best),
+        _ => Some(job),
+    })
 }
 
 fn destinations_overlap(
@@ -234,8 +234,16 @@ pub fn transfer_failure(error: anyhow::Error) -> State {
                 checkpoint: None,
             }
         }
-        Some(TransferIssue::DestinationExists) => State::Conflict { replace: true },
-        Some(TransferIssue::ReplacementUnavailable) => State::Conflict { replace: false },
+        Some(TransferIssue::DestinationExists) => State::Conflict {
+            replace: true,
+            source: FileStamp::default(),
+            target: FileStamp::default(),
+        },
+        Some(TransferIssue::ReplacementUnavailable) => State::Conflict {
+            replace: false,
+            source: FileStamp::default(),
+            target: FileStamp::default(),
+        },
         Some(
             TransferIssue::PublicationUncertain { .. }
             | TransferIssue::LocalPublicationUncertain { .. },
@@ -250,7 +258,7 @@ pub fn transfer_failure(error: anyhow::Error) -> State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Attempt, JobKind};
+    use crate::store::{Attempt, JobKind, Priority};
     use fileclaw_sftp::browser::RemotePath;
     use std::path::PathBuf;
 
@@ -276,13 +284,17 @@ mod tests {
         }
     }
 
-    fn queued(site: &SiteIdentity, paths: TransferPaths, priority: bool) -> Job {
+    fn queued(site: &SiteIdentity, paths: TransferPaths, high: bool) -> Job {
         Job {
             id: Uuid::new_v4(),
             site: site.clone(),
             paths,
             size: None,
-            priority,
+            priority: if high {
+                Priority::High
+            } else {
+                Priority::Normal
+            },
             policy: DestinationPolicy::KeepExisting,
             state: State::Waiting,
             kind: JobKind::File,
@@ -313,6 +325,42 @@ mod tests {
         jobs[1].state = State::Cancelled;
         remove_inactive(&mut jobs, &ids);
         assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn a_raised_transfer_takes_the_next_free_slot() {
+        let site = test_site("host", "a");
+        let mut jobs: Vec<_> = (1..=5)
+            .map(|index| queued(&site, download(&format!("/file{index}")), false))
+            .collect();
+        let limits = Limits {
+            transfers: 2,
+            uploads: 0,
+            downloads: 0,
+        };
+        // Two run, and the last of the three waiting is raised to high priority.
+        jobs[0].state = State::Active(Attempt::default());
+        jobs[1].state = State::Active(Attempt::default());
+        jobs[4].priority = Priority::Highest;
+        let (first, second) = (jobs[0].paths.clone(), jobs[1].paths.clone());
+        let running = [(&first, &site), (&second, &site)];
+        assert!(next_job(&jobs, &site, None, limits, &running).is_none());
+        // One finishes: the raised transfer goes before the earlier normal ones.
+        let running = [(&second, &site)];
+        let next = next_job(&jobs, &site, None, limits, &running).unwrap();
+        assert_eq!(next.id, jobs[4].id);
+        // Without it, queue order decides.
+        jobs[4].priority = Priority::Normal;
+        let next = next_job(&jobs, &site, None, limits, &running).unwrap();
+        assert_eq!(next.id, jobs[2].id);
+        // Higher levels go first, and lower ones after the normal ones.
+        jobs[2].priority = Priority::Lowest;
+        jobs[3].priority = Priority::Low;
+        let next = next_job(&jobs, &site, None, limits, &running).unwrap();
+        assert_eq!(next.id, jobs[4].id);
+        jobs[4].priority = Priority::Lowest;
+        let next = next_job(&jobs, &site, None, limits, &running).unwrap();
+        assert_eq!(next.id, jobs[3].id);
     }
 
     #[test]

@@ -17,13 +17,18 @@ Item {
         function requeue_transfers(ids) { requeued = ids; }
         property var removed: []
         function remove_transfers(ids) { removed = ids; }
+        property var resolved: []
+        function resolve_transfer(id, action, name, batch) { resolved = ["once", id, action, name, batch]; }
+        function resolve_transfer_always(id, action, name, queueOnly, directionOnly) {
+            resolved = ["always", id, action, name, queueOnly, directionOnly];
+        }
         property bool transfersRunning: false
         property string transferError: ""
         property var transferRows: [{id: "first", category: "queued", site: "host", source: "/a",
-            direction: "Upload", destination: "/b", total: "1", status: "Waiting", priority: false,
+            direction: "Upload", destination: "/b", total: "1", status: "Waiting", priority: "normal",
             canRemove: true, canCancel: true, canPrioritize: true, canRetry: false, canResume: false,
             canResolve: false, partials: "", bytes: "0", speed: "", remaining: ""}]
-        signal transferConflict(string id, string destination, bool upload, bool canReplace, bool canBatch)
+        signal transferConflict(string id, string destination, bool upload, bool canReplace, string source, var stamps)
         function navigate(path) { visits.visit(path); }
     }
 
@@ -68,6 +73,7 @@ Item {
     SignalSpy { id: transferred; target: sorter; signalName: "transferEntries" }
     SignalSpy { id: edited; target: sorter; signalName: "editEntries" }
     SignalSpy { id: refreshed; target: files; signalName: "refreshRequested" }
+    SignalSpy { id: deleted; target: sorter; signalName: "deleteEntries" }
     TransferQueue {
         id: queue
         y: 250
@@ -895,14 +901,82 @@ Item {
                     + Qt.locale().groupSeparator + "112 bytes");
             backend.transferRows = original;
         }
+        function test_conflictPrompt() {
+            const dialog = findChild(queue, "conflictDialog");
+            backend.transferConflict("job", "/home/me/file.vbk", false, true, "/mnt/file.vbk",
+                                     ["132304031744", "1764579255", "7743995904", "1765925726"]);
+            tryCompare(dialog, "opened", true);
+            const group = Qt.locale().groupSeparator;
+            const texts = [];
+            const collect = item => {
+                if (item.text !== undefined && item.visible) texts.push(item.text);
+                for (const child of item.children) collect(child);
+            };
+            collect(dialog.contentItem);
+            verify(texts.includes("/mnt/file.vbk"));
+            verify(texts.includes("/home/me/file.vbk"));
+            verify(texts.includes("132" + group + "304" + group + "031" + group + "744 B"), texts.join("|"));
+            verify(texts.includes("7" + group + "743" + group + "995" + group + "904 B"));
+            verify(texts.includes("Apply only to downloads"));
+            compare(dialog.action, "replace");
+            dialog.action = "size_or_newer";
+            dialog.footer.accepted();
+            compare(backend.resolved, ["once", "job", "size_or_newer", "", false]);
+            tryCompare(dialog, "visible", false);
+
+            // Without safe replacement only Rename and Skip apply, and Always reaches the others.
+            backend.transferConflict("up", "/remote/a", true, false, "/local/a", ["", "", "", ""]);
+            tryCompare(dialog, "opened", true);
+            compare(dialog.action, "rename");
+            texts.length = 0;
+            collect(dialog.contentItem);
+            verify(texts.includes("Size unknown") && texts.includes("Date unknown"));
+            verify(texts.includes("Apply only to uploads"));
+            dialog.action = "skip";
+            const boxes = [];
+            const collectBoxes = item => {
+                if (item.checkable !== undefined && item.text?.startsWith("A")) boxes.push(item);
+                for (const child of item.children) collectBoxes(child);
+            };
+            collectBoxes(dialog.contentItem);
+            const box = text => boxes.find(item => item.text === text);
+            box("Always use this action").checked = true;
+            box("Apply to current queue only").checked = true;
+            dialog.footer.accepted();
+            compare(backend.resolved, ["always", "up", "skip", "", true, false]);
+            tryCompare(dialog, "visible", false);
+            findChild(queue, "queueTabs").currentIndex = 0;
+        }
+        function test_deletePromptKeys() {
+            const dialog = findChild(sorter, "deleteDialog");
+            // Enter confirms with the default button.
+            deleted.clear();
+            dialog.entryIds = ["1"];
+            dialog.open();
+            tryCompare(dialog, "opened", true);
+            verify(findChild(sorter, "deleteButton").activeFocus);
+            keyClick(Qt.Key_Return);
+            tryCompare(dialog, "visible", false);
+            compare(deleted.count, 1);
+            compare(deleted.signalArguments[0][0], ["1"]);
+            // Escape cancels.
+            dialog.open();
+            tryCompare(dialog, "opened", true);
+            keyClick(Qt.Key_Escape);
+            tryCompare(dialog, "visible", false);
+            compare(deleted.count, 1);
+        }
         function test_queue() {
             const menu = queue.contextMenu();
             mouseClick(queue, 50, 35, Qt.RightButton);
             tryCompare(menu, "opened", true);
             waitForRendering(menu.contentItem);
             compare(menu.entry.id, "first");
-            compare(findChild(queue, "priorityMenu").count, 2);
-            verify(findChild(queue, "priorityMenu").itemAt(0).checked);
+            const levels = findChild(queue, "priorityMenu");
+            compare(levels.count, 5);
+            compare([0, 1, 2, 3, 4].map(index => levels.itemAt(index).text),
+                    ["Highest", "High", "Normal", "Low", "Lowest"]);
+            verify(levels.itemAt(2).checked && !levels.itemAt(1).checked);
             const originalRows = backend.transferRows;
             backend.transferRows = [];
             compare(menu.entry.id, "first");

@@ -55,7 +55,7 @@ EditorDialog {
         { id: "logging", name: qsTr("Logging"), depth: 0 },
         { id: "debug", name: qsTr("Debug"), depth: 0 }
     ]
-    readonly property var actionKeys: ["ask", "replace", "rename", "skip"]
+    readonly property var actionKeys: ["ask", "replace", "newer", "size", "size_or_newer", "rename", "skip"]
     // The page search: null when the field is empty, otherwise the IDs of the pages whose
     // name or settings contain every word typed, in tree order.
     // The desktop's editor for text files. Asking KDE can take about 50 ms after its list of
@@ -228,7 +228,9 @@ EditorDialog {
     }
     component ConflictChoice: Controls.ComboBox {
         Layout.fillWidth: true
-        model: [qsTr("Ask for action"), qsTr("Overwrite"), qsTr("Rename"), qsTr("Skip file")]
+        model: [qsTr("Ask for action"), qsTr("Overwrite"), qsTr("Overwrite if source newer"),
+                qsTr("Overwrite if different size"), qsTr("Overwrite if different size or source newer"),
+                qsTr("Rename"), qsTr("Skip file")]
         Accessible.onPressAction: popup.open()
     }
 

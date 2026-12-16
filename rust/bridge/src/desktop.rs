@@ -2,7 +2,7 @@ use crate::ffi;
 use anyhow::{Context, Result};
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QList, QMap, QMapPair_QString_QVariant, QString, QUrl, QVariant};
-use fileclaw_core::{export, sites::Book, tabs};
+use fileclaw_core::{export, sites::Book, store::Priority, tabs};
 use std::path::PathBuf;
 
 type Map = QMap<QMapPair_QString_QVariant>;
@@ -29,7 +29,9 @@ fn export_row(value: &QVariant) -> Result<export::Row> {
         destination: text(&row, "destination")?,
         total: text(&row, "total")?,
         bytes: text(&row, "bytes")?,
-        priority: flag(&row, "priority")?,
+        priority: Priority::from_key(&text(&row, "priority")?)?
+            .label()
+            .to_owned(),
         status: text(&row, "status")?,
     })
 }

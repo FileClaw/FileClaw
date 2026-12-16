@@ -22,7 +22,7 @@ use crate::files::{EntryKind, FileChange, owner_from_longname, require_basename}
 use crate::proxy::ProxyKind;
 use crate::trace::{Level, SessionMark, Trace};
 use crate::transfer::{
-    DestinationPolicy, TransferControl, TransferIssue, TransferPaths, TransferRequest,
+    DestinationPolicy, FileStamp, TransferControl, TransferIssue, TransferPaths, TransferRequest,
     TransferResult,
 };
 use crate::{RemoteEntry, finish_listing, open_raw_session, open_session, remote_entry};
@@ -935,6 +935,32 @@ impl BrowserSession {
         &self.identity
     }
 
+    /// The SFTP channel transfers share, opened on first use.
+    async fn transfer_sftp(&self, trace: &Trace) -> Result<Arc<SftpSession>> {
+        let mut channel = self.transfer_channel.lock().await;
+        if let Some(sftp) = channel.as_ref() {
+            return Ok(sftp.clone());
+        }
+        trace.log(Level::Verbose, "Trace:", || {
+            "Opening a transfer channel".to_owned()
+        });
+        let opened = tokio::time::timeout(Duration::from_secs(15), open_session(&self.ssh))
+            .await
+            .context("Connecting the transfer channel timed out")??;
+        let sftp = Arc::new(opened);
+        *channel = Some(sftp.clone());
+        Ok(sftp)
+    }
+
+    /// The size and modification time of `paths`' source and destination, for a conflict
+    /// prompt. Unknown where they cannot be read.
+    pub async fn stamps(&self, paths: &TransferPaths) -> (FileStamp, FileStamp) {
+        match self.transfer_sftp(self.trace.trace()).await {
+            Ok(sftp) => paths.stamps(&sftp).await,
+            Err(_) => Default::default(),
+        }
+    }
+
     pub async fn transfer(
         &self,
         paths: &TransferPaths,
@@ -966,22 +992,7 @@ impl BrowserSession {
             format!("{verb} \"{from}\" \"{to}\"")
         });
         let started = std::time::Instant::now();
-        let sftp = {
-            let mut channel = self.transfer_channel.lock().await;
-            if let Some(sftp) = channel.as_ref() {
-                sftp.clone()
-            } else {
-                trace.log(Level::Verbose, "Trace:", || {
-                    "Opening a transfer channel".to_owned()
-                });
-                let opened = tokio::time::timeout(Duration::from_secs(15), open_session(&self.ssh))
-                    .await
-                    .context("Connecting the transfer channel timed out")??;
-                let sftp = Arc::new(opened);
-                *channel = Some(sftp.clone());
-                sftp
-            }
-        };
+        let sftp = self.transfer_sftp(trace).await?;
         let result = paths.transfer(&sftp, request, policy, control).await;
         match &result {
             Ok(TransferResult::Published(bytes)) => trace.log(Level::Info, "Response:", || {

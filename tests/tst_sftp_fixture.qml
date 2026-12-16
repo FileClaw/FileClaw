@@ -298,8 +298,8 @@ Item {
             queue.set_transfer_conflict_action([ids("queued")[0]], "skip");
             compare(queue.transferRows[0].conflictAction, "skip");
             compare(queue.transferRows[1].conflictAction, "ask");
-            queue.set_transfer_priorities(ids("queued"), true);
-            verify(queue.transferRows.every(row => row.priority));
+            queue.set_transfer_priorities(ids("queued"), "high");
+            verify(queue.transferRows.every(row => row.priority === "high"));
             queue.cancel_transfer(ids("queued")[0]);
             queue.requeue_transfers(ids("failed"));
             tryVerify(() => ids("queued").length === 2, 20000, "reset a cancelled job");
@@ -335,9 +335,27 @@ Item {
             tryVerify(() => queue.transfersRunning, 20000, "started another throttled upload");
             tryVerify(() => Number(queue.transferRows[0]?.elapsed) >= 2, 20000, "elapsed time ticks");
             tryVerify(() => Number(queue.transferRows[0]?.bytes) > 0, 20000, "bytes reported");
+            // Starting at once keeps normal priority, and a running transfer's can be changed.
+            compare(queue.transferRows[0].priority, "normal");
+            verify(queue.transferRows[0].canPrioritize);
+            queue.set_transfer_priorities([queue.transferRows[0].id], "highest");
+            tryVerify(() => queue.transferRows[0].priority === "highest", 20000, "raised a running transfer");
             queue.remove_transfers([queue.transferRows[0].id]);
             tryVerify(() => !queue.transfersRunning && queue.transferRows.length === 0, 20000,
                       "removed a running transfer");
+
+            // A real conflict carries both sides' size and time, and "if different size" skips
+            // a file of the same size.
+            queue.apply_transfer_options(false, 0, 0, 0, "_", false);
+            queue.queue_selection(queueTab, queueLocal, [one], true, true, true);
+            tryVerify(() => queue.transferRows[0]?.canResolve, 20000, "a destination conflict");
+            const conflicted = queue.transferRows[0];
+            compare(conflicted.sourceSize, String(512 * 1024));
+            compare(conflicted.targetSize, String(512 * 1024));
+            verify(Number(conflicted.sourceModified) > 0 && Number(conflicted.targetModified) > 0);
+            queue.resolve_transfer_always(conflicted.id, "size", "", true, false);
+            tryVerify(() => queue.transferRows[0]?.status === "Skipped", 20000, "skipped the same size");
+            queue.remove_transfers([queue.transferRows[0].id]);
             queueTab.disconnect();
             files.remove(remote);
         }

@@ -11,7 +11,7 @@ use cxx_qt_lib::{QList, QMap, QMapPair_QString_QVariant, QString, QStringList, Q
 use fileclaw_sftp::browser::{BrowserSession, SiteIdentity};
 use fileclaw_sftp::files::{EntryKind, is_basename};
 use fileclaw_sftp::transfer::{
-    DestinationPolicy, TransferControl, TransferIssue, TransferPaths, TransferRequest,
+    DestinationPolicy, FileStamp, TransferControl, TransferIssue, TransferPaths, TransferRequest,
     TransferResult,
 };
 use tokio::sync::watch;
@@ -27,7 +27,7 @@ use fileclaw_core::queue::{
 };
 use fileclaw_core::store::{
     Attempt, Burst, ConflictAction, ConflictDefaults, ConflictHandling, Job, JobKind, Limits,
-    State, Store, TransferOptions,
+    Priority, State, Store, TransferOptions,
 };
 use fileclaw_sftp::local_names;
 use fileclaw_sftp::throttle::Throttle;
@@ -318,7 +318,9 @@ impl Queue {
         let paused = active.is_some_and(|active| active.control.is_paused());
         let (category, status) = match &job.state {
             State::Waiting if !matching_site => ("queued", "Waiting for the original site"),
-            State::Waiting if job.priority => ("queued", "Queued · High priority"),
+            State::Waiting if job.priority != Priority::Normal => {
+                ("queued", queued_at(job.priority))
+            }
             State::Waiting => ("queued", "Queued"),
             State::Active(_) if active.is_none() => ("failed", "Transfer outcome needs review"),
             State::Active(_) if cancelling => ("queued", "Cancelling"),
@@ -343,8 +345,8 @@ impl Queue {
             ),
             State::Cancelled => ("failed", "Cancelled"),
             State::Skipped => ("failed", "Skipped"),
-            State::Conflict { replace: true } => ("failed", "Destination already exists"),
-            State::Conflict { replace: false } => {
+            State::Conflict { replace: true, .. } => ("failed", "Destination already exists"),
+            State::Conflict { replace: false, .. } => {
                 ("failed", "The server cannot safely replace the destination")
             }
         };
@@ -390,8 +392,25 @@ impl Queue {
             .map(String::from_utf8_lossy)
             .collect::<Vec<_>>()
             .join("\n");
+        // An existing destination's details, for the conflict prompt.
+        let (source_stamp, target_stamp) = match job.state {
+            State::Conflict { source, target, .. } => (source, target),
+            _ => Default::default(),
+        };
+        let stamp = |value: Option<i64>| value.map_or_else(String::new, |value| value.to_string());
         let mut row = QMap::<QMapPair_QString_QVariant>::default();
         for (key, value) in [
+            ("priority", job.priority.key().into()),
+            (
+                "sourceSize",
+                stamp(source_stamp.size.map(|size| size as i64)),
+            ),
+            ("sourceModified", stamp(source_stamp.modified)),
+            (
+                "targetSize",
+                stamp(target_stamp.size.map(|size| size as i64)),
+            ),
+            ("targetModified", stamp(target_stamp.modified)),
             ("id", job.id.to_string()),
             ("category", category.into()),
             ("direction", direction.into()),
@@ -420,7 +439,6 @@ impl Queue {
         }
         for (key, value) in [
             ("isDirectory", job.kind.is_directory()),
-            ("priority", job.priority),
             (
                 "canRemove",
                 !matches!(job.state, State::Active(_) | State::Expanded { .. }),
@@ -448,7 +466,7 @@ impl Queue {
             (
                 "canPrioritize",
                 folder.is_some_and(|group| group.can_prioritize)
-                    || matches!(job.state, State::Waiting),
+                    || matches!(job.state, State::Waiting | State::Active(_)),
             ),
             (
                 "interrupted",
@@ -458,7 +476,7 @@ impl Queue {
             ("canApplyBatch", shares_batch(job, batches)),
             (
                 "canReplace",
-                matches!(job.state, State::Conflict { replace: true }),
+                matches!(job.state, State::Conflict { replace: true, .. }),
             ),
         ] {
             row.insert(QString::from(key), QVariant::from(&value));
@@ -523,7 +541,7 @@ impl ffi::ConnectionBrowser {
         let Some(tab) = (unsafe { tab.as_ref() }) else {
             return;
         };
-        match self.prepare_jobs(tab, local, ids, external, upload, start) {
+        match self.prepare_jobs(tab, local, ids, external, upload) {
             Ok(jobs) => {
                 self.as_mut().set_transfer_error(QString::default());
                 let saved = self.rust().transfers.store().and_then(|store| {
@@ -557,7 +575,6 @@ impl ffi::ConnectionBrowser {
         ids: &QStringList,
         external: bool,
         upload: bool,
-        start: bool,
     ) -> Result<Vec<Job>> {
         ensure!(
             !*tab.busy(),
@@ -647,7 +664,8 @@ impl ffi::ConnectionBrowser {
                     site: session.identity().clone(),
                     paths,
                     size,
-                    priority: start,
+                    // New transfers queue at normal priority, even when they start the queue.
+                    priority: Priority::Normal,
                     policy: DestinationPolicy::KeepExisting,
                     state: State::Waiting,
                     kind: if kind == EntryKind::Directory {
@@ -899,16 +917,27 @@ impl ffi::ConnectionBrowser {
         });
     }
 
-    pub(super) fn set_transfer_priorities(self: Pin<&mut Self>, ids: &QStringList, high: bool) {
+    /// Sets the priority of `ids`, a level key such as "high".
+    pub(super) fn set_transfer_priorities(
+        self: Pin<&mut Self>,
+        ids: &QStringList,
+        level: &QString,
+    ) {
+        let Ok(level) = Priority::from_key(&level.to_string()) else {
+            return;
+        };
         let ids: HashSet<_> = ids
             .iter()
             .filter_map(|id| Uuid::parse_str(&id.to_string()).ok())
             .collect();
         self.edit_queue(|job| {
             if (ids.contains(&job.id) || job.kind.parent().is_some_and(|id| ids.contains(&id)))
-                && matches!(job.state, State::Waiting | State::Expanded { .. })
+                && matches!(
+                    job.state,
+                    State::Waiting | State::Active(_) | State::Expanded { .. }
+                )
             {
-                job.priority = high;
+                job.priority = level;
             }
         });
     }
@@ -932,6 +961,61 @@ impl ffi::ConnectionBrowser {
             )
         });
         self.after_job_edit(result);
+    }
+
+    /// Resolves the conflict `id` with `action` and uses it for the other conflicts too: in
+    /// the queue, in uploads and downloads or only in this transfer's direction, and unless
+    /// `queue_only`, as the default for transfers queued later.
+    pub(super) fn resolve_transfer_always(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        action: &QString,
+        name: &QString,
+        queue_only: bool,
+        direction_only: bool,
+    ) {
+        let Ok(uuid) = Uuid::parse_str(&id.to_string()) else {
+            return;
+        };
+        let result = (|| {
+            let action = ConflictAction::from_key(&action.to_string())?;
+            let store = self.rust().transfers.store()?.clone();
+            let upload = store
+                .jobs()
+                .iter()
+                .find(|job| job.id == uuid)
+                .map(|job| matches!(job.paths, TransferPaths::Upload { .. }))
+                .context("The transfer is no longer available")?;
+            let (uploads, downloads) = if direction_only {
+                (upload, !upload)
+            } else {
+                (true, true)
+            };
+            store.resolve_conflict(uuid, action, &name.to_string(), false)?;
+            store.apply_conflict_action(action, uploads, downloads)?;
+            if !queue_only {
+                let mut defaults = store.conflict_defaults();
+                if uploads {
+                    defaults.uploads = action;
+                }
+                if downloads {
+                    defaults.downloads = action;
+                }
+                store.set_settings(store.limits(), defaults)?;
+                Ok(Some((store.limits(), defaults)))
+            } else {
+                Ok(None)
+            }
+        })();
+        match result {
+            Ok(settings) => {
+                if let Some((limits, defaults)) = settings {
+                    self.as_mut().publish_settings(limits, defaults);
+                }
+                self.after_job_edit(Ok(()));
+            }
+            Err(error) => self.after_job_edit(Err(error)),
+        }
     }
 
     fn edit_job(self: Pin<&mut Self>, id: Uuid, edit: impl FnOnce(&mut Job) -> Result<()>) {
@@ -1108,29 +1192,32 @@ impl ffi::ConnectionBrowser {
         let Some(job) = jobs.iter().find(|job| job.id == id) else {
             return;
         };
-        let State::Conflict { replace } = job.state else {
+        let State::Conflict {
+            replace,
+            source,
+            target,
+        } = job.state
+        else {
             return;
         };
         if !self.rust().transfers.connected_to(&job.site) {
             return;
         }
-        let (upload, destination) = match &job.paths {
-            TransferPaths::Upload { remote, .. } => (true, remote.to_string_lossy()),
-            TransferPaths::Download { local, .. } => (false, local.to_string_lossy()),
+        let (upload, origin, destination) = match &job.paths {
+            TransferPaths::Upload { local, remote } => {
+                (true, local.to_string_lossy(), remote.to_string_lossy())
+            }
+            TransferPaths::Download { remote, local } => {
+                (false, remote.to_string_lossy(), local.to_string_lossy())
+            }
         };
-        let can_batch = job.conflict.batch.is_some_and(|batch| {
-            jobs.iter().any(|other| {
-                other.id != id
-                    && other.conflict.batch == Some(batch)
-                    && other.accepts_batch_action()
-            })
-        });
         self.transfer_conflict(
             &QString::from(id.to_string()),
             &QString::from(destination.as_ref()),
             upload,
             replace,
-            can_batch,
+            &QString::from(origin.as_ref()),
+            &stamp_list(source, target),
         );
     }
 
@@ -1178,9 +1265,14 @@ impl ffi::ConnectionBrowser {
                     .filter_map(|(session, limit)| {
                         let job = queue.eligible(session.identity(), *limit, jobs, limits)?;
                         let position = jobs.iter().position(|row| row.id == job.id)?;
-                        Some((!job.priority, position, job, session.clone()))
+                        Some((
+                            std::cmp::Reverse(job.priority),
+                            position,
+                            job,
+                            session.clone(),
+                        ))
                     })
-                    .min_by_key(|(normal, position, ..)| (*normal, *position))
+                    .min_by_key(|(level, position, ..)| (*level, *position))
             });
             let Some((_, _, job, session)) = candidate else {
                 break;
@@ -1257,11 +1349,19 @@ impl ffi::ConnectionBrowser {
             let published = matches!(result, Ok(TransferResult::Published(_)));
             let conflict = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
                 Some(TransferIssue::DestinationExists | TransferIssue::ReplacementUnavailable)));
+            // Both sides' size and time, for conditional overwrites and the prompt.
+            let stamps = if conflict { Some(session.stamps(&job.paths).await) } else { None };
 
             let saved = tokio::task::spawn_blocking(move || match result {
                 Ok(TransferResult::Expanded(tree)) => store.expand(id, tree),
                 Ok(TransferResult::Published(bytes)) => store.finish(id, State::Succeeded { bytes }),
-                Err(error) => store.finish(id, transfer_failure(error)),
+                Err(error) => {
+                    let mut state = transfer_failure(error);
+                    if let (State::Conflict { source, target, .. }, Some(stamps)) = (&mut state, stamps) {
+                        (*source, *target) = stamps;
+                    }
+                    store.finish(id, state)
+                }
             }).await.context("Recording the transfer outcome").and_then(|result| result);
             completed.send_replace(true);
             let direction = match &job.paths {
@@ -1392,5 +1492,28 @@ impl ffi::ConnectionBrowser {
         self.as_mut().set_failed_transfers(failed);
         self.as_mut().set_successful_transfers(successful);
         self.set_transfer_rows(rows);
+    }
+}
+
+/// A conflict's stamps as QML reads them: source size and time, then the destination's,
+/// each a decimal string, empty when unknown.
+fn stamp_list(source: FileStamp, target: FileStamp) -> QStringList {
+    let text = |value: Option<String>| QString::from(value.unwrap_or_default());
+    let mut list = QStringList::default();
+    for stamp in [source, target] {
+        list.append(text(stamp.size.map(|size| size.to_string())));
+        list.append(text(stamp.modified.map(|time| time.to_string())));
+    }
+    list
+}
+
+/// The Status column for a waiting transfer of `priority` other than normal.
+fn queued_at(priority: Priority) -> &'static str {
+    match priority {
+        Priority::Lowest => "Queued · Lowest priority",
+        Priority::Low => "Queued · Low priority",
+        Priority::Normal => "Queued",
+        Priority::High => "Queued · High priority",
+        Priority::Highest => "Queued · Highest priority",
     }
 }

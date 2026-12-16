@@ -9,7 +9,8 @@ pub struct Row {
     pub destination: String,
     pub total: String,
     pub bytes: String,
-    pub priority: bool,
+    /// The priority's label, such as "High".
+    pub priority: String,
     pub status: String,
 }
 
@@ -18,7 +19,6 @@ fn write_csv(mut out: impl Write, rows: &[Row]) -> io::Result<()> {
         b"Site,Direction,Source,Destination,Total bytes,Transferred bytes,Priority,Status\r\n",
     )?;
     for row in rows {
-        let priority = if row.priority { "High" } else { "Normal" };
         for (index, value) in [
             row.site.as_str(),
             &row.direction,
@@ -26,7 +26,7 @@ fn write_csv(mut out: impl Write, rows: &[Row]) -> io::Result<()> {
             &row.destination,
             &row.total,
             &row.bytes,
-            priority,
+            &row.priority,
             &row.status,
         ]
         .into_iter()
@@ -78,7 +78,7 @@ mod tests {
                 destination: "+a".into(),
                 total: u64::MAX.to_string(),
                 bytes: String::new(),
-                priority: true,
+                priority: "High".into(),
                 status: "@test".into(),
             }],
         )

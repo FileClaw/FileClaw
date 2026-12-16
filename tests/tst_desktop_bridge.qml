@@ -31,13 +31,13 @@ TestCase {
         verify(!browser.restore_tabs("[]", site, true, true, false)[0].connect);
 
         const row = {site: "server", direction: "Upload", source: "-filename", destination: "/file",
-                     total: "18446744073709551615", bytes: "1", priority: false, status: "Waiting"};
-        const snapshot = [row, Object.assign({}, row, {source: "second", priority: true})].slice();
+                     total: "18446744073709551615", bytes: "1", priority: "normal", status: "Waiting"};
+        const snapshot = [row, Object.assign({}, row, {source: "second", priority: "highest"})].slice();
         compare(browser.export_queue(Qt.resolvedUrl("file://" + scratch + "/queue.csv"), snapshot), "");
         compare(files.read(scratch + "/queue.csv"),
                 "Site,Direction,Source,Destination,Total bytes,Transferred bytes,Priority,Status\r\n"
                 + "\"server\",\"Upload\",\"'-filename\",\"/file\",\"18446744073709551615\",\"1\",\"Normal\",\"Waiting\"\r\n"
-                + "\"server\",\"Upload\",\"second\",\"/file\",\"18446744073709551615\",\"1\",\"High\",\"Waiting\"\r\n");
+                + "\"server\",\"Upload\",\"second\",\"/file\",\"18446744073709551615\",\"1\",\"Highest\",\"Waiting\"\r\n");
         verify(browser.export_queue("sftp://server/export", []).length > 0, "only local files can be exported to");
     }
 }

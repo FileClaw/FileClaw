@@ -29,6 +29,15 @@ pub enum DestinationPolicy {
     Replace,
 }
 
+/// A file's size and modification time, as far as they are known, for comparing an
+/// existing destination with its source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+pub struct FileStamp {
+    pub size: Option<u64>,
+    /// Seconds since the epoch.
+    pub modified: Option<i64>,
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub enum TransferPaths {
     Upload {
@@ -77,6 +86,40 @@ mod remote_bytes {
 }
 
 impl TransferPaths {
+    /// The source's and the destination's size and modification time, for a conflict
+    /// prompt. A side that cannot be read stays unknown.
+    pub async fn stamps(&self, sftp: &SftpSession) -> (FileStamp, FileStamp) {
+        async fn remote(sftp: &SftpSession, path: &RemotePath) -> FileStamp {
+            sftp.metadata(path).await.map_or_else(
+                |_| FileStamp::default(),
+                |attrs| FileStamp {
+                    size: attrs.size,
+                    modified: attrs.mtime.map(i64::from),
+                },
+            )
+        }
+        async fn local(path: &Path) -> FileStamp {
+            use std::os::unix::fs::MetadataExt;
+            tokio::fs::metadata(path).await.map_or_else(
+                |_| FileStamp::default(),
+                |metadata| FileStamp {
+                    size: Some(metadata.len()),
+                    modified: Some(metadata.mtime()),
+                },
+            )
+        }
+        match self {
+            Self::Upload {
+                local: source,
+                remote: target,
+            } => (local(source).await, remote(sftp, target).await),
+            Self::Download {
+                remote: source,
+                local: target,
+            } => (remote(sftp, source).await, local(target).await),
+        }
+    }
+
     pub fn rename_destination(&mut self, name: &str) -> Result<()> {
         self.rename_destination_bytes(name.as_bytes())
     }

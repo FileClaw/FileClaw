@@ -7,7 +7,9 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
 use fileclaw_sftp::browser::SiteIdentity;
-use fileclaw_sftp::transfer::{DestinationPolicy, JournalEvent, Recovery, TransferPaths, TreePlan};
+use fileclaw_sftp::transfer::{
+    DestinationPolicy, FileStamp, JournalEvent, Recovery, TransferPaths, TreePlan,
+};
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -145,11 +147,17 @@ impl TransferOptions {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ConflictAction {
     #[default]
     Ask,
     Overwrite,
+    /// Overwrite when the source is newer than the destination, otherwise skip.
+    OverwriteIfNewer,
+    /// Overwrite when the sizes differ, otherwise skip.
+    OverwriteIfSizeDiffers,
+    /// Overwrite when the sizes differ or the source is newer, otherwise skip.
+    OverwriteIfSizeDiffersOrNewer,
     Rename,
     Skip,
 }
@@ -159,6 +167,9 @@ impl ConflictAction {
         match key {
             "ask" => Ok(Self::Ask),
             "replace" => Ok(Self::Overwrite),
+            "newer" => Ok(Self::OverwriteIfNewer),
+            "size" => Ok(Self::OverwriteIfSizeDiffers),
+            "size_or_newer" => Ok(Self::OverwriteIfSizeDiffersOrNewer),
             "rename" => Ok(Self::Rename),
             "skip" => Ok(Self::Skip),
             _ => anyhow::bail!("Invalid file exists action"),
@@ -169,8 +180,35 @@ impl ConflictAction {
         match self {
             Self::Ask => "ask",
             Self::Overwrite => "replace",
+            Self::OverwriteIfNewer => "newer",
+            Self::OverwriteIfSizeDiffers => "size",
+            Self::OverwriteIfSizeDiffersOrNewer => "size_or_newer",
             Self::Rename => "rename",
             Self::Skip => "skip",
+        }
+    }
+
+    /// Whether an overwrite action applies to `source` and `target`: Some(true) to
+    /// overwrite, Some(false) to skip, None when the stamps cannot tell.
+    pub fn overwrites(self, source: FileStamp, target: FileStamp) -> Option<bool> {
+        let newer = source
+            .modified
+            .zip(target.modified)
+            .map(|(source, target)| source > target);
+        let differs = source
+            .size
+            .zip(target.size)
+            .map(|(source, target)| source != target);
+        match self {
+            Self::Overwrite => Some(true),
+            Self::OverwriteIfNewer => newer,
+            Self::OverwriteIfSizeDiffers => differs,
+            Self::OverwriteIfSizeDiffersOrNewer => match (differs, newer) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            Self::Ask | Self::Rename | Self::Skip => None,
         }
     }
 }
@@ -199,13 +237,84 @@ impl ConflictHandling {
     }
 }
 
+/// How soon a waiting transfer starts: a higher level first, then queue order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    Lowest,
+    Low,
+    #[default]
+    Normal,
+    High,
+    Highest,
+}
+
+impl Priority {
+    pub const ALL: [Self; 5] = [
+        Self::Lowest,
+        Self::Low,
+        Self::Normal,
+        Self::High,
+        Self::Highest,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Lowest => "lowest",
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Highest => "highest",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.key() == key)
+            .with_context(|| format!("Invalid priority {key}"))
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lowest => "Lowest",
+            Self::Low => "Low",
+            Self::Normal => "Normal",
+            Self::High => "High",
+            Self::Highest => "Highest",
+        }
+    }
+}
+
+impl Serialize for Priority {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// Reads a level, or the true/false of queues saved when there were only High and Normal.
+impl<'de> Deserialize<'de> for Priority {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            High(bool),
+            Level(String),
+        }
+        match Saved::deserialize(deserializer)? {
+            Saved::High(true) => Ok(Self::High),
+            Saved::High(false) => Ok(Self::Normal),
+            Saved::Level(key) => Self::from_key(&key).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Job {
     pub id: Uuid,
     pub site: SiteIdentity,
     pub paths: TransferPaths,
     pub size: Option<u64>,
-    pub priority: bool,
+    pub priority: Priority,
     pub policy: DestinationPolicy,
     pub state: State,
     #[serde(default)]
@@ -227,16 +336,31 @@ impl Job {
             )
     }
 
-    fn apply_rule(&mut self, replace: bool) -> Result<()> {
-        self.state = State::Conflict { replace };
+    /// Applies the conflict action to a destination that exists. `source` and `target`
+    /// decide the conditional overwrites; when they cannot, the user is asked.
+    fn apply_rule(&mut self, replace: bool, source: FileStamp, target: FileStamp) -> Result<()> {
+        self.state = State::Conflict {
+            replace,
+            source,
+            target,
+        };
         match self.conflict.action {
             ConflictAction::Ask => {}
             ConflictAction::Skip => self.state = State::Skipped,
-            ConflictAction::Overwrite if replace => {
-                self.policy = DestinationPolicy::Replace;
-                self.state = State::Waiting;
+            action @ (ConflictAction::Overwrite
+            | ConflictAction::OverwriteIfNewer
+            | ConflictAction::OverwriteIfSizeDiffers
+            | ConflictAction::OverwriteIfSizeDiffersOrNewer) => {
+                match action.overwrites(source, target) {
+                    Some(true) if replace => {
+                        self.policy = DestinationPolicy::Replace;
+                        self.state = State::Waiting;
+                    }
+                    Some(false) => self.state = State::Skipped,
+                    // The server cannot replace it, or the stamps cannot tell: ask.
+                    _ => {}
+                }
             }
-            ConflictAction::Overwrite => {}
             ConflictAction::Rename => {
                 if self.conflict.rename_index >= 9_999 {
                     return Ok(());
@@ -320,6 +444,11 @@ pub enum State {
     Skipped,
     Conflict {
         replace: bool,
+        /// The source and the existing destination when the conflict arose.
+        #[serde(default)]
+        source: FileStamp,
+        #[serde(default)]
+        target: FileStamp,
     },
     Interrupted {
         partial: Option<Vec<u8>>,
@@ -721,9 +850,14 @@ impl Store {
             {
                 job.retained_partials.push(partial.clone());
             }
-            if let State::Conflict { replace } = state {
+            if let State::Conflict {
+                replace,
+                source,
+                target,
+            } = state
+            {
                 // A batch decision can arrive while a sibling is streaming.
-                if let Err(error) = job.apply_rule(replace) {
+                if let Err(error) = job.apply_rule(replace, source, target) {
                     job.state =
                         State::Failed(format!("Could not rename the destination · {error:#}"));
                 }
@@ -764,7 +898,12 @@ impl Store {
                 .iter_mut()
                 .find(|job| job.id == id)
                 .context("The transfer is no longer available")?;
-            let State::Conflict { replace } = job.state else {
+            let State::Conflict {
+                replace,
+                source,
+                target,
+            } = job.state
+            else {
                 anyhow::bail!("This transfer has no destination conflict");
             };
             ensure!(
@@ -772,7 +911,7 @@ impl Store {
                 "Choose an action for this conflict"
             );
             ensure!(
-                replace || action != ConflictAction::Overwrite,
+                replace || action.overwrites(source, target) != Some(true),
                 "The server cannot safely replace this destination"
             );
             let batch = job.conflict.batch.filter(|_| apply_batch);
@@ -786,7 +925,7 @@ impl Store {
                 job.state = State::Waiting;
             } else {
                 job.conflict.action = action;
-                job.apply_rule(replace)?;
+                job.apply_rule(replace, source, target)?;
             }
 
             if let Some(batch) = batch {
@@ -796,12 +935,60 @@ impl Store {
                         && sibling.accepts_batch_action()
                 }) {
                     sibling.conflict.action = action;
-                    if let State::Conflict { replace } = sibling.state
-                        && let Err(error) = sibling.apply_rule(replace)
+                    if let State::Conflict {
+                        replace,
+                        source,
+                        target,
+                    } = sibling.state
+                        && let Err(error) = sibling.apply_rule(replace, source, target)
                     {
                         sibling.state =
                             State::Failed(format!("Could not rename the destination · {error:#}"));
                     }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Applies `action` to every queued transfer in the chosen directions that has not
+    /// finished: conflicts now, waiting transfers when they meet one.
+    pub fn apply_conflict_action(
+        &self,
+        action: ConflictAction,
+        uploads: bool,
+        downloads: bool,
+    ) -> Result<()> {
+        ensure!(
+            action != ConflictAction::Ask,
+            "Choose an action for this conflict"
+        );
+        self.edit(|jobs| {
+            for job in jobs.iter_mut().filter(|job| {
+                job.conflict.batch.is_some()
+                    && match job.paths {
+                        TransferPaths::Upload { .. } => uploads,
+                        TransferPaths::Download { .. } => downloads,
+                    }
+            }) {
+                match job.state {
+                    State::Waiting => {
+                        job.conflict.action = action;
+                        job.policy = DestinationPolicy::KeepExisting;
+                    }
+                    State::Conflict {
+                        replace,
+                        source,
+                        target,
+                    } => {
+                        job.conflict.action = action;
+                        if let Err(error) = job.apply_rule(replace, source, target) {
+                            job.state = State::Failed(format!(
+                                "Could not rename the destination · {error:#}"
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(())
@@ -989,7 +1176,7 @@ mod tests {
                 remote: RemotePath::from(b"/remote/destination-\xfe.bin".as_slice()),
             },
             size: Some(12),
-            priority: true,
+            priority: Priority::High,
             policy: DestinationPolicy::KeepExisting,
             state,
             kind: JobKind::File,
@@ -1054,7 +1241,7 @@ mod tests {
         let store = Store::open(directory.path().to_owned()).unwrap();
         let jobs = store.jobs();
         assert_eq!(jobs[0].id, queued_id);
-        assert!(jobs[0].priority && matches!(jobs[0].state, State::Waiting));
+        assert!(jobs[0].priority == Priority::High && matches!(jobs[0].state, State::Waiting));
         let TransferPaths::Upload { local, remote } = &jobs[0].paths else {
             panic!("expected upload")
         };
@@ -1164,15 +1351,192 @@ mod tests {
         assert_eq!(file.version, VERSION);
     }
 
+    fn stamp(size: u64, modified: i64) -> FileStamp {
+        FileStamp {
+            size: Some(size),
+            modified: Some(modified),
+        }
+    }
+
+    #[test]
+    fn priorities_save_as_levels_and_read_the_old_flag() {
+        for level in Priority::ALL {
+            let saved = serde_json::to_string(&level).unwrap();
+            assert_eq!(saved, format!("\"{}\"", level.key()));
+            assert_eq!(serde_json::from_str::<Priority>(&saved).unwrap(), level);
+        }
+        assert_eq!(
+            serde_json::from_str::<Priority>("true").unwrap(),
+            Priority::High
+        );
+        assert_eq!(
+            serde_json::from_str::<Priority>("false").unwrap(),
+            Priority::Normal
+        );
+        assert!(serde_json::from_str::<Priority>("\"urgent\"").is_err());
+        assert!(Priority::Lowest < Priority::Low && Priority::High < Priority::Highest);
+    }
+
+    #[test]
+    fn conditional_overwrites_compare_size_and_time() {
+        use ConflictAction::*;
+        let same = stamp(10, 100);
+        let newer = stamp(10, 200);
+        let bigger = stamp(20, 100);
+        let older_and_bigger = stamp(20, 50);
+        let unknown = FileStamp::default();
+        let cases = [
+            (Overwrite, same, same, Some(true)),
+            (OverwriteIfNewer, newer, same, Some(true)),
+            (OverwriteIfNewer, same, newer, Some(false)),
+            (OverwriteIfNewer, same, same, Some(false)),
+            (OverwriteIfNewer, unknown, same, None),
+            (OverwriteIfSizeDiffers, bigger, same, Some(true)),
+            (OverwriteIfSizeDiffers, newer, same, Some(false)),
+            (OverwriteIfSizeDiffers, same, unknown, None),
+            (
+                OverwriteIfSizeDiffersOrNewer,
+                older_and_bigger,
+                same,
+                Some(true),
+            ),
+            (OverwriteIfSizeDiffersOrNewer, newer, same, Some(true)),
+            (OverwriteIfSizeDiffersOrNewer, same, same, Some(false)),
+            // A known difference decides even when the other comparison cannot be made.
+            (
+                OverwriteIfSizeDiffersOrNewer,
+                FileStamp {
+                    size: Some(20),
+                    modified: None,
+                },
+                same,
+                Some(true),
+            ),
+            (OverwriteIfSizeDiffersOrNewer, unknown, same, None),
+            (Rename, newer, same, None),
+        ];
+        for (action, source, target, expected) in cases {
+            assert_eq!(
+                action.overwrites(source, target),
+                expected,
+                "{} {source:?} {target:?}",
+                action.key()
+            );
+            assert_eq!(ConflictAction::from_key(action.key()).unwrap(), action);
+        }
+    }
+
+    #[test]
+    fn conditional_rules_overwrite_skip_or_ask() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let conflict = |source, target| {
+            let mut job = job(State::Active(Attempt::default()));
+            job.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::OverwriteIfNewer);
+            (job, source, target)
+        };
+        let cases = [
+            conflict(stamp(1, 200), stamp(1, 100)),
+            conflict(stamp(1, 100), stamp(1, 200)),
+            conflict(FileStamp::default(), stamp(1, 200)),
+        ];
+        let ids: Vec<_> = cases.iter().map(|(job, ..)| job.id).collect();
+        store
+            .edit(|jobs| {
+                jobs.extend(cases.iter().map(|(job, ..)| job.clone()));
+                Ok(())
+            })
+            .unwrap();
+        for (id, (_, source, target)) in ids.iter().zip(cases) {
+            store
+                .finish(
+                    *id,
+                    State::Conflict {
+                        replace: true,
+                        source,
+                        target,
+                    },
+                )
+                .unwrap();
+        }
+        let jobs = store.jobs();
+        assert!(matches!(jobs[0].state, State::Waiting));
+        assert!(jobs[0].policy == DestinationPolicy::Replace);
+        assert!(matches!(jobs[1].state, State::Skipped));
+        assert!(
+            matches!(jobs[2].state, State::Conflict { .. }),
+            "unknown times ask"
+        );
+    }
+
+    #[test]
+    fn always_use_applies_to_queued_transfers_in_the_chosen_directions() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let batch = Uuid::new_v4();
+        let conflicted = || {
+            let mut job = job(State::Conflict {
+                replace: true,
+                source: stamp(1, 100),
+                target: stamp(1, 200),
+            });
+            job.conflict = ConflictHandling::new(batch, ConflictAction::Ask);
+            job
+        };
+        let mut waiting = job(State::Waiting);
+        waiting.conflict = ConflictHandling::new(batch, ConflictAction::Ask);
+        let mut download = conflicted();
+        download.paths = TransferPaths::Download {
+            remote: RemotePath::from(b"/remote/file".as_slice()),
+            local: PathBuf::from("/local/file"),
+        };
+        let jobs = [conflicted(), waiting, download];
+        store
+            .edit(|queue| {
+                queue.extend(jobs.iter().cloned());
+                Ok(())
+            })
+            .unwrap();
+        store
+            .apply_conflict_action(ConflictAction::OverwriteIfNewer, true, false)
+            .unwrap();
+        let jobs = store.jobs();
+        // The source is older, so the upload conflict is skipped.
+        assert!(matches!(jobs[0].state, State::Skipped));
+        assert!(jobs[1].conflict.action == ConflictAction::OverwriteIfNewer);
+        assert!(
+            matches!(jobs[2].state, State::Conflict { .. }),
+            "downloads are left"
+        );
+        assert!(jobs[2].conflict.action == ConflictAction::Ask);
+        assert!(
+            store
+                .apply_conflict_action(ConflictAction::Ask, true, true)
+                .is_err()
+        );
+    }
+
     #[test]
     fn applies_a_batch_choice_to_existing_and_future_conflicts_only_in_that_batch() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_owned()).unwrap();
         let batch = Uuid::new_v4();
-        let mut current = job(State::Conflict { replace: true });
-        let mut already_conflicted = job(State::Conflict { replace: false });
+        let mut current = job(State::Conflict {
+            replace: true,
+            source: FileStamp::default(),
+            target: FileStamp::default(),
+        });
+        let mut already_conflicted = job(State::Conflict {
+            replace: false,
+            source: FileStamp::default(),
+            target: FileStamp::default(),
+        });
         let mut streaming = job(State::Active(Attempt::default()));
-        let mut unrelated = job(State::Conflict { replace: true });
+        let mut unrelated = job(State::Conflict {
+            replace: true,
+            source: FileStamp::default(),
+            target: FileStamp::default(),
+        });
         for job in [&mut current, &mut already_conflicted, &mut streaming] {
             job.conflict = ConflictHandling::new(batch, ConflictAction::Ask);
         }
@@ -1189,7 +1553,14 @@ mod tests {
             .resolve_conflict(id, ConflictAction::Rename, "chosen.bin", true)
             .unwrap();
         store
-            .finish(streaming_id, State::Conflict { replace: true })
+            .finish(
+                streaming_id,
+                State::Conflict {
+                    replace: true,
+                    source: FileStamp::default(),
+                    target: FileStamp::default(),
+                },
+            )
             .unwrap();
         let jobs = store.jobs();
         for (job, expected) in jobs.iter().zip([
@@ -1204,7 +1575,10 @@ mod tests {
             };
             assert_eq!(remote.as_bytes(), expected);
         }
-        assert!(matches!(jobs[3].state, State::Conflict { replace: true }));
+        assert!(matches!(
+            jobs[3].state,
+            State::Conflict { replace: true, .. }
+        ));
     }
 
     #[test]
@@ -1221,7 +1595,16 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        store.finish(id, State::Conflict { replace: true }).unwrap();
+        store
+            .finish(
+                id,
+                State::Conflict {
+                    replace: true,
+                    source: FileStamp::default(),
+                    target: FileStamp::default(),
+                },
+            )
+            .unwrap();
         assert!(matches!(store.jobs()[0].state, State::Waiting));
         assert!(store.jobs()[0].policy == DestinationPolicy::Replace);
         store
@@ -1231,11 +1614,18 @@ mod tests {
             })
             .unwrap();
         store
-            .finish(id, State::Conflict { replace: false })
+            .finish(
+                id,
+                State::Conflict {
+                    replace: false,
+                    source: FileStamp::default(),
+                    target: FileStamp::default(),
+                },
+            )
             .unwrap();
         assert!(matches!(
             store.jobs()[0].state,
-            State::Conflict { replace: false }
+            State::Conflict { replace: false, .. }
         ));
         assert!(
             store
@@ -1296,7 +1686,7 @@ mod tests {
             .unwrap();
         store
             .change_job(ids[1], |job| {
-                job.priority = false;
+                job.priority = Priority::Normal;
                 Ok(())
             })
             .unwrap();
@@ -1319,7 +1709,7 @@ mod tests {
         assert!(
             matches!(&restored[0].state, State::Interrupted { partial: Some(path), .. } if path == b"/remote/part")
         );
-        assert!(!restored[1].priority);
+        assert!(restored[1].priority == Priority::Normal);
         // Opening folded the journal into a new snapshot.
         assert_eq!(journal_lines(copy.path()), 1);
     }
@@ -1407,7 +1797,7 @@ mod tests {
             .unwrap();
         store
             .change_job(id, |job| {
-                job.priority = false;
+                job.priority = Priority::Normal;
                 Ok(())
             })
             .unwrap();
@@ -1420,7 +1810,7 @@ mod tests {
         drop(journal);
         let reopened = Store::open(copy.path().to_owned()).unwrap();
         assert_eq!(reopened.jobs().len(), 1);
-        assert!(!reopened.jobs()[0].priority);
+        assert!(reopened.jobs()[0].priority == Priority::Normal);
     }
 
     #[test]
@@ -1437,7 +1827,7 @@ mod tests {
             .unwrap();
         store
             .change_job(id, |job| {
-                job.priority = false;
+                job.priority = Priority::Normal;
                 Ok(())
             })
             .unwrap();
