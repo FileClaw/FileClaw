@@ -1030,6 +1030,7 @@ mod tests {
                     prefix: [4; 32],
                     source: [5; 32],
                     size: 12,
+                    identity: None,
                 }),
             )
             .unwrap();

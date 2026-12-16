@@ -2523,6 +2523,12 @@ Kirigami.ApplicationWindow {
                         }
                     }
                 }
+                Controls.Label {
+                    objectName: "transferSpeed"
+                    visible: text.length > 0
+                    text: queue.speedSummary
+                    Accessible.name: qsTr("Transfer speed")
+                }
                 Controls.Label { text: queue.summary }
                 Kirigami.Separator {
                     Layout.leftMargin: Kirigami.Units.smallSpacing

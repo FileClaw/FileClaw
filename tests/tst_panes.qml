@@ -15,6 +15,8 @@ Item {
         property bool processing: false
         property var requeued: []
         function requeue_transfers(ids) { requeued = ids; }
+        property var removed: []
+        function remove_transfers(ids) { removed = ids; }
         property bool transfersRunning: false
         property string transferError: ""
         property var transferRows: [{id: "first", category: "queued", site: "host", source: "/a",
@@ -858,6 +860,39 @@ Item {
                 }
             }
             tabs.currentIndex = 0;
+            backend.transferRows = original;
+        }
+        function test_queueSpeedAndDelete() {
+            const original = backend.transferRows;
+            const row = (id, direction, speed, canRemove, canCancel) => Object.assign({}, original[0],
+                { id, direction, speed, canRemove, canCancel: canCancel ?? true });
+            // "up" is finalizing: it can be neither removed nor stopped.
+            backend.transferRows = [row("up", "Upload", "2048", false, false), row("down", "Download", "1024", false),
+                                    row("down2", "Download", "1024", true), row("idle", "Download", "", true)];
+            queue.sizeFormat = { mode: 1, thousandsSeparator: true, decimals: 1 };
+            const point = Qt.locale().decimalPoint;
+            compare(queue.speedSummary, "↓ 2" + point + "0 KiB/s  ↑ 2" + point + "0 KiB/s");
+            // Del removes the selection at once, stopping running transfers ("down") and keeping
+            // those that can no longer be stopped.
+            mouseClick(queue, 50, 35, Qt.LeftButton);
+            keyClick(Qt.Key_Down, Qt.ShiftModifier);
+            compare(findChild(queue, "transferList").selectedIds, ["up", "down"]);
+            backend.removed = [];
+            keyClick(Qt.Key_Delete);
+            compare(backend.removed, ["down"]);
+            backend.transferRows = [row("idle", "Download", "", true)];
+            compare(queue.speedSummary, "");
+            // The line under a running transfer.
+            compare(queue.clock(3725), "01:02:05");
+            compare(queue.clock(""), "00:00:00");
+            const running = Object.assign({}, original[0], { bytes: "500", total: "2000", speed: "1024" });
+            compare(queue.fraction(running), 0.25);
+            compare(queue.fraction(Object.assign({}, running, { total: "" })), -1);
+            compare(queue.progressText(running), "500 B (1" + point + "0 KiB/s)");
+            queue.sizeFormat = { mode: 0, thousandsSeparator: true, decimals: 1 };
+            compare(queue.progressText(Object.assign({}, running, { bytes: "5694554112", speed: "" })),
+                    "5" + Qt.locale().groupSeparator + "694" + Qt.locale().groupSeparator + "554"
+                    + Qt.locale().groupSeparator + "112 bytes");
             backend.transferRows = original;
         }
         function test_queue() {

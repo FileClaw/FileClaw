@@ -14,9 +14,25 @@ const CHECKPOINT_BYTES: u64 = 1024 * 1024;
 pub struct Recovery {
     pub partial: Vec<u8>,
     pub offset: u64,
+    /// SHA-256 of the partial's first `offset` bytes.
     pub prefix: [u8; 32],
+    /// SHA-256 of the whole source, in records saved before [`Self::identity`] existed.
+    /// Unused once `identity` is set.
     pub source: [u8; 32],
     pub size: u64,
+    /// The source's size and modification time when the transfer began. A resume goes on
+    /// only while both still match, so the source is not read in advance. Older records
+    /// lack it and check [`Self::source`] instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SourceIdentity>,
+}
+
+/// What identifies a transfer source between attempts: its size and modification time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct SourceIdentity {
+    pub size: u64,
+    /// Seconds since the epoch, when the server reports it.
+    pub modified: Option<i64>,
 }
 
 impl Recovery {
@@ -45,30 +61,58 @@ pub(super) struct Checkpoints {
 }
 
 impl Checkpoints {
+    /// Starts recording checkpoints for a source identified by `identity`. Only a resume of
+    /// a record saved by an older version reads the source, to check its saved hash.
     pub(super) async fn prepare(
         input: &mut (impl AsyncRead + AsyncSeek + Unpin),
+        identity: Option<SourceIdentity>,
         path: Vec<u8>,
         control: &TransferControl,
     ) -> Result<Option<Self>> {
         if control.journal.is_none() {
             return Ok(None);
         }
-        let (size, source) = hash_contents(input, control).await?;
-        input.rewind().await?;
+        // Without a size there is nothing to resume against: transfer without checkpoints.
+        let Some(identity) = identity else {
+            ensure!(
+                control.recovery.is_none(),
+                "The server no longer reports the source size, so the transfer cannot resume"
+            );
+            return Ok(None);
+        };
+        let mut record = Recovery {
+            partial: path,
+            offset: 0,
+            prefix: [0; 32],
+            source: [0; 32],
+            size: identity.size,
+            identity: Some(identity),
+        };
         if let Some(saved) = &control.recovery {
             ensure!(
-                saved.partial == path && saved.size == size && saved.source == source,
+                saved.partial == record.partial && saved.size == identity.size,
                 "The source or saved partial location changed"
             );
+            match saved.identity {
+                Some(previous) => ensure!(
+                    previous == identity,
+                    "The source changed since the transfer was interrupted"
+                ),
+                None => {
+                    let (size, source) = hash_contents(input, control).await?;
+                    input.rewind().await?;
+                    ensure!(
+                        size == saved.size && source == saved.source,
+                        "The source or saved partial location changed"
+                    );
+                    // The resumed transfer goes on checking the old way.
+                    record.identity = None;
+                    record.source = source;
+                }
+            }
         }
         Ok(Some(Self {
-            record: Recovery {
-                partial: path,
-                offset: 0,
-                prefix: [0; 32],
-                source,
-                size,
-            },
+            record,
             digest: Sha256::new(),
         }))
     }
@@ -85,9 +129,10 @@ impl Checkpoints {
             (saved.offset..=saved.size).contains(&length),
             "The partial length is outside the saved range"
         );
+        // The partial must still hold what was recorded. The source is not read again: its
+        // identity was checked in `prepare`.
         let mut remaining = saved.offset;
         let mut buffer = vec![0; 64 * 1024];
-        let mut source = vec![0; buffer.len()];
         while remaining != 0 {
             control.wait_running().await?;
             let n = remaining.min(buffer.len() as u64) as usize;
@@ -95,14 +140,6 @@ impl Checkpoints {
                 .read_exact(&mut buffer[..n])
                 .await
                 .context("Reading the saved partial")?;
-            input
-                .read_exact(&mut source[..n])
-                .await
-                .context("Reading the source prefix")?;
-            ensure!(
-                buffer[..n] == source[..n],
-                "The saved partial content changed or no longer matches the source prefix"
-            );
             self.digest.update(&buffer[..n]);
             remaining -= n as u64;
         }
@@ -110,7 +147,11 @@ impl Checkpoints {
         ensure!(actual == saved.prefix, "The saved partial content changed");
         input.seek(SeekFrom::Start(saved.offset)).await?;
         output.seek(SeekFrom::Start(saved.offset)).await?;
-        self.record = saved.clone();
+        self.record = Recovery {
+            identity: self.record.identity,
+            source: self.record.source,
+            ..saved.clone()
+        };
         Ok(())
     }
 
@@ -137,6 +178,23 @@ impl Checkpoints {
         Ok(())
     }
 
+    /// Whether the finished partial must be read back and compared with the source hash
+    /// of an older record.
+    pub(super) fn checks_partial(&self) -> bool {
+        self.record.identity.is_none()
+    }
+
+    /// Whether the source still has the size and modification time it had at the start.
+    pub(super) fn verify_source(&self, identity: SourceIdentity) -> Result<()> {
+        if let Some(expected) = self.record.identity {
+            ensure!(
+                expected == identity,
+                "The source changed while it was being transferred"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) async fn verify_partial(
         &self,
         output: &mut (impl AsyncRead + Unpin),
@@ -151,11 +209,17 @@ impl Checkpoints {
     }
 
     pub(super) fn verify(&self, bytes: u64) -> Result<()> {
-        let actual: [u8; 32] = self.digest.clone().finalize().into();
         ensure!(
-            bytes == self.record.size && actual == self.record.source,
+            bytes == self.record.size,
             "The source changed while it was being transferred"
         );
+        if self.record.identity.is_none() {
+            let actual: [u8; 32] = self.digest.clone().finalize().into();
+            ensure!(
+                actual == self.record.source,
+                "The source changed while it was being transferred"
+            );
+        }
         Ok(())
     }
 }
@@ -193,6 +257,7 @@ mod tests {
             prefix: [0; 32],
             source: [0; 32],
             size: 2,
+            identity: None,
         }
     }
 

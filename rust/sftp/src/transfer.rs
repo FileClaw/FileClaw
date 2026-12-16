@@ -20,7 +20,7 @@ use crate::files::require_basename;
 mod recovery;
 mod tree;
 use recovery::Checkpoints;
-pub use recovery::Recovery;
+pub use recovery::{Recovery, SourceIdentity};
 pub use tree::{TransferRequest, TransferResult, TreeEntry, TreePlan};
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -441,8 +441,14 @@ async fn upload_from(
     } else {
         directory.join(format!(".fileclaw-{}.part", Uuid::new_v4()))
     };
-    let mut checkpoints =
-        Checkpoints::prepare(&mut input, partial.as_bytes().to_vec(), control).await?;
+    let identity = local_identity(&input).await?;
+    let mut checkpoints = Checkpoints::prepare(
+        &mut input,
+        Some(identity),
+        partial.as_bytes().to_vec(),
+        control,
+    )
+    .await?;
     control
         .record(JournalEvent::PartialPlanned(partial.as_bytes().to_vec()))
         .await?;
@@ -510,7 +516,14 @@ async fn upload_from(
         let bytes = streamed?;
         flushed?;
         closed?;
-        if saved.is_some() {
+        if let Some(checkpoint) = &checkpoints {
+            checkpoint.verify_source(local_identity(&input).await?)?;
+        }
+        if saved.is_some()
+            && checkpoints
+                .as_ref()
+                .is_some_and(Checkpoints::checks_partial)
+        {
             tree::verify_remote_path(sftp, &partial).await?;
             let mut reader = sftp.open(&partial).await?;
             checkpoints
@@ -650,8 +663,14 @@ async fn download_into(
         format!(".fileclaw-{}.part", Uuid::new_v4())
     };
     let partial = display_destination.with_file_name(&partial_name);
-    let mut checkpoints =
-        Checkpoints::prepare(&mut input, partial.as_os_str().as_bytes().to_vec(), control).await?;
+    let identity = remote_identity(&metadata);
+    let mut checkpoints = Checkpoints::prepare(
+        &mut input,
+        identity,
+        partial.as_os_str().as_bytes().to_vec(),
+        control,
+    )
+    .await?;
     control
         .record(JournalEvent::PartialPlanned(
             partial.as_os_str().as_bytes().to_vec(),
@@ -714,7 +733,16 @@ async fn download_into(
     )
     .await;
     let closed = input.shutdown().await.context("Closing the remote reader");
-    let bytes = match streamed.and_then(|bytes| closed.map(|()| bytes)) {
+    let unchanged = match (&streamed, &checkpoints) {
+        (Ok(_), Some(checkpoint)) => match sftp.symlink_metadata(source).await {
+            Ok(current) => remote_identity(&current)
+                .context("The server no longer reports the source size")
+                .and_then(|identity| checkpoint.verify_source(identity)),
+            Err(error) => Err(error).context("Inspecting the remote download source"),
+        },
+        _ => Ok(()),
+    };
+    let bytes = match streamed.and_then(|bytes| closed.and(unchanged).map(|()| bytes)) {
         Ok(bytes) => bytes,
         Err(error) => {
             if !matches!(error.downcast_ref(), Some(TransferIssue::Cancelled))
@@ -739,12 +767,17 @@ async fn download_into(
         return Err(error).context("Flushing the local partial");
     }
     let opened = if saved.is_some() {
-        output.rewind().await?;
-        checkpoints
+        if checkpoints
             .as_ref()
-            .context("Missing recovery journal")?
-            .verify_partial(&mut output, control)
-            .await?;
+            .is_some_and(Checkpoints::checks_partial)
+        {
+            output.rewind().await?;
+            checkpoints
+                .as_ref()
+                .context("Missing recovery journal")?
+                .verify_partial(&mut output, control)
+                .await?;
+        }
         Some(output.into_std().await)
     } else {
         drop(output);
@@ -846,6 +879,27 @@ async fn copy(
             }
         }
     }
+}
+
+/// A local source's size and modification time.
+async fn local_identity(file: &File) -> Result<SourceIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file
+        .metadata()
+        .await
+        .context("Inspecting the local upload source")?;
+    Ok(SourceIdentity {
+        size: metadata.len(),
+        modified: Some(metadata.mtime()),
+    })
+}
+
+/// A remote source's size and modification time, if the server reports its size.
+fn remote_identity(metadata: &FileAttributes) -> Option<SourceIdentity> {
+    Some(SourceIdentity {
+        size: metadata.size?,
+        modified: metadata.mtime.map(i64::from),
+    })
 }
 
 fn remote_parent(path: &RemotePath) -> Result<RemotePath> {

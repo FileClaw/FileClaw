@@ -95,6 +95,8 @@ struct Active {
     bytes: u64,
     progress: watch::Receiver<u64>,
     sampled_at: Instant,
+    /// When the transfer began, for the elapsed time.
+    started: Instant,
     speed: Speed,
     publishing: bool,
     paused: bool,
@@ -371,6 +373,15 @@ impl Queue {
             } else {
                 (String::new(), String::new())
             };
+        // Whole seconds since the transfer began, while it runs.
+        let elapsed = active
+            .filter(|_| matches!(job.state, State::Active(_)))
+            .map_or_else(String::new, |item| {
+                item.sampled_at
+                    .saturating_duration_since(item.started)
+                    .as_secs()
+                    .to_string()
+            });
         let partials = job
             .retained_partials
             .iter()
@@ -397,6 +408,7 @@ impl Queue {
             ),
             ("speed", speed),
             ("remaining", remaining),
+            ("elapsed", elapsed),
             ("bytes", bytes.to_string()),
             ("partials", partials),
             (
@@ -797,11 +809,47 @@ impl ffi::ConnectionBrowser {
         });
     }
 
-    pub(super) fn remove_transfers(self: Pin<&mut Self>, ids: &QStringList) {
-        let ids: HashSet<_> = ids
+    /// Removes the jobs `ids` and the files of any folders among them. Running transfers
+    /// are stopped and leave the queue once they have stopped.
+    pub(super) fn remove_transfers(mut self: Pin<&mut Self>, ids: &QStringList) {
+        let mut ids: HashSet<_> = ids
             .iter()
             .filter_map(|id| Uuid::parse_str(&id.to_string()).ok())
             .collect();
+        let jobs = self
+            .rust()
+            .transfers
+            .store
+            .as_ref()
+            .map(|store| store.jobs())
+            .unwrap_or_default();
+        // Folders take their entries, and folders within them, along.
+        loop {
+            let before = ids.len();
+            let children: Vec<_> = jobs
+                .iter()
+                .filter(|job| {
+                    job.kind
+                        .parent()
+                        .is_some_and(|parent| ids.contains(&parent))
+                })
+                .map(|job| job.id)
+                .collect();
+            ids.extend(children);
+            if ids.len() == before {
+                break;
+            }
+        }
+        {
+            let mut state = self.as_mut().rust_mut();
+            let queue = &mut state.transfers;
+            let mut stopping = Vec::new();
+            for (id, active) in queue.active.iter_mut().filter(|(id, _)| ids.contains(id)) {
+                active.cancel();
+                stopping.push(*id);
+            }
+            queue.remove_after_stop.extend(stopping);
+        }
         let result = self.rust().transfers.store().and_then(|store| {
             store.edit(|jobs| {
                 remove_inactive(jobs, &ids);
@@ -1189,6 +1237,7 @@ impl ffi::ConnectionBrowser {
                 bytes: 0,
                 progress: control.progress(),
                 sampled_at: Instant::now(),
+                started: Instant::now(),
                 speed: Speed::new(Instant::now()),
                 publishing: false,
                 paused: false,
@@ -1289,6 +1338,12 @@ impl ffi::ConnectionBrowser {
             let publishing = active.control.is_publishing();
             let paused = active.control.is_paused();
             changed |= active.speed.sample(now, bytes, paused);
+            // The elapsed time moves on each second even while no bytes arrive.
+            changed |= now.saturating_duration_since(active.started).as_secs()
+                != active
+                    .sampled_at
+                    .saturating_duration_since(active.started)
+                    .as_secs();
             changed |=
                 active.bytes != bytes || active.publishing != publishing || active.paused != paused;
             active.bytes = bytes;

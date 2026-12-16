@@ -326,6 +326,18 @@ Item {
                       "stopped and removed active and waiting jobs");
             compare(finished.count, 2);
             verify(files.exists(remote + "/one") && files.exists(one));
+
+            // A running transfer shows its elapsed time and bytes, and removing it stops it.
+            const four = scratch + "/four";
+            verify(files.copy(one, four));
+            queue.process_queue(true);
+            queue.queue_selection(queueTab, queueLocal, [four], true, true, true);
+            tryVerify(() => queue.transfersRunning, 20000, "started another throttled upload");
+            tryVerify(() => Number(queue.transferRows[0]?.elapsed) >= 2, 20000, "elapsed time ticks");
+            tryVerify(() => Number(queue.transferRows[0]?.bytes) > 0, 20000, "bytes reported");
+            queue.remove_transfers([queue.transferRows[0].id]);
+            tryVerify(() => !queue.transfersRunning && queue.transferRows.length === 0, 20000,
+                      "removed a running transfer");
             queueTab.disconnect();
             files.remove(remote);
         }

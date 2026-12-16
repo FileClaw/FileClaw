@@ -86,6 +86,24 @@ ColumnLayout {
     }
     readonly property int waiting: rowsIn("queued").length
     readonly property string summary: waiting ? qsTr("Queue: %1").arg(waiting) : qsTr("Queue: empty")
+    // Bytes per second across active transfers, by direction.
+    readonly property var speeds: {
+        const total = { download: 0, upload: 0 };
+        for (const row of Array.from(rowsIn("queued"))) {
+            if (!row.speed) continue;
+            total[row.direction === "Upload" ? "upload" : "download"] += Number(row.speed);
+        }
+        return total;
+    }
+    // "↓ 2.4 MiB/s  ↑ 310 KiB/s" while transfers move, otherwise empty.
+    readonly property string speedSummary: {
+        const parts = [];
+        if (speeds.download > 0)
+            parts.push(qsTr("↓ %1").arg(SizeFormat.speed(speeds.download, sizeFormat, Qt.locale())));
+        if (speeds.upload > 0)
+            parts.push(qsTr("↑ %1").arg(SizeFormat.speed(speeds.upload, sizeFormat, Qt.locale())));
+        return parts.join("  ");
+    }
     readonly property var headings: [qsTr("Server/Local file"), qsTr("Direction"), qsTr("Remote file"),
                                      qsTr("Size"), qsTr("Priority"), qsTr("Status")]
 
@@ -98,10 +116,23 @@ ColumnLayout {
     function displayField(row, column) {
         return column === 3 ? SizeFormat.format(row.total, sizeFormat, Qt.locale(), false) : field(row, column);
     }
-    function timing(row) {
-        if (!row.speed) return "";
-        const speed = SizeFormat.speed(Number(row.speed), sizeFormat, Qt.locale());
-        return row.remaining ? qsTr("%1 · %2 s remaining").arg(speed).arg(row.remaining) : speed;
+    // Seconds as "01:02:03".
+    function clock(seconds) {
+        const total = Math.max(0, Math.floor(Number(seconds) || 0));
+        const pad = value => String(value).padStart(2, "0");
+        return pad(Math.floor(total / 3600)) + ":" + pad(Math.floor(total / 60) % 60) + ":" + pad(total % 60);
+    }
+    // The share of a transfer done, from 0 to 1, or -1 when its size is unknown.
+    function fraction(row) {
+        const total = Number(row.total);
+        return row.total.length && total > 0 ? Math.min(1, Number(row.bytes) / total) : -1;
+    }
+    // "5.694.554.112 bytes (148,4 MiB/s)": bytes in the chosen size format, and the speed.
+    function progressText(row) {
+        const bytesMode = sizeFormat.mode < 1 || sizeFormat.mode > 3;
+        const done = SizeFormat.format(row.bytes, sizeFormat, Qt.locale(), false);
+        const text = bytesMode ? qsTr("%1 bytes").arg(done) : done;
+        return row.speed ? qsTr("%1 (%2)").arg(text).arg(SizeFormat.speed(Number(row.speed), sizeFormat, Qt.locale())) : text;
     }
 
     function field(row, column) {
@@ -135,7 +166,12 @@ ColumnLayout {
         Controls.ToolTip.text: text
         HoverHandler { id: hover }
     }
-    readonly property bool dialogOpen: existsDialog.visible || commandDialog.visible || restart.visible || conflict.visible || removal.visible
+    TextMetrics {
+        id: timeWidth
+        font: zoom.rowFont
+        text: qsTr("%1 elapsed").arg("00:00:00") + "  "
+    }
+    readonly property bool dialogOpen: existsDialog.visible || commandDialog.visible || restart.visible || conflict.visible
 
     function focusFailures() {
         tabs.currentIndex = 1;
@@ -217,6 +253,7 @@ ColumnLayout {
         color: Kirigami.Theme.backgroundColor
         ListView {
             id: list
+            objectName: "transferList"
             acceptedButtons: Qt.NoButton
             ListZoom { id: zoom; view: list }
             anchors.leftMargin: header.sideInset
@@ -246,7 +283,7 @@ ColumnLayout {
             }
             readonly property var emptyJob: ({
                 direction: "", site: "", source: "", destination: "", status: "",
-                partials: "", category: "queued", bytes: "0", total: "", speed: "", remaining: "",
+                partials: "", category: "queued", bytes: "0", total: "", speed: "", remaining: "", elapsed: "",
                 isDirectory: false, canPrioritize: false, canCancel: false, canRetry: false,
                 canResolve: false, canReplace: false, canApplyBatch: false, interrupted: false, canResume: false
             })
@@ -307,16 +344,61 @@ ColumnLayout {
                         textFormat: Text.PlainText
                         wrapMode: Text.WrapAnywhere
                     }
-                    Controls.Label {
-                        font: zoom.rowFont
-                        width: parent.width
-                        visible: job.modelData.category === "queued" && !job.modelData.isDirectory
-                            && (job.modelData.bytes !== "0" || Boolean(job.modelData.speed))
-                        text: (job.modelData.total.length
-                            ? qsTr("%1 / %2").arg(SizeFormat.format(job.modelData.bytes, queue.sizeFormat, Qt.locale(), true))
-                                             .arg(SizeFormat.format(job.modelData.total, queue.sizeFormat, Qt.locale(), true))
-                            : SizeFormat.format(job.modelData.bytes, queue.sizeFormat, Qt.locale(), true)) + "  " + queue.timing(job.modelData)
-                        elide: Text.ElideRight
+                    // Elapsed and remaining time, a progress bar and the bytes done, under a running transfer.
+                    Row {
+                        objectName: "transferProgress"
+                        readonly property var row: job.modelData
+                        readonly property real done: queue.fraction(row)
+                        visible: row.category === "queued" && !row.isDirectory
+                            && (Boolean(row.elapsed) || row.bytes !== "0" || Boolean(row.speed))
+                        leftPadding: Kirigami.Units.gridUnit * 3
+                        spacing: Kirigami.Units.gridUnit
+                        height: visible ? implicitHeight : 0
+                        Controls.Label {
+                            font: zoom.rowFont
+                            width: timeWidth.width
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: qsTr("%1 elapsed").arg(queue.clock(parent.row.elapsed || 0))
+                        }
+                        Controls.Label {
+                            font: zoom.rowFont
+                            width: timeWidth.width
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: parent.row.remaining ? qsTr("%1 left").arg(queue.clock(parent.row.remaining)) : ""
+                        }
+                        // A framed bar as tall as the text, with the percentage on it.
+                        Rectangle {
+                            id: bar
+                            objectName: "transferBar"
+                            readonly property real value: Math.max(0, parent.done)
+                            visible: parent.done >= 0
+                            width: Kirigami.Units.gridUnit * 8
+                            height: percent.implicitHeight + 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            color: Kirigami.Theme.alternateBackgroundColor
+                            border.width: 1
+                            border.color: Qt.alpha(Kirigami.Theme.textColor, 0.3)
+                            radius: 2
+                            Rectangle {
+                                x: 1
+                                y: 1
+                                height: parent.height - 2
+                                width: Math.round((parent.width - 2) * bar.value)
+                                radius: 1
+                                color: Kirigami.Theme.highlightColor
+                            }
+                            Controls.Label {
+                                id: percent
+                                anchors.centerIn: parent
+                                font: zoom.rowFont
+                                text: Number(bar.value * 100).toLocaleString(Qt.locale(), "f", 1) + "%"
+                            }
+                        }
+                        Controls.Label {
+                            font: zoom.rowFont
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: queue.progressText(parent.row)
+                        }
                     }
                 }
                 MouseArea {
@@ -349,6 +431,11 @@ ColumnLayout {
                 else if (currentItem) jobMenu.popup(currentItem, 8, currentItem.height);
                 else jobMenu.popup(list, 0, 0);
             }
+            // As the menu's "Remove selected": running transfers stop and leave the queue.
+            function removeSelected() {
+                const rows = visibleJobs.filter(row => selectedSet[row.id] === true && (row.canRemove || row.canCancel));
+                if (queue.bridge.queueReady && rows.length) queue.bridge.remove_transfers(rows.map(row => row.id));
+            }
             Keys.onReturnPressed: showActions()
             Keys.onPressed: event => {
                 if (event.matches(StandardKey.SelectAll)) {
@@ -356,6 +443,9 @@ ColumnLayout {
                     event.accepted = true;
                 } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
                     if (count) select(Math.min(count - 1, Math.max(0, currentIndex + (event.key === Qt.Key_Up ? -1 : 1))), event.modifiers);
+                    event.accepted = true;
+                } else if (event.key === Qt.Key_Delete && event.modifiers === Qt.NoModifier) {
+                    removeSelected();
                     event.accepted = true;
                 } else if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))) {
                     showActions();
@@ -397,7 +487,8 @@ ColumnLayout {
                     readonly property bool queued: tabs.currentIndex === 0
                     readonly property bool successful: tabs.currentIndex === 2
                     readonly property var removable: rows.filter(row => row.canRemove)
-                    readonly property var selectedRemovable: selection.filter(row => row.canRemove)
+                    // Running transfers are stopped first.
+                    readonly property var selectedRemovable: selection.filter(row => row.canRemove || row.canCancel)
                     readonly property var repeatable: rows.filter(row => row.canRequeue)
                     readonly property var selectedRepeatable: selection.filter(row => row.canRequeue)
                     readonly property var prioritizable: selection.filter(row => row.canPrioritize)
@@ -410,9 +501,10 @@ ColumnLayout {
                         onTriggered: queue.processAction.trigger()
                     }
                     Controls.MenuItem {
-                        text: jobMenu.queued ? qsTr("Stop and remove all…") : qsTr("Remove all…")
+                        text: jobMenu.queued ? qsTr("Stop and remove all") : qsTr("Remove all")
                         enabled: queue.bridge.queueReady && (jobMenu.queued ? jobMenu.rows : jobMenu.removable).length > 0
-                        onTriggered: removal.confirm(jobMenu.queued ? jobMenu.rows : jobMenu.removable, jobMenu.queued)
+                        onTriggered: jobMenu.queued ? queue.bridge.stop_and_remove_all()
+                                                     : queue.bridge.remove_transfers(jobMenu.removable.map(row => row.id))
                     }
                     Controls.MenuItem {
                         visible: !jobMenu.queued
@@ -424,7 +516,7 @@ ColumnLayout {
                     Controls.MenuItem {
                         text: qsTr("Remove selected")
                         enabled: queue.bridge.queueReady && jobMenu.selectedRemovable.length > 0
-                        onTriggered: removal.confirm(jobMenu.selectedRemovable, false)
+                        onTriggered: queue.bridge.remove_transfers(jobMenu.selectedRemovable.map(row => row.id))
                     }
                     Controls.MenuItem {
                         visible: !jobMenu.queued
@@ -595,33 +687,6 @@ ColumnLayout {
             }
         }
         onAccepted: queue.bridge.set_transfer_conflict_action(ids, keys[rule.currentIndex])
-    }
-
-    Controls.Dialog {
-        id: removal
-        parent: Controls.Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(460, parent.width - 32)
-        modal: true
-        title: qsTr("Remove transfers?")
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
-        property var ids: []
-        property bool stopAll: false
-        function confirm(items, stop) {
-            stopAll = stop;
-            ids = items.map(row => row.id);
-            open();
-        }
-        onAccepted: stopAll ? queue.bridge.stop_and_remove_all() : queue.bridge.remove_transfers(ids)
-        contentItem: ColumnLayout {
-            Controls.Label {
-                Layout.fillWidth: true
-                text: removal.stopAll
-                    ? qsTr("Stop processing and remove all queued transfers? Files already written will stay on disk and on the server. Transfers being finalized may still finish.")
-                    : qsTr("Remove %1 queue entries? Files will stay on disk and on the server. Information about partial files will be lost. Active transfers will be kept.").arg(removal.ids.length)
-                wrapMode: Text.Wrap
-            }
-        }
     }
 
     Controls.Dialog {
