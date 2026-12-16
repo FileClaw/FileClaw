@@ -59,18 +59,6 @@ has_theme_icon(const QString& name)
     return QIcon::hasThemeIcon(name);
 }
 
-inline QString
-icon_theme_name()
-{
-    return QIcon::themeName();
-}
-
-inline QStringList
-icon_theme_search_paths()
-{
-    return QIcon::themeSearchPaths();
-}
-
 // Selects whole `rows` with one selection change, joining consecutive rows into one
 // range. Selecting row by row from QML costs quadratic time in Qt's range merging:
 // seconds for a few thousand rows.

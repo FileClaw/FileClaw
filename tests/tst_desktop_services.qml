@@ -47,6 +47,8 @@ TestCase {
         compare(services.fileType("notes.txt"), "Plain text document");
         compare(services.fileType("no-type-here"), "");
         verify(services.fileIcon("notes.txt").length > 0);
+        // Like Dolphin, the file type's icon, never the icon of the app that opens it.
+        verify(["text-plain", "text-x-generic", "unknown"].includes(services.fileIcon("notes.txt")));
         const languages = services.languages();
         compare(languages[0].code, "en_US");
         compare(languages[0].name, "English (en_US)");

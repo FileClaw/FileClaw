@@ -765,23 +765,16 @@ ColumnLayout {
                             readonly property string kind: cell.entry?.kind || ""
                             source: !kind || fileList.displaysAsFolder(cell.entry) ? "folder"
                                   : fileList.iconForFile ? fileList.iconForFile(cell.entry.name) : "text-x-generic"
-                            Loader {
-                                active: parent.visible && parent.kind === "Link"
+                            // The theme's link emblem in the bottom-left corner, sized as
+                            // KIconLoader sizes overlays: a third of the icon, at least 8 px.
+                            Kirigami.Icon {
+                                visible: parent.kind === "Link"
                                 anchors.left: parent.left
                                 anchors.bottom: parent.bottom
-                                width: Math.max(8, Math.round(parent.width * 0.5))
+                                width: Math.max(8, Math.round(parent.width / 3))
                                 height: width
-                                sourceComponent: Rectangle {
-                                    radius: 1
-                                    color: "white"
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: "↗"
-                                        color: "#20242a"
-                                        font.bold: true
-                                        font.pixelSize: parent.width
-                                    }
-                                }
+                                roundToIconSize: false
+                                source: "emblem-symbolic-link"
                             }
                         }
                     }

@@ -18,10 +18,6 @@ pub mod ffi {
         #[namespace = "fileclaw"]
         fn has_theme_icon(name: &QString) -> bool;
         #[namespace = "fileclaw"]
-        fn icon_theme_name() -> QString;
-        #[namespace = "fileclaw"]
-        fn icon_theme_search_paths() -> QStringList;
-        #[namespace = "fileclaw"]
         fn copy_text(text: &QString);
         #[namespace = "fileclaw"]
         fn beep();
@@ -37,8 +33,6 @@ pub mod ffi {
         fn install_translation(code: &QString) -> bool;
 
         include!("fileclaw_bridge/src/kde.h");
-        #[namespace = "fileclaw"]
-        fn preferred_application_icon(mime_type: &QString) -> QString;
         #[namespace = "fileclaw"]
         fn preferred_application_id(mime_type: &QString) -> QString;
         #[namespace = "fileclaw"]

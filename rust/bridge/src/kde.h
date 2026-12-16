@@ -8,19 +8,6 @@
 
 namespace fileclaw {
 
-// The icon of the app the desktop opens `type` with, such as VLC's for
-// video/x-matroska; empty without one.
-inline QString
-preferred_application_icon(const QString& type)
-{
-    const auto app = KApplicationTrader::preferredService(type);
-    return app ? app->icon() : QString();
-}
-
-}
-
-namespace fileclaw {
-
 // The desktop entry that opens `type`, such as org.kde.kate.desktop; empty
 // without one.
 inline QString
