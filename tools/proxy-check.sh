@@ -10,7 +10,7 @@ if (( EUID == 0 )); then
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 user=$(id -un)
-work=$(mktemp -d /tmp/filezilla-proxy.XXXXXXXX)
+work=$(mktemp -d /tmp/fileclaw-proxy.XXXXXXXX)
 pids=()
 # shellcheck disable=SC2329 # Runs from the EXIT trap below.
 cleanup() {

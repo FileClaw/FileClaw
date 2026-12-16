@@ -22,7 +22,7 @@ pub fn read_xml(path: &Path) -> Result<String> {
         .read(true)
         .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
         .open(path)
-        .context("Open a regular FileZilla XML export")?;
+        .context("Open a regular XML site export")?;
     ensure!(file.metadata()?.is_file(), "Choose a regular XML file");
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -30,7 +30,7 @@ pub fn read_xml(path: &Path) -> Result<String> {
     String::from_utf8(bytes).context("Choose a UTF-8 export")
 }
 
-// FileZilla Unix paths contain a type, prefix length, then length-prefixed components.
+// Exported Unix paths contain a type, prefix length, then length-prefixed components.
 // Count Unicode scalar values as the Linux client does, preserving spaces inside names.
 fn unix_path(value: &str) -> Option<String> {
     if value.is_empty() {
@@ -126,7 +126,7 @@ fn connection(node: Node, notes: &mut Vec<&'static str>) -> Result<Connection> {
                 | "RemoteDir"
         )
     }) {
-        notes.push("Additional FileZilla settings omitted (unsupported)");
+        notes.push("Additional site settings omitted (unsupported)");
     }
     let site = Connection {
         endpoint,
@@ -153,12 +153,13 @@ pub fn parse(xml: &str, book: &Book) -> Result<Preview> {
         anyhow::anyhow!("Invalid or oversized XML. DTDs and external entities are disabled")
     })?;
     let root = doc.root_element();
+    // The root element names the export format, version 3.
     ensure!(
         root.has_tag_name("FileZilla3")
             && root
                 .attribute("version")
                 .is_none_or(|v| v.starts_with("3.")),
-        "Choose a FileZilla 3.x export"
+        "Choose a supported site export"
     );
     let servers = root
         .children()
@@ -317,7 +318,7 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const EXPORT: &str = include_str!("fixtures/filezilla-3.72.1.xml");
+    const EXPORT: &str = include_str!("fixtures/site-export.xml");
 
     #[test]
     fn imports_linux_export_without_secrets_or_key_access() -> Result<()> {

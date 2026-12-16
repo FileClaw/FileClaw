@@ -21,7 +21,7 @@ fi
 
 sshd=$(command -v sshd)
 user=$(id -un)
-fixture=$(mktemp -d /tmp/filezilla-sftp.XXXXXXXX)
+fixture=$(mktemp -d /tmp/fileclaw-sftp.XXXXXXXX)
 server_pid=
 
 cleanup() {
@@ -35,7 +35,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$fixture"/{local,remote,filezilla-home/.config}
+mkdir -p "$fixture"/{local,remote}
 printf 'Upload fixture\n' > "$fixture/local/upload.txt"
 printf 'Download fixture\n' > "$fixture/remote/download.txt"
 ssh-keygen -q -t ed25519 -N '' -f "$fixture/host_key"

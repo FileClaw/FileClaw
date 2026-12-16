@@ -97,7 +97,7 @@ ColumnLayout {
         listModel.selectRows(selection, rows, command === ItemSelectionModel.ClearAndSelect);
     }
 
-    // Every row except "..", as Ctrl+A does in FileZilla.
+    // Every row except "..".
     function selectAll() {
         const first = listModel.parentRow ? 1 : 0;
         if (listModel.count <= first) return;
@@ -179,7 +179,7 @@ ColumnLayout {
     property bool ownerNames: true
     readonly property var fields: ["name", "bytes", "typeName", "modified", "permissions", ownerNames ? "ownerNames" : "owner"]
 
-    // The Filetype column, as in FileZilla: "Matroska video", "XYZ-file" for an unknown
+    // The Filetype column: "Matroska video", "XYZ-file" for an unknown
     // extension, "File" with none.
     function typeName(row) {
         // Links to folders read as folders; the icon's arrow marks them as links.
@@ -544,7 +544,7 @@ ColumnLayout {
                     if (drop.source) {
                         drop.source.finishCopy();
                     } else {
-                        // Prefer Dolphin's original URI list. A portal URL may expire before dispatch.
+                        // Prefer the source's original URI list. A portal URL may expire before dispatch.
                         const raw = drop.getDataAsString("text/uri-list");
                         const urls = raw ? raw.split(/\r?\n/).filter(url => url && !url.startsWith("#"))
                                          : Array.from(drop.urls, url => url.toString());
@@ -690,7 +690,7 @@ ColumnLayout {
                 }
                 leftPadding: Kirigami.Units.smallSpacing
                 rightPadding: Kirigami.Units.smallSpacing
-                // Like Dolphin's details view: the taller of icon and text line, with 2 px above and
+                // As in KDE's details views: the taller of icon and text line, with 2 px above and
                 // below. Compact rows pad only the text, so a taller icon fills the row. Rows are
                 // rounded to whole device pixels so they keep an even pitch on scaled screens.
                 implicitHeight: {
@@ -770,7 +770,7 @@ ColumnLayout {
                             width: zoom.fileIconSourceSize
                             height: width
                             scale: zoom.fileIconSize / zoom.fileIconSourceSize
-                            // Ask the theme for the exact size, as Dolphin does. Rounding 24 down to 22
+                            // Ask the theme for the exact size. Rounding 24 down to 22
                             // picks a toolbar-sized icon, which some themes draw as a monochrome outline.
                             roundToIconSize: false
                             readonly property string kind: cell.entry?.kind || ""

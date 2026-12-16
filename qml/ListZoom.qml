@@ -11,8 +11,8 @@ WheelHandler {
     property int level: 0
     readonly property real factor: 1 + level / 10
     readonly property int iconSize: Math.round(Kirigami.Units.iconSizes.small * factor)
-    // Dolphin's details view with 24 px icons beside 11 pt text. Scale that by the row font's
-    // height, so icons keep Dolphin's proportion at every zoom step and font size.
+    // KDE's details views put 24 px icons beside 11 pt text. Scale that by the row font's
+    // height, so icons keep that proportion at every zoom step and font size.
     readonly property int fileIconSize: Math.round(24 * rowMetrics.height / referenceMetrics.height)
     // Sizes from 19 to 23 px would load the 22 px toolbar icons, which many themes draw as
     // monochrome outlines, so those load the 24 px icon and draw it slightly smaller.

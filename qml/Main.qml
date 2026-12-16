@@ -1792,7 +1792,7 @@ Kirigami.ApplicationWindow {
         }
         onClicked: window.activate(session)
         onToggled: if (checked && window.tabsReady) window.activate(session)
-        // Middle click closes the tab, as in browsers and FileZilla. The last tab stays.
+        // Middle click closes the tab, as in browsers. The last tab stays.
         TapHandler {
             acceptedButtons: Qt.MiddleButton
             onTapped: window.closeSession(sessionButton.session)

@@ -187,7 +187,7 @@ Rectangle {
                 z: header.headings.length - index
                 readonly property int column: header.order[index]
                 text: header.headings[column]
-                // Dolphin's header uses the view's font, so it lines up with the rows below.
+                // The header uses the rows' font, so it lines up with the rows below.
                 font: header.rowFont
                 width: header.widths[column]
                 visible: width > 0

@@ -5,8 +5,8 @@ import FileClaw.Testing
 import "../qml"
 
 // Opening a link to a folder in the local pane, as Main.qml does: resolve the link, then
-// enter it. By default the folder opens at its target, as in FileZilla. With keepLinkPaths
-// it keeps the link's own path and ".." comes back, as in Dolphin.
+// enter it. By default the folder opens at its target. With keepLinkPaths it keeps the
+// link's own path and ".." comes back.
 Item {
     width: 600
     height: 400
@@ -47,46 +47,46 @@ Item {
             tryVerify(() => !local.busy && local.path.length > 0 && !files.model.sorting, 20000);
         }
 
-        // /mnt/user/tv is a link to /mnt/cache/tv, as on an Unraid server.
+        // links/projects is a link to storage/projects.
         function initTestCase() {
             root = testFiles.scratch();
-            verify(testFiles.makeDirectory(root + "/cache/tv"));
-            verify(testFiles.write(root + "/cache/tv/show.mkv", ""));
-            verify(testFiles.makeDirectory(root + "/user"));
-            verify(testFiles.symlink(root + "/cache/tv", root + "/user/tv"));
+            verify(testFiles.makeDirectory(root + "/storage/projects"));
+            verify(testFiles.write(root + "/storage/projects/notes.txt", ""));
+            verify(testFiles.makeDirectory(root + "/links"));
+            verify(testFiles.symlink(root + "/storage/projects", root + "/links/projects"));
         }
 
         function enterLink() {
-            open(root + "/user");
-            tryVerify(() => entryId("tv") !== "", 20000);
-            local.resolve_link(entryId("tv"), false);
-            tryVerify(() => !local.busy && local.path.endsWith("/tv") && entryId("show.mkv") !== "", 20000,
+            open(root + "/links");
+            tryVerify(() => entryId("projects") !== "", 20000);
+            local.resolve_link(entryId("projects"), false);
+            tryVerify(() => !local.busy && local.path.endsWith("/projects") && entryId("notes.txt") !== "", 20000,
                       "the link's folder is listed");
         }
 
         function test_linksOpenAtTheirTargetByDefault() {
             local.keepLinkPaths = false;
             enterLink();
-            verify(local.path.endsWith("/cache/tv"), local.path);
+            verify(local.path.endsWith("/storage/projects"), local.path);
             local.navigate("..");
-            tryVerify(() => !local.busy && local.path.endsWith("/cache"), 20000, "up goes to the target's parent");
+            tryVerify(() => !local.busy && local.path.endsWith("/storage"), 20000, "up goes to the target's parent");
         }
 
         function test_keepLinkPaths() {
             local.keepLinkPaths = true;
             enterLink();
-            compare(local.path, root + "/user/tv");
-            compare(local.treePath, root + "/user/tv");
+            compare(local.path, root + "/links/projects");
+            compare(local.treePath, root + "/links/projects");
             local.navigate("..");
-            tryCompare(local, "path", root + "/user", 20000, "up returns to the folder holding the link");
+            tryCompare(local, "path", root + "/links", 20000, "up returns to the folder holding the link");
 
             // A typed path through the link keeps it too.
-            open(root + "/user/./tv/");
-            compare(local.path, root + "/user/tv");
-            verify(entryId("show.mkv") !== "");
-            local.navigate("../tv");
-            tryVerify(() => !local.busy && entryId("show.mkv") !== "", 20000);
-            compare(local.path, root + "/user/tv");
+            open(root + "/links/./projects/");
+            compare(local.path, root + "/links/projects");
+            verify(entryId("notes.txt") !== "");
+            local.navigate("../projects");
+            tryVerify(() => !local.busy && entryId("notes.txt") !== "", 20000);
+            compare(local.path, root + "/links/projects");
             local.keepLinkPaths = false;
         }
     }

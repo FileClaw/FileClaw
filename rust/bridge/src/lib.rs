@@ -593,7 +593,7 @@ pub struct ConnectionBrowserRust {
     tree: RemoteTree,
     tree_reads: Arc<Semaphore>,
     show_hidden: bool,
-    /// Enter links to folders under their own name, as Dolphin does, not at their target.
+    /// Enter links to folders under their own name, not at their target.
     keep_link_paths: bool,
     transfers: transfers::Queue,
     transfer_rows: QVariant,
@@ -1534,7 +1534,7 @@ impl ffi::ConnectionBrowser {
         let Ok((path, EntryKind::Directory, _)) = self.rust().remote_source(entry_id) else {
             return;
         };
-        // Enter a link to a folder under its own name, as Dolphin and WinSCP do, so the
+        // Enter a link to a folder under its own name, so the
         // path and history stay where the user went and ".." comes back here.
         let path = match self.rust().entries.entry(entry_id) {
             Ok(entry) if entry.kind == EntryKind::Link && self.rust().keep_link_paths => {

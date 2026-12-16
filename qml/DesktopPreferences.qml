@@ -930,7 +930,7 @@ EditorDialog {
                         Controls.RadioButton { id: savePasswords; text: qsTr("Save passwords in the desktop’s password storage") }
                         Controls.RadioButton { id: dontSavePasswords; text: qsTr("Do not save passwords") }
                         Hint {
-                            text: qsTr("Saved passwords are kept by the desktop’s Secret Service, such as KDE Wallet or GNOME Keyring, which your login or its own password already protects. That replaces FileZilla’s master password. Sites choose “Saved password” as their logon type in Site Manager.")
+                            text: qsTr("Saved passwords are kept by the desktop’s Secret Service, such as KDE Wallet or GNOME Keyring, which your login or its own password already protects. Sites choose “Saved password” as their logon type in Site Manager.")
                         }
                         Hint {
                             visible: dontSavePasswords.checked && dialog.preferences.savePasswords
@@ -1281,7 +1281,7 @@ EditorDialog {
                             text: qsTr("Keep the link's path when opening a linked folder")
                         }
                         Hint {
-                            text: qsTr("Opening a link such as /mnt/user/tv to /mnt/cache/tv then shows /mnt/user/tv, and going up returns to /mnt/user, as in Dolphin. When off, the folder opens at its target, as in FileZilla.")
+                            text: qsTr("When on, a linked folder opens under the link's own path, and going up returns to the folder that holds the link. When off, the folder opens at the path it links to.")
                         }
                     }
                 }

@@ -74,7 +74,7 @@ Item {
         test.tryVerify(idle, 20000);
 
         // Entering the folder link, as Main.qml does while the link is resolved: at its target
-        // by default, as in FileZilla, and under its own name with keepLinkPaths, as in Dolphin.
+        // by default, and under its own name with keepLinkPaths.
         const remote = browser.remotePath !== undefined;
         const location = () => remote ? browser.remotePath : browser.path;
         const enter = (id, isFolder) => { if (isFolder) browser.enter_directory(id); };

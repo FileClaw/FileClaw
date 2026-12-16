@@ -3,11 +3,11 @@
 [![License: GPL v3 or later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![CI](https://github.com/mm-linux/FileClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/mm-linux/FileClaw/actions/workflows/ci.yml)
 
-**An SFTP client for KDE Plasma that feels familiar if you know FileZilla.**
+**An SFTP client for KDE Plasma.**
 
-FileClaw keeps the layout FileZilla users are used to: your computer's files on
-the left, the server's files on the right, and the transfers below. It fits in
-with the rest of your Plasma desktop and works with SFTP only.
+FileClaw uses the classic two-pane layout: your computer's files on the left,
+the server's files on the right, and the transfers below. It fits in with the
+rest of your Plasma desktop and works with SFTP only.
 
 > **Early development.** Expect rough edges and changes between releases.
 > Feedback and bug reports are very welcome.
@@ -17,8 +17,8 @@ with the rest of your Plasma desktop and works with SFTP only.
 | Site Manager | Transfer queue |
 |---|---|
 | ![The Site Manager](screenshots/site-manager.png) | ![The transfer queue](screenshots/transfers.png) |
-| **Settings** | **Import from FileZilla** |
-| ![Settings](screenshots/settings.png) | ![Importing sites from FileZilla](screenshots/import.png) |
+| **Settings** | **Site import** |
+| ![Settings](screenshots/settings.png) | ![Importing saved sites](screenshots/import.png) |
 
 ## Features
 
@@ -39,16 +39,15 @@ with the rest of your Plasma desktop and works with SFTP only.
 - **Site Manager:** save your servers in folders. Passwords can be kept in your
   desktop's password storage or asked for each time.
 - **Tabs:** connect to several servers at once.
-- **Coming from FileZilla:** import your saved sites, and use the keyboard
-  shortcuts you already know.
-- **At home on Plasma:** drag and drop with Dolphin, your desktop's look and
-  screen-reader support.
+- **Site import:** bring in saved sites from an XML site export.
+- **At home on Plasma:** drag and drop with your file manager, your desktop's
+  look and screen-reader support.
 
 ## Download
 
 Download the AppImage from the
 [releases page](https://github.com/mm-linux/FileClaw/releases). It runs on
-distributions with glibc 2.43 or newer, such as Arch Linux, CachyOS,
+distributions with glibc 2.43 or newer, such as Arch Linux,
 Fedora 44 and Ubuntu 26.04. Make it executable and start it:
 
 ```sh
@@ -60,7 +59,7 @@ Each release lists a SHA-256 checksum for the AppImage in `SHA256SUMS`.
 
 ### Build it yourself
 
-On Arch Linux or CachyOS:
+On Arch Linux and Arch-based distributions:
 
 ```sh
 sudo pacman -S --needed kio kirigami kservice qt6-base qt6-declarative rust
@@ -89,6 +88,3 @@ Found a bug or have a question? Open an
 
 FileClaw is free software under the
 [GNU General Public License, version 3 or later](LICENSE).
-
-FileClaw is an independent project, not affiliated with or endorsed by the
-FileZilla project.

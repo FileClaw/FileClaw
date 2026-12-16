@@ -52,7 +52,7 @@ function format(size, options, locale, withUnit) {
     return number(value, decimals, options, locale) + " " + units[unit];
 }
 
-// Transfer speeds: bytes mode falls back to IEC prefixes, as FileZilla does.
+// Transfer speeds: bytes mode falls back to IEC prefixes.
 function speed(bytesPerSecond, options, locale) {
     const rate = Math.round(bytesPerSecond);
     const mode = options.mode >= 1 && options.mode <= 3 ? options.mode : 1;

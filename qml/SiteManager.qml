@@ -120,8 +120,8 @@ EditorDialog {
 
     FileDialog {
         id: exportPicker
-        title: qsTr("Choose a FileZilla Site Manager export")
-        nameFilters: [qsTr("FileZilla XML (*.xml *.XML)")]
+        title: qsTr("Choose a site export")
+        nameFilters: [qsTr("Site export XML (*.xml *.XML)")]
         onAccepted: {
             preview.lines = Array.from(manager.bridge.preview_import(selectedFile));
             if (preview.lines.length) preview.open();
@@ -136,7 +136,7 @@ EditorDialog {
         width: Math.min(720, parent.width - 40)
         height: Math.min(520, parent.height - 40)
         modal: true
-        title: qsTr("Import FileZilla sites")
+        title: qsTr("Import sites")
         standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
         onOpened: {
             standardButton(Controls.Dialog.Ok).text = qsTr("Import SFTP sites");
@@ -269,7 +269,7 @@ EditorDialog {
                 TreeButton {
                     text: qsTr("Import…")
                     icon.name: "document-import"
-                    Accessible.name: qsTr("Import FileZilla XML…")
+                    Accessible.name: qsTr("Import sites from XML…")
                     onClicked: exportPicker.open()
                 }
             }

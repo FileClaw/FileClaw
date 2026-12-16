@@ -10,7 +10,7 @@ function pad(value, width) {
     return String(value).padStart(width, "0");
 }
 
-// The strftime codes FileZilla users are likely to know. Unknown codes stay as written.
+// The common strftime codes. Unknown codes stay as written.
 function strftime(pattern, date, locale) {
     return pattern.replace(/%([a-zA-Z%])/g, (code, letter) => {
         const hours12 = date.getHours() % 12 || 12;

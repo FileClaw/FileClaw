@@ -1028,8 +1028,8 @@ impl BrowserSession {
         result
     }
 
-    /// List `path`. With `keep_links` an absolute path is listed as named, as Dolphin and
-    /// WinSCP do; otherwise the server resolves it first, as FileZilla does.
+    /// List `path`. With `keep_links` an absolute path is listed as named; otherwise the
+    /// server resolves it first.
     pub async fn directory(
         &self,
         path: RemotePath,
@@ -1282,14 +1282,17 @@ mod tests {
     fn logical_paths_keep_links_and_resolve_dots_by_name() {
         let logical = |path: &str| logical_path(&RemotePath::from(path)).map(|p| p.to_string());
         for (path, expected) in [
-            ("/mnt/user/tv", "/mnt/user/tv"),
-            ("/mnt/user/tv/..", "/mnt/user"),
-            ("/mnt/user/tv/../", "/mnt/user"),
-            ("/mnt//user/./tv/", "/mnt/user/tv"),
-            ("/mnt/user/tv/../../cache/tv", "/mnt/cache/tv"),
+            ("/srv/links/projects", "/srv/links/projects"),
+            ("/srv/links/projects/..", "/srv/links"),
+            ("/srv/links/projects/../", "/srv/links"),
+            ("/srv//links/./projects/", "/srv/links/projects"),
+            (
+                "/srv/links/projects/../../storage/projects",
+                "/srv/storage/projects",
+            ),
             ("/..", "/"),
             ("/", "/"),
-            ("/mnt/..", "/"),
+            ("/srv/..", "/"),
         ] {
             assert_eq!(logical(path).as_deref(), Some(expected), "{path}");
         }

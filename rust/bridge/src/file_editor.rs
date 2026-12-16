@@ -94,7 +94,7 @@ impl Drop for FileEditorRust {
     }
 }
 
-/// KDE Frameworks' answers, so programs match Dolphin's.
+/// KDE Frameworks' answers, so programs match the rest of the desktop.
 struct Kde;
 
 impl Desktop for Kde {

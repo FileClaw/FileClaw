@@ -1,6 +1,6 @@
 #pragma once
 
-// Thin calls into KDE Frameworks, so FileClaw chooses what Dolphin chooses.
+// Thin calls into KDE Frameworks, so FileClaw chooses what the rest of the desktop chooses.
 
 #include <KApplicationTrader>
 #include <QtCore/QMimeDatabase>
@@ -25,7 +25,7 @@ text_editor_name()
     return app ? app->name() : QString();
 }
 
-// A local file's type, from its name and contents, as Dolphin sees it.
+// A local file's type, from its name and contents, as KDE Frameworks sees it.
 inline QString
 mime_type_for_path(const QString& path)
 {

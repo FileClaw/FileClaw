@@ -1,4 +1,4 @@
-//! Local names for downloaded files, as FileZilla's "Filter invalid characters in filenames".
+//! Local names for downloaded files.
 //!
 //! Linux itself only forbids `/` and NUL, which a remote name cannot contain either. Drives
 //! with Windows filesystems (FAT, exFAT, NTFS) and SMB shares reject more: `\ : * ? " < > |`,

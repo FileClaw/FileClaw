@@ -110,8 +110,7 @@ impl ffi::DesktopServices {
         command::run_detached(&line.to_string())
     }
 
-    /// A file's icon, from its name alone, chosen as Dolphin and KIO choose
-    /// it: the theme's icon for the file's type, such as "video-x-matroska",
+    /// A file's icon, from its name alone, chosen as KIO chooses it: the theme's icon for the file's type, such as "video-x-matroska",
     /// else the type's generic icon, such as "video-x-generic", else
     /// "unknown".
     fn file_icon(self: Pin<&mut Self>, name: &QString) -> QString {

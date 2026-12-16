@@ -32,7 +32,7 @@ pub enum Column {
 pub enum NameOrder {
     /// The locale's collation, exact text as the tie-breaker.
     CaseInsensitive,
-    /// Exact UTF-16 code units, so "B" sorts before "a", as in FileZilla on Linux.
+    /// Exact UTF-16 code units, so "B" sorts before "a".
     CaseSensitive,
     /// Digit runs by value, other text by the locale's collation of its lowercase form.
     Natural,

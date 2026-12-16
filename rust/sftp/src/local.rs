@@ -16,7 +16,7 @@ pub struct LocalLinkTarget {
 }
 
 pub struct LocalDirectory {
-    /// The path the user went to. A link to a folder stays in it, as in Dolphin.
+    /// The path the user went to. A link to a folder stays in it.
     path: PathBuf,
     /// The same folder with every link resolved, for transfers that refuse links.
     real: PathBuf,
@@ -24,7 +24,7 @@ pub struct LocalDirectory {
 }
 
 impl LocalDirectory {
-    /// Open `path` with every link in it resolved, as FileZilla does.
+    /// Open `path` with every link in it resolved.
     pub fn open(path: &Path) -> Result<Self> {
         let path = path.canonicalize().context("Resolving the local path")?;
         let fd = fs::open(
@@ -40,7 +40,7 @@ impl LocalDirectory {
         })
     }
 
-    /// Open `path` as named, as Dolphin does: links in it are followed but stay in
+    /// Open `path` as named: links in it are followed but stay in
     /// [`Self::path`], and `..` goes back by name, as a shell's `cd` does.
     pub fn open_logical(path: &Path) -> Result<Self> {
         let path = if path.is_absolute() {
@@ -338,33 +338,38 @@ mod tests {
     fn folders_entered_through_links_keep_the_link_in_their_path() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().canonicalize()?;
-        create_dir(root.join("cache"))?;
-        create_dir(root.join("cache/tv"))?;
-        write(root.join("cache/tv/show"), b"episode")?;
-        create_dir(root.join("user"))?;
-        symlink(root.join("cache/tv"), root.join("user/tv"))?;
+        create_dir(root.join("storage"))?;
+        create_dir(root.join("storage/projects"))?;
+        write(root.join("storage/projects/notes"), b"notes")?;
+        create_dir(root.join("links"))?;
+        symlink(root.join("storage/projects"), root.join("links/projects"))?;
 
-        let user = LocalDirectory::open(&root.join("user"))?;
-        let tv = user.open_link("tv".as_ref())?;
-        assert_eq!(tv.path(), root.join("user/tv"));
-        assert_eq!(tv.real_path(), root.join("cache/tv"));
-        assert!(tv.entries(false)?.iter().any(|entry| entry.name == "show"));
-        assert!(user.open_link("../cache".as_ref()).is_err());
+        let links = LocalDirectory::open(&root.join("links"))?;
+        let projects = links.open_link("projects".as_ref())?;
+        assert_eq!(projects.path(), root.join("links/projects"));
+        assert_eq!(projects.real_path(), root.join("storage/projects"));
+        assert!(
+            projects
+                .entries(false)?
+                .iter()
+                .any(|entry| entry.name == "notes")
+        );
+        assert!(links.open_link("../storage".as_ref()).is_err());
 
-        let typed = LocalDirectory::open_logical(&root.join("user/./tv/"))?;
-        assert_eq!(typed.path(), root.join("user/tv"));
-        assert_eq!(typed.real_path(), root.join("cache/tv"));
+        let typed = LocalDirectory::open_logical(&root.join("links/./projects/"))?;
+        assert_eq!(typed.path(), root.join("links/projects"));
+        assert_eq!(typed.real_path(), root.join("storage/projects"));
         let parent = LocalDirectory::open_logical(&typed.path().join(".."))?;
-        assert_eq!(parent.path(), root.join("user"));
-        assert_eq!(parent.real_path(), root.join("user"));
-        let child = typed.open_child("show".as_ref());
+        assert_eq!(parent.path(), root.join("links"));
+        assert_eq!(parent.real_path(), root.join("links"));
+        let child = typed.open_child("notes".as_ref());
         assert!(child.is_err(), "a file is not a folder");
 
-        // The default resolves links, as FileZilla does.
-        let resolved = LocalDirectory::open(&root.join("user/tv/../tv"))?;
-        assert_eq!(resolved.path(), root.join("cache/tv"));
+        // By default, links in the path are resolved.
+        let resolved = LocalDirectory::open(&root.join("links/projects/../projects"))?;
+        assert_eq!(resolved.path(), root.join("storage/projects"));
         let up = LocalDirectory::open(&resolved.path().join(".."))?;
-        assert_eq!(up.path(), root.join("cache"));
+        assert_eq!(up.path(), root.join("storage"));
         Ok(())
     }
 

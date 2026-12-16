@@ -56,8 +56,8 @@ impl Limits {
     }
 }
 
-/// How much a transfer may exceed the speed limit after idling, as FileZilla's "Burst
-/// tolerance": the bucket holds 1, 2 or 5 seconds of transfer.
+/// How much a transfer may exceed the speed limit after idling: the bucket holds 1, 2 or
+/// 5 seconds of transfer.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Burst {
     #[default]

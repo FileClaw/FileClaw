@@ -382,7 +382,7 @@ Item {
             findNamed(dialog.contentItem, "Name sorting mode").currentIndex = 2;
             findNamed(dialog.contentItem, "Double-click action on directories").currentIndex = 2;
             const keepLinks = findText(dialog.contentItem, "Keep the link's path when opening a linked folder");
-            verify(!keepLinks.checked, "links open at their target by default, as in FileZilla");
+            verify(!keepLinks.checked, "links open at their target by default");
             keepLinks.checked = true;
             dialog.page = "passwords";
             const dont = findText(dialog.contentItem, "Do not save passwords");

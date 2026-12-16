@@ -23,7 +23,7 @@ pub struct LocalBrowserRust {
     entries: Snapshot<OsString>,
     active_link: Option<(QString, LocalLinkTarget)>,
     show_hidden: bool,
-    /// Enter links to folders under their own name, as Dolphin does, not at their target.
+    /// Enter links to folders under their own name, not at their target.
     pub(super) keep_link_paths: bool,
 }
 
@@ -166,7 +166,7 @@ impl ffi::LocalBrowser {
                 && let Some(directory) = self.rust().directory.clone()
                 && let Ok(entry) = self.rust().entries.entry(entry_id)
             {
-                // Keep the link's name in the path, as Dolphin does, so ".." comes back here.
+                // Keep the link's name in the path, so ".." comes back here.
                 let name = entry.name.clone();
                 self.read(move || directory.open_link(&name).map(Arc::new), None);
             } else {
