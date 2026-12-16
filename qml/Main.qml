@@ -146,6 +146,7 @@ Kirigami.ApplicationWindow {
         property int alreadyConnected: 1
         property bool dragDisabled: false
         property bool compactRows: false
+        property bool keepLinkPaths: false
         property bool momentarySpeed: false
         onPaneLayoutChanged: window.resetPaneSizes()
         onSwapPanesChanged: window.resetPaneSizes()
@@ -584,6 +585,7 @@ Kirigami.ApplicationWindow {
             return previous.startsWith(prefix) ? previous.slice(prefix.length).split("/")[0] : "";
         }
         property ConnectionBrowser net: ConnectionBrowser {
+            keepLinkPaths: desktopSettings.keepLinkPaths
             Component.onCompleted: initialize_sites(window.siteFile)
             onEntryChanged: entryId => {
                 session.remoteSelection = [entryId];
@@ -617,6 +619,7 @@ Kirigami.ApplicationWindow {
             }
         }
         property LocalBrowser disk: LocalBrowser {
+            keepLinkPaths: desktopSettings.keepLinkPaths
             property int fileAction: 0
             property int folderAction: 0
             onLinkMessage: message => session.net.log_local_message(message)

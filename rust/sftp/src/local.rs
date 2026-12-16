@@ -16,11 +16,15 @@ pub struct LocalLinkTarget {
 }
 
 pub struct LocalDirectory {
+    /// The path the user went to. A link to a folder stays in it, as in Dolphin.
     path: PathBuf,
+    /// The same folder with every link resolved, for transfers that refuse links.
+    real: PathBuf,
     fd: OwnedFd,
 }
 
 impl LocalDirectory {
+    /// Open `path` with every link in it resolved, as FileZilla does.
     pub fn open(path: &Path) -> Result<Self> {
         let path = path.canonicalize().context("Resolving the local path")?;
         let fd = fs::open(
@@ -29,11 +33,44 @@ impl LocalDirectory {
             Mode::empty(),
         )
         .context("Opening the local directory")?;
-        Ok(Self { path, fd })
+        Ok(Self {
+            real: path.clone(),
+            path,
+            fd,
+        })
+    }
+
+    /// Open `path` as named, as Dolphin does: links in it are followed but stay in
+    /// [`Self::path`], and `..` goes back by name, as a shell's `cd` does.
+    pub fn open_logical(path: &Path) -> Result<Self> {
+        let path = if path.is_absolute() {
+            logical_path(path)
+        } else {
+            let current = std::env::current_dir().context("Reading the current folder")?;
+            logical_path(&current.join(path))
+        };
+        let fd = fs::open(
+            &path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("Opening the local directory")?;
+        Self::with_fd(path, fd)
+    }
+
+    fn with_fd(path: PathBuf, fd: OwnedFd) -> Result<Self> {
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .context("Resolving the local path")?;
+        Ok(Self { path, real, fd })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// [`Self::path`] with every link resolved.
+    pub fn real_path(&self) -> &Path {
+        &self.real
     }
 
     pub(crate) fn open_strict(path: &Path) -> Result<Self> {
@@ -101,8 +138,22 @@ impl LocalDirectory {
         .context("Opening the selected local folder")?;
         Ok(Self {
             path: self.path.join(name),
+            real: self.real.join(name),
             fd,
         })
+    }
+
+    /// Enter the link `name` to a folder, keeping the link's own name in [`Self::path`].
+    pub fn open_link(&self, name: &std::ffi::OsStr) -> Result<Self> {
+        require_basename(name.as_bytes())?;
+        let fd = fs::openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .context("Opening the linked local folder")?;
+        Self::with_fd(self.path.join(name), fd)
     }
 
     pub fn panel_entries(&self, show_hidden: bool) -> Result<Vec<Entry<OsString>>> {
@@ -199,6 +250,21 @@ impl LocalDirectory {
     }
 }
 
+/// An absolute `path` with `.` and `..` resolved by name, so links stay in it.
+fn logical_path(path: &Path) -> PathBuf {
+    let mut logical = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => logical.push(name),
+            Component::ParentDir => {
+                logical.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    logical
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::{create_dir, read, write};
@@ -265,6 +331,40 @@ mod tests {
             EntryKind::Link,
         )]))?;
         assert_eq!(read(file.path)?, b"contents");
+        Ok(())
+    }
+
+    #[test]
+    fn folders_entered_through_links_keep_the_link_in_their_path() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        create_dir(root.join("cache"))?;
+        create_dir(root.join("cache/tv"))?;
+        write(root.join("cache/tv/show"), b"episode")?;
+        create_dir(root.join("user"))?;
+        symlink(root.join("cache/tv"), root.join("user/tv"))?;
+
+        let user = LocalDirectory::open(&root.join("user"))?;
+        let tv = user.open_link("tv".as_ref())?;
+        assert_eq!(tv.path(), root.join("user/tv"));
+        assert_eq!(tv.real_path(), root.join("cache/tv"));
+        assert!(tv.entries(false)?.iter().any(|entry| entry.name == "show"));
+        assert!(user.open_link("../cache".as_ref()).is_err());
+
+        let typed = LocalDirectory::open_logical(&root.join("user/./tv/"))?;
+        assert_eq!(typed.path(), root.join("user/tv"));
+        assert_eq!(typed.real_path(), root.join("cache/tv"));
+        let parent = LocalDirectory::open_logical(&typed.path().join(".."))?;
+        assert_eq!(parent.path(), root.join("user"));
+        assert_eq!(parent.real_path(), root.join("user"));
+        let child = typed.open_child("show".as_ref());
+        assert!(child.is_err(), "a file is not a folder");
+
+        // The default resolves links, as FileZilla does.
+        let resolved = LocalDirectory::open(&root.join("user/tv/../tv"))?;
+        assert_eq!(resolved.path(), root.join("cache/tv"));
+        let up = LocalDirectory::open(&resolved.path().join(".."))?;
+        assert_eq!(up.path(), root.join("cache"));
         Ok(())
     }
 

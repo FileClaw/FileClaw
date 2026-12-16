@@ -111,7 +111,7 @@ async fn lists_the_server_through_the_proxy() -> Result<()> {
         host_prompts == expected,
         "Unexpected host key prompts: {host_prompts:?}"
     );
-    let (_, entries) = session.directory(RemotePath::from(".")).await?;
+    let (_, entries) = session.directory(RemotePath::from("."), false).await?;
     ensure!(
         entries
             .iter()

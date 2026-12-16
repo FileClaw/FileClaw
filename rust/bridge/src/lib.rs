@@ -68,6 +68,7 @@ mod ffi {
         #[qproperty(QString, last_saved_site, cxx_name = "lastSavedSite")]
         #[qproperty(QString, message_log, cxx_name = "messageLog")]
         #[qproperty(QString, remote_path, cxx_name = "remotePath")]
+        #[qproperty(bool, keep_link_paths, cxx_name = "keepLinkPaths")]
         #[qproperty(QString, host_prompt, cxx_name = "hostPrompt")]
         #[qproperty(QString, saved_host_fingerprint, cxx_name = "savedHostFingerprint")]
         #[qproperty(bool, host_prompt_proxy, cxx_name = "hostPromptProxy")]
@@ -445,6 +446,7 @@ mod ffi {
         #[qml_element]
         #[qproperty(QString, path)]
         #[qproperty(QString, tree_path, cxx_name = "treePath")]
+        #[qproperty(bool, keep_link_paths, cxx_name = "keepLinkPaths")]
         #[qproperty(QString, status)]
         #[qproperty(bool, busy)]
         #[qproperty(QString, listing)]
@@ -591,6 +593,8 @@ pub struct ConnectionBrowserRust {
     tree: RemoteTree,
     tree_reads: Arc<Semaphore>,
     show_hidden: bool,
+    /// Enter links to folders under their own name, as Dolphin does, not at their target.
+    keep_link_paths: bool,
     transfers: transfers::Queue,
     transfer_rows: QVariant,
     queued_transfers: QVariant,
@@ -685,6 +689,7 @@ impl Default for ConnectionBrowserRust {
             tree,
             tree_reads: Arc::new(Semaphore::new(2)),
             show_hidden: false,
+            keep_link_paths: false,
             transfers: transfers::Queue::default(),
             transfer_rows: QVariant::default(),
             queued_transfers: QVariant::default(),
@@ -1526,9 +1531,18 @@ impl ffi::ConnectionBrowser {
     }
 
     fn enter_directory(self: Pin<&mut Self>, entry_id: &QString) {
-        if let Ok((path, EntryKind::Directory, _)) = self.rust().remote_source(entry_id) {
-            self.load(path);
-        }
+        let Ok((path, EntryKind::Directory, _)) = self.rust().remote_source(entry_id) else {
+            return;
+        };
+        // Enter a link to a folder under its own name, as Dolphin and WinSCP do, so the
+        // path and history stay where the user went and ".." comes back here.
+        let path = match self.rust().entries.entry(entry_id) {
+            Ok(entry) if entry.kind == EntryKind::Link && self.rust().keep_link_paths => {
+                self.rust().current_path.join(&entry.name)
+            }
+            _ => path,
+        };
+        self.load(path);
     }
 
     fn toggle_tree_folder(mut self: Pin<&mut Self>, node_id: &QString) {
@@ -1546,14 +1560,16 @@ impl ffi::ConnectionBrowser {
         self.as_mut().publish_tree();
         let Some(fetch) = fetch else { return };
         let show_hidden = self.rust().show_hidden;
+        let keep_links = self.rust().keep_link_paths;
         let tree_reads = self.rust().tree_reads.clone();
         let qt_thread = self.qt_thread();
         runtime.spawn(async move {
             let Ok(_permit) = tree_reads.acquire_owned().await else { return };
-            let result = session.directory(path.clone()).await.and_then(|(actual, entries)| {
+            let result = session.directory(path.clone(), keep_links).await.and_then(|(actual, entries)| {
                 anyhow::ensure!(actual == path, "The remote folder resolved to a different path. Refresh the parent directory.");
                 Ok(entries.into_iter().filter(|entry| {
-                    entry.kind.is_dir() && visible_name(&entry.name, show_hidden)
+                    (entry.kind.is_dir() || (keep_links && entry.details.link_to_directory))
+                        && visible_name(&entry.name, show_hidden)
                 }).map(|entry| path.join(entry.name)).collect())
             });
             let _ = qt_thread.queue(move |mut object| {
@@ -1608,6 +1624,7 @@ impl ffi::ConnectionBrowser {
             }
         };
         let path = self.rust().current_path.clone();
+        let keep_links = self.rust().keep_link_paths;
         let qt_thread = self.qt_thread();
         self.as_mut().set_mutating(true);
         self.as_mut().set_busy(true);
@@ -1619,7 +1636,7 @@ impl ffi::ConnectionBrowser {
                 Ok(()) => change.success_message(),
                 Err(error) => format!("Error · {error:#}"),
             };
-            let listing = session.directory(path).await;
+            let listing = session.directory(path, keep_links).await;
             let _ = qt_thread.queue(move |mut object| {
                 object.as_mut().set_mutating(false);
                 let changed = result.is_ok() && listing.is_ok();
@@ -1662,9 +1679,10 @@ impl ffi::ConnectionBrowser {
         self.as_mut()
             .set_status(QString::from("Reading remote directory…"));
         let request = self.rust().request;
+        let keep_links = self.rust().keep_link_paths;
         let qt_thread = self.qt_thread();
         let task = runtime.spawn(async move {
-            let result = session.directory(target).await;
+            let result = session.directory(target, keep_links).await;
             let _ = qt_thread.queue(move |object| {
                 if object.rust().request == request {
                     object.apply_listing(result, None);
@@ -1693,6 +1711,7 @@ impl ffi::ConnectionBrowser {
             }
         };
         let show_hidden = self.rust().show_hidden;
+        let keep_links = self.rust().keep_link_paths;
         let entries: Vec<_> = entries
             .into_iter()
             .filter(|entry| visible_name(&entry.name, show_hidden))
@@ -1718,7 +1737,14 @@ impl ffi::ConnectionBrowser {
         let count = entries.len();
         let directories = entries
             .iter()
-            .filter(|entry| entry.kind == EntryKind::Directory)
+            // With link paths kept, links to folders too, so a folder entered through one has
+            // its place in the tree.
+            .filter(|entry| {
+                entry.kind == EntryKind::Directory
+                    || (keep_links
+                        && entry.kind == EntryKind::Link
+                        && entry.details.link_to_directory)
+            })
             .map(|entry| path.join(&entry.name))
             .collect();
         self.as_mut()

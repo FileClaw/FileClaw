@@ -255,7 +255,7 @@ async fn verifies_host_rotation_and_password_authentication_over_loopback() -> R
             Some(Some(PASSWORD)),
         )
         .await?;
-        let (_, entries) = session.directory(RemotePath::from(".")).await?;
+        let (_, entries) = session.directory(RemotePath::from("."), false).await?;
         assert_eq!(entries[0].name.as_bytes(), b"password-fixture.txt");
         // The names come from the server's `ls -l` line, the IDs from the attributes.
         assert_eq!(entries[0].details.owner, Some((1000, 100)));

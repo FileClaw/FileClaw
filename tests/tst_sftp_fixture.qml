@@ -73,6 +73,31 @@ Item {
         test.verify(!canEdit(resolvedSpy.signalArguments[0][0]), "a resolved link cannot be used for View/Edit");
         test.tryVerify(idle, 20000);
 
+        // Entering the folder link, as Main.qml does while the link is resolved: at its target
+        // by default, as in FileZilla, and under its own name with keepLinkPaths, as in Dolphin.
+        const remote = browser.remotePath !== undefined;
+        const location = () => remote ? browser.remotePath : browser.path;
+        const enter = (id, isFolder) => { if (isFolder) browser.enter_directory(id); };
+        browser.linkResolved.connect(enter);
+        for (const keep of [false, true]) {
+            browser.keepLinkPaths = keep;
+            browser.resolve_link(entryId(model, "folder", "Link"), false);
+            test.tryVerify(() => idle() && entryId(model, "nested") !== "", 20000, "entered the folder link");
+            test.compare(location(), folder + (keep ? "/folder" : "/target"), "the path after entering the link");
+            if (remote && keep) {
+                const current = browser.treeRows.filter(row => row.current);
+                test.compare(current.length, 1);
+                test.compare(current[0].name, "folder", "the tree shows the link's folder as current");
+            }
+            browser.navigate("..");
+            test.tryVerify(() => idle() && location() === folder && entryId(model, "folder", "Link") !== "", 20000,
+                           "went up to the folder holding the link");
+            if (remote && keep)
+                test.verify(browser.treeRows.some(row => row.name === "folder"), "the tree lists links to folders");
+        }
+        browser.linkResolved.disconnect(enter);
+        browser.keepLinkPaths = false;
+
         for (const [name, destination] of links) {
             browser.rename_entry(entryId(model, name, "Link"), "renamed-" + name);
             test.tryVerify(() => idle() && entryId(model, "renamed-" + name, "Link") !== "", 20000);

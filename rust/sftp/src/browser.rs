@@ -1028,16 +1028,25 @@ impl BrowserSession {
         result
     }
 
-    pub async fn directory(&self, path: RemotePath) -> Result<(RemotePath, Vec<RemoteEntry>)> {
+    /// List `path`. With `keep_links` an absolute path is listed as named, as Dolphin and
+    /// WinSCP do; otherwise the server resolves it first, as FileZilla does.
+    pub async fn directory(
+        &self,
+        path: RemotePath,
+        keep_links: bool,
+    ) -> Result<(RemotePath, Vec<RemoteEntry>)> {
         let trace = self.trace.trace();
         trace.log(Level::Info, "Command:", || {
             format!("ls \"{}\"", path.to_string_lossy())
         });
         let started = std::time::Instant::now();
         let listing = tokio::time::timeout(Duration::from_secs(20), async {
-            let actual = canonicalize(&self.sftp, path.clone())
-                .await
-                .context("Resolving the remote path")?;
+            let actual = match logical_path(&path).filter(|_| keep_links) {
+                Some(logical) => logical,
+                None => canonicalize(&self.sftp, path.clone())
+                    .await
+                    .context("Resolving the remote path")?,
+            };
             if actual.as_bytes() != path.as_bytes() {
                 trace.log(Level::Verbose, "Trace:", || {
                     format!("Resolved to \"{}\"", actual.to_string_lossy())
@@ -1173,6 +1182,35 @@ impl BrowserSession {
     }
 }
 
+/// An absolute `path` with `.` and `..` resolved by name, as a shell's `cd` does, so a
+/// link to a folder stays in the path and `..` returns to the folder that holds the link.
+/// `None` for a relative path, which only the server can resolve.
+pub fn logical_path(path: &RemotePath) -> Option<RemotePath> {
+    let bytes = path.as_bytes();
+    if !bytes.starts_with(b"/") {
+        return None;
+    }
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in bytes.split(|byte| *byte == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut logical = Vec::with_capacity(bytes.len());
+    for part in &parts {
+        logical.push(b'/');
+        logical.extend_from_slice(part);
+    }
+    if logical.is_empty() {
+        logical.push(b'/');
+    }
+    Some(RemotePath::from(logical))
+}
+
 /// The absolute form of `path`, as the server resolves it.
 async fn canonicalize(sftp: &RawSftpSession, path: RemotePath) -> Result<RemotePath> {
     let name = sftp.realpath(path).await?;
@@ -1239,6 +1277,26 @@ mod tests {
     use super::*;
     use russh::client::Handler;
     use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    #[test]
+    fn logical_paths_keep_links_and_resolve_dots_by_name() {
+        let logical = |path: &str| logical_path(&RemotePath::from(path)).map(|p| p.to_string());
+        for (path, expected) in [
+            ("/mnt/user/tv", "/mnt/user/tv"),
+            ("/mnt/user/tv/..", "/mnt/user"),
+            ("/mnt/user/tv/../", "/mnt/user"),
+            ("/mnt//user/./tv/", "/mnt/user/tv"),
+            ("/mnt/user/tv/../../cache/tv", "/mnt/cache/tv"),
+            ("/..", "/"),
+            ("/", "/"),
+            ("/mnt/..", "/"),
+        ] {
+            assert_eq!(logical(path).as_deref(), Some(expected), "{path}");
+        }
+        for path in [".", "", "home/user", "~/files"] {
+            assert_eq!(logical(path), None, "{path}");
+        }
+    }
 
     #[test]
     fn parses_hostnames_ipv6_and_ports() {

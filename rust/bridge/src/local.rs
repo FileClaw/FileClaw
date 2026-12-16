@@ -23,6 +23,8 @@ pub struct LocalBrowserRust {
     entries: Snapshot<OsString>,
     active_link: Option<(QString, LocalLinkTarget)>,
     show_hidden: bool,
+    /// Enter links to folders under their own name, as Dolphin does, not at their target.
+    pub(super) keep_link_paths: bool,
 }
 
 impl Default for LocalBrowserRust {
@@ -39,6 +41,7 @@ impl Default for LocalBrowserRust {
             entries,
             active_link: None,
             show_hidden: false,
+            keep_link_paths: false,
         }
     }
 }
@@ -52,7 +55,7 @@ impl ffi::LocalBrowser {
         self.rust()
             .directory
             .as_deref()
-            .map(LocalDirectory::path)
+            .map(LocalDirectory::real_path)
             .context("Open a local directory")
     }
 
@@ -146,7 +149,12 @@ impl ffi::LocalBrowser {
             Some(directory) => directory.path().join(text),
             None => PathBuf::from(text),
         };
-        self.read(move || LocalDirectory::open(&target).map(Arc::new), None);
+        let open = if self.rust().keep_link_paths {
+            LocalDirectory::open_logical
+        } else {
+            LocalDirectory::open
+        };
+        self.read(move || open(&target).map(Arc::new), None);
     }
 
     pub(super) fn enter_directory(self: Pin<&mut Self>, entry_id: &QString) {
@@ -154,8 +162,17 @@ impl ffi::LocalBrowser {
             && id == entry_id
             && target.kind == EntryKind::Directory
         {
-            let path = target.path.clone();
-            self.read(move || LocalDirectory::open(&path).map(Arc::new), None);
+            if self.rust().keep_link_paths
+                && let Some(directory) = self.rust().directory.clone()
+                && let Ok(entry) = self.rust().entries.entry(entry_id)
+            {
+                // Keep the link's name in the path, as Dolphin does, so ".." comes back here.
+                let name = entry.name.clone();
+                self.read(move || directory.open_link(&name).map(Arc::new), None);
+            } else {
+                let path = target.path.clone();
+                self.read(move || LocalDirectory::open(&path).map(Arc::new), None);
+            }
         } else if let Some(directory) = self.rust().directory.clone()
             && let Ok(entry) = self.rust().entries.entry(entry_id)
             && entry.kind == EntryKind::Directory

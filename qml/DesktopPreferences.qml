@@ -307,6 +307,7 @@ EditorDialog {
         preferences.folderSort = folderSort.currentIndex;
         preferences.nameSort = nameSort.currentIndex;
         preferences.ownerNames = ownerNamesChoice.checked;
+        preferences.keepLinkPaths = keepLinkPaths.checked;
         preferences.editorMode = editorNone.checked ? 0 : editorCustom.checked ? 2 : 1;
         preferences.customEditor = customEditorText.text;
         preferences.useAssociations = useAssociations.checked;
@@ -369,6 +370,7 @@ EditorDialog {
         folderSort.currentIndex = preferences.folderSort;
         nameSort.currentIndex = preferences.nameSort;
         (preferences.ownerNames ? ownerNamesChoice : ownerIdsChoice).checked = true;
+        keepLinkPaths.checked = preferences.keepLinkPaths;
         [dateSystem, dateIso, dateCustom][Math.max(0, Math.min(2, preferences.dateMode))].checked = true;
         [timeSystem, timeIso, timeCustom][Math.max(0, Math.min(2, preferences.timeMode))].checked = true;
         dateCustomText.text = preferences.dateCustom;
@@ -1265,6 +1267,21 @@ EditorDialog {
                         }
                         Hint {
                             text: qsTr("Names come from the server's directory listing. When a server does not send them, the IDs are shown.")
+                        }
+                    }
+                }
+                DialogGroup {
+                    page: "files"
+                    visible: dialog.page === page
+                    title: qsTr("Symbolic links")
+                    ColumnLayout {
+                        width: parent.width
+                        Controls.CheckBox {
+                            id: keepLinkPaths
+                            text: qsTr("Keep the link's path when opening a linked folder")
+                        }
+                        Hint {
+                            text: qsTr("Opening a link such as /mnt/user/tv to /mnt/cache/tv then shows /mnt/user/tv, and going up returns to /mnt/user, as in Dolphin. When off, the folder opens at its target, as in FileZilla.")
                         }
                     }
                 }
