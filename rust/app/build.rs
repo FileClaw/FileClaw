@@ -4,6 +4,7 @@ use std::path::PathBuf;
 /// The app's QML, as the FileClaw.App module.
 const QML: &[&str] = &[
     "qml/BookmarkManager.qml",
+    "qml/BusyDelay.qml",
     "qml/ClearPrivateData.qml",
     "qml/ColumnHeader.qml",
     "qml/ColumnMenu.qml",

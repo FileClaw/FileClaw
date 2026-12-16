@@ -65,6 +65,7 @@ Item {
     SignalSpy { id: openedEntries; target: sorter; signalName: "openEntry" }
     SignalSpy { id: transferred; target: sorter; signalName: "transferEntries" }
     SignalSpy { id: edited; target: sorter; signalName: "editEntries" }
+    SignalSpy { id: refreshed; target: files; signalName: "refreshRequested" }
     TransferQueue {
         id: queue
         y: 250
@@ -575,6 +576,27 @@ Item {
             }
             compare(Array.from(created.signalArguments[0]), [files.revision, "Projects"]);
             created.clear();
+        }
+        // Right-clicking the list offers Refresh last; Main.qml runs F5's Refresh for it.
+        function test_refreshMenu() {
+            const table = findChild(files, "columnHeader").view;
+            const menu = files.contextMenu();
+            refreshed.clear();
+            mouseClick(table, 80, 85, Qt.RightButton);
+            tryCompare(menu, "opened", true);
+            waitForRendering(menu.contentItem);
+            const item = menu.itemAt(menu.count - 1);
+            compare(item.text, "Refresh");
+            compare(item.icon.name, "view-refresh");
+            verify(item.enabled);
+            mouseClick(item);
+            tryCompare(menu, "visible", false);
+            compare(refreshed.count, 1);
+            files.available = false;
+            verify(!item.enabled, "a list with no folder has nothing to refresh");
+            item.action.trigger();
+            compare(refreshed.count, 1);
+            files.available = true;
         }
         function test_newFolderRejectsExisting() {
             files.rows = [{entryId: "dir", name: "New folder", bytes: "", kind: "Folder",

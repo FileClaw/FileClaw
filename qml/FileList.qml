@@ -118,6 +118,8 @@ ColumnLayout {
     signal createDirectory(string revision, string name)
     signal renameEntry(string entryId, string name)
     signal deleteEntries(var entryIds)
+    // Refresh, as F5 does.
+    signal refreshRequested()
     signal transferEntries(var entryIds, bool start)
     // View/Edit on selected files.
     signal editEntries(var entryIds)
@@ -399,6 +401,13 @@ ColumnLayout {
         onTriggered: fileList.editEntries(fileList.selected.map(row => row.entryId))
     }
     Controls.Action {
+        id: refreshListAction
+        text: qsTr("Refresh")
+        icon.name: "view-refresh"
+        enabled: fileList.available
+        onTriggered: fileList.refreshRequested()
+    }
+    Controls.Action {
         id: enqueueAction
         text: qsTr("Add to Queue")
         enabled: fileList.canTransferSelection
@@ -432,6 +441,8 @@ ColumnLayout {
             FileMenuItem { action: newFolderAction }
             FileMenuItem { action: renameAction }
             FileMenuItem { action: deleteAction }
+            Controls.MenuSeparator {}
+            FileMenuItem { action: refreshListAction }
         }
     }
 

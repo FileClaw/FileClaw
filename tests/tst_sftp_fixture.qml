@@ -201,6 +201,55 @@ Item {
         }
     }
 
+    // A refresh turns the bridges' busy state on and off. Toolbar buttons bound to it flashed
+    // disabled and back; the shown state from BusyDelay stays off for a quick refresh.
+    TestCase {
+        name: "SftpRefresh"
+
+        ConnectionBrowser {
+            id: refreshTab
+            onHostPromptChanged: if (hostPrompt) accept_host(true, false)
+        }
+        LocalBrowser { id: refreshDisk }
+        BusyDelay { id: remoteShown; busy: refreshTab.busy; immediate: !refreshTab.connected || refreshTab.mutating }
+        BusyDelay { id: localShown; busy: refreshDisk.busy }
+        SignalSpy { id: remoteBusy; target: refreshTab; signalName: "busyChanged" }
+        SignalSpy { id: remoteShownChanges; target: remoteShown; signalName: "shownChanged" }
+        SignalSpy { id: localBusy; target: refreshDisk; signalName: "busyChanged" }
+        SignalSpy { id: localShownChanges; target: localShown; signalName: "shownChanged" }
+
+        function init() { if (!root.ready) skip(root.skipReason); }
+
+        function test_quickRefreshShowsNoBusyState() {
+            const scratch = files.scratch();
+            root.connect(refreshTab, scratch);
+            tryVerify(() => refreshTab.connected && !refreshTab.busy, 20000, "connected");
+            refreshDisk.navigate(root.fixture + "/local");
+            tryVerify(() => refreshDisk.path === root.fixture + "/local" && !refreshDisk.busy, 20000, "opened the local folder");
+            wait(remoteShown.interval * 2);
+            verify(!remoteShown.shown && !localShown.shown);
+
+            for (const [browser, busy, shown] of [[refreshTab, remoteBusy, remoteShownChanges],
+                                                  [refreshDisk, localBusy, localShownChanges]]) {
+                busy.clear();
+                shown.clear();
+                const started = Date.now();
+                browser.refresh();
+                verify(browser.busy, "a refresh is busy while it reads the folder");
+                tryVerify(() => !browser.busy, 20000, "the refresh finishes");
+                const took = Date.now() - started;
+                compare(busy.count, 2, "the bridge's own busy state turned on and off");
+                if (took < remoteShown.interval / 2) {
+                    wait(remoteShown.interval * 2);
+                    compare(shown.count, 0, "a " + took + " ms refresh shows no busy state");
+                } else {
+                    warn("The refresh took " + took + " ms, too slow to check the delay");
+                }
+            }
+            refreshTab.disconnect();
+        }
+    }
+
     // Queue actions: priorities, conflict actions, requeueing, automatic
     // removal and stopping, against an isolated remote folder.
     TestCase {

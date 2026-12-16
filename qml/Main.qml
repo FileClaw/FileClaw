@@ -33,7 +33,7 @@ Kirigami.ApplicationWindow {
     visible: false
     Timer {
         id: startupDelay
-        interval: localStatusDelay.interval
+        interval: localBusy.interval
         running: true
         onTriggered: window.showInitialWindow()
     }
@@ -688,17 +688,17 @@ Kirigami.ApplicationWindow {
     readonly property var local: currentTab.disk
     property url keyFile: initialKey
 
-    // Avoid flashing the loading message for quick local directory reads.
-    Timer {
-        id: localStatusDelay
-        interval: 180
-        running: window.local.busy
+    // The busy states the window shows. A quick directory read, such as a refresh, ends before
+    // they turn on, so the toolbar and status line don't flash. Connecting and changes to the
+    // server show at once.
+    BusyDelay {
+        id: localBusy
+        busy: window.local.busy
     }
-
-    Timer {
-        id: remoteStatusDelay
-        interval: localStatusDelay.interval
-        running: browser.busy && browser.connected && !browser.mutating
+    BusyDelay {
+        id: remoteBusy
+        busy: browser.busy
+        immediate: !browser.connected || browser.mutating
     }
 
     Connections {
@@ -987,8 +987,9 @@ Kirigami.ApplicationWindow {
         text: qsTr("Reconnect")
         icon.name: "network-connect"
         shortcut: "Ctrl+R"
-        enabled: window.actionsReady && !browser.busy && (browser.canReconnect || window.currentTab.profile.length > 0)
+        enabled: window.actionsReady && !remoteBusy.shown && (browser.canReconnect || window.currentTab.profile.length > 0)
         onTriggered: {
+            if (browser.busy) return;
             if (browser.canReconnect) browser.reconnect();
             else if (!browser.connect_site(window.currentTab.profile, window.trustDirectory)) siteManager.open();
         }
@@ -1014,8 +1015,8 @@ Kirigami.ApplicationWindow {
         id: cancelAction
         text: qsTr("Cancel")
         icon.name: "process-stop"
-        enabled: browser.busy && !browser.mutating
-        onTriggered: browser.cancel()
+        enabled: remoteBusy.shown && !browser.mutating
+        onTriggered: if (browser.busy) browser.cancel()
     }
 
     Controls.Action {
@@ -1864,7 +1865,7 @@ Kirigami.ApplicationWindow {
                     Controls.ToolButton {
                         icon.name: "arrow-down"
                         Accessible.name: qsTr("Connect to a saved site")
-                        enabled: window.actionsReady && !browser.busy && savedSites.count > 0
+                        enabled: window.actionsReady && !remoteBusy.shown && savedSites.count > 0
                         onClicked: savedSites.popup(0, height)
                         Controls.Menu {
                             id: savedSites
@@ -2092,10 +2093,10 @@ Kirigami.ApplicationWindow {
                                 Controls.Label { text: qsTr("Local site:"); visible: localPane.width >= 220 }
                                 PathField {
                                     id: localField
-                                    readOnly: local.busy
+                                    readOnly: localBusy.shown
                                     history: window.currentTab.localHistory
                                     Accessible.name: qsTr("Local path")
-                                    onAccepted: if (!readOnly) local.navigate(text)
+                                    onAccepted: if (!local.busy) local.navigate(text)
                                 }
                             }
 
@@ -2201,6 +2202,7 @@ Kirigami.ApplicationWindow {
                                     onCreateDirectory: (revision, name) => local.create_directory(revision, name)
                                     onRenameEntry: (entryId, name) => local.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => local.delete_entries(entryIds)
+                                    onRefreshRequested: refreshAction.trigger()
                                     onDropFailed: message => window.showPassiveNotification(message)
                                     onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, false, true, start)
                                     onEditEntries: entryIds => window.editLocal(entryIds.map(id => local.file_path(id)))
@@ -2307,7 +2309,7 @@ Kirigami.ApplicationWindow {
                                             }
                                             Timer {
                                                 id: treeStatusDelay
-                                                interval: localStatusDelay.interval
+                                                interval: localBusy.interval
                                                 running: treeRow.modelData.loading
                                             }
                                             Controls.BusyIndicator {
@@ -2360,6 +2362,7 @@ Kirigami.ApplicationWindow {
                                     onCreateDirectory: (revision, name) => browser.create_directory(revision, name)
                                     onRenameEntry: (entryId, name) => browser.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => browser.delete_entries(entryIds)
+                                    onRefreshRequested: refreshAction.trigger()
                                     onDropFailed: message => window.showPassiveNotification(message)
                                     onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, false, false, start)
                                     onEditEntries: entryIds => window.editRemote(entryIds)
@@ -2534,7 +2537,7 @@ Kirigami.ApplicationWindow {
                         text: qsTr("Local computer")
                         location: local.path
                         available: local.path.length > 0
-                        busy: local.busy && !localStatusDelay.running
+                        busy: localBusy.shown
                         message: local.status
                     }
                     StatusDot {
@@ -2542,7 +2545,7 @@ Kirigami.ApplicationWindow {
                         text: qsTr("Remote server")
                         location: browser.remotePath
                         available: browser.connected
-                        busy: browser.busy && !remoteStatusDelay.running
+                        busy: remoteBusy.shown
                         message: browser.status
                     }
                 }
