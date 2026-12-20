@@ -23,17 +23,8 @@ def previous_tag(tag):
     return None
 
 
-TOPICS = {
-    "Remote editing": r"\b(editor|editing|view/edit|edited files?)\b",
-    "Transfers": r"transfer|queue|upload|download|resume|priorit",
-    "Browsing files": r"folders?|directories|file list|navigation|sort|search|\btabs?\b",
-    "Connections": r"proxy|proxies|ssh|password|connection|site manager|login",
-    "Appearance and accessibility": r"icons?|theme|screen reader|accessibility",
-}
-
-
-def summarize(history, url):
-    sections = {title: [] for title in (*TOPICS, "Other changes")}
+def change_list(history, url):
+    items = []
     seen = set()
     for record in history.split("\0"):
         if not record.strip():
@@ -43,28 +34,20 @@ def summarize(history, url):
         if pr:
             subject = subject[:pr.start()]
         if not notes:
-            if re.match(r"(?i)^(?:bump |merge |(?:ci|docs|test|build|chore|refactor|style)(?:\(.+?\))?!?:"
-                        r"|release v?\d)", subject) or re.search(r"readme|release notes", subject, re.I):
+            if not pr and (re.match(r"(?i)^(?:bump |merge |(?:ci|docs|test|build|chore|refactor|style)(?:\(.+?\))?!?:"
+                        r"|release v?\d)", subject) or re.search(r"readme|release notes", subject, re.I)):
                 continue
             subject = re.sub(r"^(?:feat|fix|perf)(?:\([^)]+\))?!?:\s*", "", subject)
-            # Turn common imperative commit subjects into short release summaries.
-            verbs = {"Add": "Added", "Fix": "Fixed", "Improve": "Improved",
-                     "Update": "Updated", "Remove": "Removed", "Restore": "Restored"}
-            verb, separator, rest = subject.partition(" ")
-            subject = verbs.get(verb.capitalize(), verb) + separator + rest
             notes = [subject[:1].upper() + subject[1:]]
         for note in notes:
             note = note.strip()
             if not note or note.lower() == "skip" or note in seen:
                 continue
             seen.add(note)
-            section = next((title for title, pattern in TOPICS.items()
-                            if re.search(pattern, note, re.I)), "Other changes")
             if pr:
                 note += f" ([#{pr[1]}]({url}/pull/{pr[1]}))"
-            sections[section].append("- " + note)
-    blocks = [f"### {title}\n\n" + "\n".join(items) for title, items in sections.items() if items]
-    return "\n\n".join(blocks) or "This is a maintenance release with no user-facing changes listed."
+            items.append("- " + note)
+    return "\n".join(items) or "- Routine maintenance."
 
 
 def main(tag):
@@ -78,8 +61,10 @@ def main(tag):
         revision = f"{previous}..{tag}" if previous else tag
         history = git("log", "--reverse", "--no-merges", "-z",
                       "--format=%s%n%(trailers:key=Release-note,valueonly,unfold)", revision)
-        body = summarize(history, url)
-    print(f"## What’s new in FileClaw {tag[1:]}\n\n{body}")
+        body = change_list(history, url)
+    if any(not line.startswith("- ") or not line[2:].strip() for line in body.splitlines()):
+        sys.exit(f"Expected one Markdown bullet per line in {custom}")
+    print(f"## Changes\n\n{body}")
     if previous:
         print(f"\n[Full changelog]({url}/compare/{previous}...{tag})")
 

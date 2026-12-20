@@ -55,16 +55,18 @@ esac
                               r"Fix sorting in large folders\0ci: update workflow")
             command = ["tools/release-notes.sh", env["TAG"]]
             notes = subprocess.check_output(command, cwd=root, env=env, text=True)
-            self.assertIn("### Transfers", notes)
+            self.assertTrue(notes.startswith("## Changes\n\n- "))
+            self.assertEqual(notes.count("##"), 1)
+            self.assertTrue(all(line.startswith("- ") for line in notes.split("\n\n")[1].splitlines()))
             self.assertIn("Keep the queue visible ([#42](https://github.com/test/project/pull/42))", notes)
             self.assertIn("Re-enter your proxy password", notes)
             self.assertIn("Saved sites are unchanged.", notes)
-            self.assertIn("Fixed sorting in large folders", notes)
+            self.assertIn("Fix sorting in large folders", notes)
             self.assertIn("compare/v1.2.2...v1.2.3", notes)
             for hidden in ("Bump FileClaw", "Refactor credentials", "workflow"):
                 self.assertNotIn(hidden, notes)
             env["HISTORY"] = "Bump FileClaw to 1.2.3"
-            self.assertIn("maintenance release", subprocess.check_output(command, cwd=root, env=env, text=True))
+            self.assertIn("- Routine maintenance.", subprocess.check_output(command, cwd=root, env=env, text=True))
             env["STATUS"] = "23"
             result = subprocess.run(command, cwd=root, env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
@@ -86,7 +88,7 @@ esac
             env = self.notes_fixture(root)
             notes = root / "tools/release-notes/v1.2.3.md"
             notes.parent.mkdir()
-            notes.write_text("**View/Edit** now closes quietly.")
+            notes.write_text("- **View/Edit** now closes quietly.")
             dist = root / "dist"
             dist.mkdir()
             # Simulate both invocations without contacting a release service.
@@ -108,7 +110,8 @@ esac
             arguments = (dist / "published").read_text().split()
             self.assertIn("--prerelease", arguments)
             self.assertIn("--notes-file", arguments)
-            self.assertIn("**View/Edit** now closes quietly.", (root / "notes.md").read_text())
+            self.assertTrue((root / "notes.md").read_text().startswith(
+                "## Changes\n\n- **View/Edit** now closes quietly.\n\n[Full changelog]"))
             for item in (image.name, "build-info.txt"):
                 self.assertIn("./" + item if item == image.name else item, arguments)
                 self.assertIn(item, (dist / "SHA256SUMS").read_text())
