@@ -134,13 +134,23 @@ if grep -q snapshot.ubuntu.com "$LOG"; then exit 42; fi
         upload = next(i for i, step in enumerate(steps) if "upload-artifact" in step.get("uses", ""))
         self.assertLess(smoke, upload)
 
-    def test_smoke_rejects_missing_window(self):
+    def test_smoke_checks_window_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             image = pathlib.Path(directory, "test.AppImage")
-            image.write_text("#!/bin/sh\nmkdir squashfs-root\nln -s /bin/true squashfs-root/AppRun\n")
+            image.write_text('#!/bin/sh\nmkdir squashfs-root\nln -s "$0.run" squashfs-root/AppRun\nln -s "$0.png" sample.png\n')
             image.chmod(0o700)
-            result = subprocess.run(["bash", "tools/smoke-appimage.sh", image], check=False)
-            self.assertNotEqual(result.returncode, 0)
+            app = pathlib.Path(str(image) + ".run")
+            pathlib.Path(str(image) + ".png").symlink_to(pathlib.Path("screenshots/main-window.png").resolve())
+            for command, valid in [
+                ("exit 0", False),
+                ('echo invalid > "$FILECLAW_SNAPSHOT"', False),
+                ('cp sample.png "$FILECLAW_SNAPSHOT"', True),
+            ]:
+                with self.subTest(command=command):
+                    app.write_text("#!/bin/sh\n" + command + "\n")
+                    app.chmod(0o700)
+                    result = subprocess.run(["bash", "tools/smoke-appimage.sh", image], check=False)
+                    self.assertEqual(result.returncode == 0, valid)
 
     def test_pinned_inputs_and_read_only_source(self):
         image = workflow("release")["jobs"]["appimage"]["container"]
