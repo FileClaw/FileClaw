@@ -1,0 +1,21 @@
+pair,mode,logins,client_cpu_s,last_change_s,worker_seconds,small_first_s,small_done_s,discarded_bytes,events
+0,fixed8-8,8,0.9700,,,,,,
+0,fixed2-8,2,0.9499,,,,,,
+0,auto4-8,3,0.9478,3.392,13.506,,,,0.351s 1 @ 0 B Measuring throughput | 1.681s 2 @ 33030144 B Testing additional connection | 3.392s 3 @ 111968256 B Testing additional connection
+0,fixed4-8,4,0.9694,,,,,,
+0,stage1,1,0.9457,0.000,7.173,,,,
+1,stage1,1,1.0192,0.000,7.171,,,,
+1,fixed2-8,2,0.9657,,,,,,
+1,fixed4-8,4,0.9422,,,,,,
+1,fixed8-8,8,0.9911,,,,,,
+1,auto4-8,3,0.9419,4.192,13.577,,,,0.352s 1 @ 0 B Measuring throughput | 1.661s 2 @ 31309824 B Testing additional connection | 3.444s 3 @ 123305984 B Testing additional connection | 4.192s 2 @ 159875072 B No sustained gain
+2,fixed8-8,8,0.9645,,,,,,
+2,stage1,1,0.8900,0.000,7.162,,,,
+2,fixed2-8,2,0.8846,,,,,,
+2,fixed4-8,4,0.8875,,,,,,
+2,auto4-8,3,0.9044,4.491,13.433,,,,0.352s 1 @ 0 B Measuring throughput | 1.663s 2 @ 31555584 B Testing additional connection | 3.421s 3 @ 123305984 B Testing additional connection | 4.491s 2 @ 179601408 B No sustained gain
+3,fixed8-8,8,0.9236,,,,,,
+3,fixed2-8,2,0.9111,,,,,,
+3,fixed4-8,4,0.8861,,,,,,
+3,auto4-8,3,0.8706,4.174,13.527,,,,0.352s 1 @ 0 B Measuring throughput | 1.661s 2 @ 31555584 B Testing additional connection | 3.400s 3 @ 123060224 B Testing additional connection | 4.174s 2 @ 159875072 B No sustained gain
+3,stage1,1,0.9087,0.000,7.165,,,,

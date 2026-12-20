@@ -19,9 +19,14 @@ use crate::browser::RemotePath;
 use crate::files::require_basename;
 
 mod recovery;
+mod segments;
+pub use segments::ParallelOptions;
+pub(crate) use segments::adaptive::register;
+pub type DownloadOptions = ParallelOptions;
+use segments::uploads;
 mod tree;
 use recovery::Checkpoints;
-pub use recovery::{Recovery, SourceIdentity};
+pub use recovery::{RangeMap, Recovery, SourceIdentity};
 pub use tree::{TransferRequest, TransferResult, TreeEntry, TreePlan};
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -283,6 +288,10 @@ type Journal = Arc<dyn Fn(JournalEvent) -> Result<()> + Send + Sync>;
 #[derive(Clone)]
 pub struct TransferControl {
     state: watch::Sender<State>,
+    connections: watch::Sender<(usize, String)>,
+    discarded: Arc<std::sync::atomic::AtomicU64>,
+    worker_cap: Arc<std::sync::atomic::AtomicUsize>,
+    sampling: std::time::Duration,
     bytes: watch::Sender<u64>,
     pub(crate) scan_channel: Option<Arc<russh_sftp::client::RawSftpSession>>,
     discovered: Arc<std::sync::atomic::AtomicUsize>,
@@ -294,6 +303,10 @@ pub struct TransferControl {
     /// Reserve disk space for downloads before writing them.
     preallocate: bool,
     verify_download: bool,
+    buffer_size: usize,
+    pub(crate) upload: Option<(Arc<crate::browser::BrowserSession>, ParallelOptions)>,
+    readback_throttle: Option<Arc<crate::throttle::Throttle>>,
+    pub(crate) download: Option<(Arc<crate::browser::BrowserSession>, ParallelOptions)>,
     /// Stands in for characters the local filesystem rejects in downloaded names.
     replacement: char,
 }
@@ -302,6 +315,10 @@ impl Default for TransferControl {
     fn default() -> Self {
         Self {
             state: watch::channel(State::Running).0,
+            discarded: Default::default(),
+            connections: watch::channel((1, String::new())).0,
+            worker_cap: Arc::new(std::sync::atomic::AtomicUsize::new(8)),
+            sampling: std::time::Duration::from_millis(300),
             bytes: watch::channel(0).0,
             scan_channel: None,
             discovered: Default::default(),
@@ -311,6 +328,10 @@ impl Default for TransferControl {
             throttle: None,
             preallocate: false,
             verify_download: false,
+            buffer_size: 64 * 1024,
+            download: None,
+            upload: None,
+            readback_throttle: None,
             replacement: '_',
         }
     }
@@ -328,6 +349,49 @@ impl TransferControl {
 
     pub fn with_throttle(mut self, throttle: Arc<crate::throttle::Throttle>) -> Self {
         self.throttle = Some(throttle);
+        self
+    }
+
+    pub fn with_upload_workers(
+        mut self,
+        session: Arc<crate::browser::BrowserSession>,
+        options: ParallelOptions,
+        readback: Arc<crate::throttle::Throttle>,
+    ) -> Self {
+        self.upload = Some((session, options));
+        self.readback_throttle = Some(readback);
+        self
+    }
+
+    pub fn with_download_workers(
+        mut self,
+        session: Arc<crate::browser::BrowserSession>,
+        options: ParallelOptions,
+    ) -> Self {
+        self.download = Some((session, options));
+        self
+    }
+
+    /// Previously acknowledged payload abandoned during a sequential restart.
+    pub fn discarded_bytes(&self) -> u64 {
+        self.discarded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn connection_details(&self) -> watch::Receiver<(usize, String)> {
+        self.connections.subscribe()
+    }
+    fn connections(&self, count: usize, reason: &str) {
+        self.connections.send_replace((count, reason.into()));
+    }
+    pub fn set_worker_cap(&self, count: usize) {
+        self.worker_cap
+            .store(count.clamp(1, 8), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn with_sampling_interval(mut self, interval: std::time::Duration) -> Self {
+        self.sampling = interval.max(std::time::Duration::from_millis(100));
+        self
+    }
+    pub fn with_buffer_size(mut self, bytes: usize) -> Self {
+        self.buffer_size = bytes.clamp(4096, 1024 * 1024);
         self
     }
 
@@ -488,6 +552,55 @@ async fn upload_from(
     control: &TransferControl,
     verify_parent: bool,
 ) -> Result<u64> {
+    let result = upload_attempt(
+        sftp,
+        source,
+        destination,
+        policy,
+        control,
+        verify_parent,
+        None,
+    )
+    .await;
+    if let Err(error) = &result
+        && let Some(original) = error.downcast_ref::<uploads::UnsafeWrite>()
+        && !control.is_publishing()
+    {
+        let (session, _) = control.upload.as_ref().unwrap();
+        session.log_upload(format!(
+            "Parallel writes could not be confirmed, restarting with a fresh sequential partial: {error:#}"
+        ));
+        control.connections(1, "Unconfirmed writes, restarting sequentially");
+        let mut retry = control.clone();
+        retry.upload = None;
+        retry.recovery = None;
+        let abandoned = retry.bytes.send_replace(0);
+        retry
+            .discarded
+            .store(abandoned, std::sync::atomic::Ordering::Relaxed);
+        return upload_attempt(
+            sftp,
+            source,
+            destination,
+            policy,
+            &retry,
+            verify_parent,
+            Some(original.0),
+        )
+        .await;
+    }
+    result
+}
+
+async fn upload_attempt(
+    sftp: &SftpSession,
+    source: &Path,
+    destination: &RemotePath,
+    policy: DestinationPolicy,
+    control: &TransferControl,
+    verify_parent: bool,
+    original: Option<SourceIdentity>,
+) -> Result<u64> {
     let mut state = control.state.subscribe();
     control.checkpoint(&mut state).await?;
     let directory = remote_parent(destination)?;
@@ -519,6 +632,10 @@ async fn upload_from(
         directory.join(format!(".fileclaw-{}.part", Uuid::new_v4()))
     };
     let identity = local_identity(&input).await?;
+    ensure!(
+        original.is_none_or(|old| old == identity),
+        "Upload source changed before fallback"
+    );
     let mut checkpoints = Checkpoints::prepare(
         &mut input,
         Some(identity),
@@ -526,13 +643,43 @@ async fn upload_from(
         control,
     )
     .await?;
+    control.wait_running().await?;
+    let verify_parent = verify_parent || saved.is_some();
+    if verify_parent {
+        tree::verify_remote_path(sftp, &directory).await?;
+    }
+    let old = if saved.is_some_and(|r| r.ranges.is_some()) {
+        let stamp = uploads::validate_saved(
+            sftp,
+            &partial,
+            &input,
+            control,
+            checkpoints.as_mut().context("Missing recovery journal")?,
+        )
+        .await?;
+        Some((partial.clone(), stamp))
+    } else {
+        None
+    };
+    let pool = uploads::prepare(sftp, &directory, control, identity.size).await?;
+    let segmented = pool.is_some();
+    let saved = saved.filter(|s| s.ranges.is_none());
+    let partial = if old.is_some() {
+        let fresh = directory.join(format!(".fileclaw-{}.part", Uuid::new_v4()));
+        let checks = checkpoints.as_mut().unwrap();
+        checks.record.partial = fresh.as_bytes().to_vec();
+        if !segmented {
+            checks.record.ranges = None;
+            checks.record.offset = 0;
+        }
+        fresh
+    } else {
+        partial
+    };
     control
         .record(JournalEvent::PartialPlanned(partial.as_bytes().to_vec()))
         .await?;
     control.wait_running().await?;
-    if verify_parent || saved.is_some() {
-        tree::verify_remote_path(sftp, &directory).await?;
-    }
     let flags = if saved.is_some() {
         let attributes = sftp
             .symlink_metadata(&partial)
@@ -568,16 +715,47 @@ async fn upload_from(
             .restore(&mut input, &mut output, length, saved, control)
             .await?;
     }
-    let streamed = copy(
-        &mut input,
-        &mut output,
-        control,
-        &mut state,
-        &mut checkpoints,
-    )
+    let streamed = if let Some(pool) = pool {
+        uploads::upload(
+            sftp,
+            pool,
+            &partial,
+            &mut output,
+            &input,
+            control,
+            checkpoints.as_mut().unwrap(),
+        )
+        .await
+        .map(|stamp| (identity.size, Some(stamp)))
+    } else {
+        copy(
+            &mut input,
+            &mut output,
+            control,
+            &mut state,
+            &mut checkpoints,
+        )
+        .await
+        .map(|(bytes, _)| (bytes, None))
+    };
+    let cleanup_old = async {
+        if let Some((path, stamp)) = old {
+            tree::verify_remote_path(sftp, &path).await?;
+            let now = sftp.symlink_metadata(&path).await?;
+            ensure!(
+                now.file_type().is_file() && remote_identity(&now) == Some(stamp),
+                "Saved remote upload changed during recovery, leaving it untouched"
+            );
+            sftp.remove_file(&path)
+                .await
+                .context("Removing the superseded remote upload")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
     .await;
-    let prepared: Result<u64> = async {
-        let (bytes, _) = streamed?;
+    let prepared: Result<(u64, Option<SourceIdentity>)> = async {
+        cleanup_old?;
+        let (bytes, verified) = streamed?;
         ensure!(
             bytes == identity.size && local_identity(&input).await? == identity,
             "The upload source changed during transfer"
@@ -597,7 +775,7 @@ async fn upload_from(
             reader.shutdown().await?;
         }
         control.begin_publication(&mut state).await?;
-        if verify_parent || saved.is_some() {
+        if verify_parent {
             tree::verify_remote_path(sftp, &directory).await?;
         }
         if saved.is_some() {
@@ -635,7 +813,7 @@ async fn upload_from(
                 Err(error) => return Err(error).context("Checking remote file permissions"),
             }
         }
-        Ok(bytes)
+        Ok((bytes, verified))
     }
     .await;
     // Close even when validation failed. A failed close also prevents publication.
@@ -645,8 +823,15 @@ async fn upload_from(
         .context("Closing the remote partial");
     drop(output);
     let result: Result<u64> = async {
-        let bytes = prepared?;
+        let (bytes, verified) = prepared?;
         closed?;
+        if let Some(stamp) = verified {
+            let meta = sftp.symlink_metadata(&partial).await?;
+            ensure!(
+                meta.file_type().is_file() && remote_identity(&meta) == Some(stamp),
+                "Remote upload changed before publication"
+            );
+        }
         let current = tokio::fs::symlink_metadata(source)
             .await
             .context("Rechecking the upload source")?;
@@ -669,15 +854,15 @@ async fn upload_from(
             error.downcast_ref::<TransferIssue>(),
             Some(TransferIssue::PublicationUncertain { .. })
         )
-        && (matches!(error.downcast_ref(), Some(TransferIssue::DestinationExists))
+        && (error.is::<uploads::UnsafeWrite>()
+            || matches!(error.downcast_ref(), Some(TransferIssue::DestinationExists))
             || control.is_publishing()
             || (saved.is_none() && matches!(error.downcast_ref(), Some(TransferIssue::Cancelled)))
             || checkpoints
                 .as_ref()
                 .is_none_or(|checkpoint| checkpoint.offset() == 0))
     {
-        if (verify_parent || saved.is_some())
-            && let Err(parent_error) = tree::verify_remote_path(sftp, &directory).await
+        if verify_parent && let Err(parent_error) = tree::verify_remote_path(sftp, &directory).await
         {
             return result.with_context(|| {
                 format!("Could not safely remove remote partial {partial:?}: {parent_error:#}")
@@ -862,7 +1047,14 @@ async fn download_into(
     })
     .await??;
     let mut output = File::from_std(partial_file);
-    if let Some(saved) = saved {
+    if let Some(record) = saved
+        && let Some(map) = &record.ranges
+    {
+        map.validate(record.size, record.offset, &output.metadata().await?)?;
+    }
+    let pool = segments::prepare(control, source, identity).await?;
+    let ranged = pool.is_some();
+    if !ranged && let Some(saved) = saved {
         let length = output.metadata().await?.len();
         checkpoints
             .as_mut()
@@ -870,14 +1062,25 @@ async fn download_into(
             .restore(&mut input, &mut output, length, saved, control)
             .await?;
     }
-    let streamed = copy(
-        &mut input,
-        &mut output,
-        control,
-        &mut state,
-        &mut checkpoints,
-    )
-    .await;
+    let streamed = if let Some(pool) = pool {
+        segments::download(
+            source,
+            pool,
+            &mut output,
+            control,
+            checkpoints.as_mut().context("Missing recovery journal")?,
+        )
+        .await
+    } else {
+        copy(
+            &mut input,
+            &mut output,
+            control,
+            &mut state,
+            &mut checkpoints,
+        )
+        .await
+    };
     let closed = input.shutdown().await.context("Closing the remote reader");
     let unchanged = match (&streamed, &checkpoints) {
         (Ok(_), Some(checkpoint)) => match sftp.symlink_metadata(source).await {
@@ -931,7 +1134,7 @@ async fn download_into(
         }
         return Err(error);
     }
-    let opened = if saved.is_some() {
+    let opened = if saved.is_some() || ranged {
         if checkpoints
             .as_ref()
             .is_some_and(Checkpoints::checks_partial)
@@ -978,7 +1181,10 @@ async fn download_into(
                     && current.dev() == expected.dev(),
                 "The saved local partial path changed during the transfer"
             );
-            tempfile::TempPath::try_from_path(path)?
+            match temporary {
+                Some(temp) => temp,
+                None => tempfile::TempPath::try_from_path(path)?,
+            }
         } else {
             temporary.context("Missing local partial")?
         };
@@ -1011,6 +1217,17 @@ async fn download_into(
     Ok(bytes)
 }
 
+#[cfg(feature = "transfer-metrics")]
+#[derive(Debug, Default)]
+struct CopyMetrics {
+    chunks: usize,
+    max_chunk: usize,
+    read: std::time::Duration,
+    write: std::time::Duration,
+    flush: std::time::Duration,
+    journal: std::time::Duration,
+}
+
 async fn copy(
     input: &mut (impl AsyncRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin + Send),
@@ -1018,10 +1235,25 @@ async fn copy(
     state: &mut watch::Receiver<State>,
     checkpoints: &mut Option<Checkpoints>,
 ) -> Result<(u64, Option<[u8; 32]>)> {
+    // Compile timing out of normal builds, including the benchmark's timed runs.
+    #[cfg(feature = "transfer-metrics")]
+    let mut metrics = CopyMetrics::default();
+    macro_rules! measure {
+        ($field:ident, $operation:expr) => {{
+            #[cfg(feature = "transfer-metrics")]
+            let start = std::time::Instant::now();
+            let result = $operation.await;
+            #[cfg(feature = "transfer-metrics")]
+            {
+                metrics.$field += start.elapsed();
+            }
+            result
+        }};
+    }
     let mut extra = (checkpoints.is_none()
         && (control.verify_download || control.edit_digest.is_some()))
     .then(Sha256::new);
-    let mut buf = vec![0; 64 * 1024];
+    let mut buf = vec![0; control.buffer_size];
     let mut bytes = checkpoints.as_ref().map_or(0, Checkpoints::offset);
     if bytes != 0 {
         control.bytes.send_replace(bytes);
@@ -1032,10 +1264,8 @@ async fn copy(
             Some(throttle) => throttle.grant(buf.len()).await,
             None => buf.len(),
         };
-        let count = input
-            .read(&mut buf[..allowed])
-            .await
-            .context("Reading transfer data")?;
+        let count =
+            measure!(read, input.read(&mut buf[..allowed])).context("Reading transfer data")?;
         if count == 0 {
             if let Some(checkpoint) = checkpoints {
                 checkpoint.verify(bytes)?;
@@ -1048,17 +1278,18 @@ async fn copy(
                 let _ = result.set(value);
             }
             // Tokio may defer a write error until flush, even when sync_all succeeds.
-            output
-                .flush()
-                .await
-                .context("Flushing the completed transfer")?;
+            measure!(flush, output.flush()).context("Flushing the completed transfer")?;
+            #[cfg(feature = "transfer-metrics")]
+            eprintln!("{metrics:?}");
             return Ok((bytes, digest));
         }
         control.checkpoint_with(state, Some(output)).await?;
-        output
-            .write_all(&buf[..count])
-            .await
-            .context("Writing transfer data")?;
+        measure!(write, output.write_all(&buf[..count])).context("Writing transfer data")?;
+        #[cfg(feature = "transfer-metrics")]
+        {
+            metrics.chunks += 1;
+            metrics.max_chunk = metrics.max_chunk.max(count);
+        }
         if let Some(hash) = &mut extra {
             hash.update(&buf[..count]);
         }
@@ -1067,11 +1298,9 @@ async fn copy(
         if let Some(checkpoint) = checkpoints {
             checkpoint.feed(&buf[..count]);
             if checkpoint.due(bytes) {
-                output
-                    .flush()
-                    .await
+                measure!(flush, output.flush())
                     .context("Flushing the partial before recording its offset")?;
-                checkpoint.record(bytes, control).await?;
+                measure!(journal, checkpoint.record(bytes, control))?;
             }
         }
     }

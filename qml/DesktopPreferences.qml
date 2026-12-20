@@ -293,6 +293,9 @@ EditorDialog {
         preferences.alreadyConnected = alreadyConnected.currentIndex;
         preferences.dragDisabled = dragDisabled.checked;
         preferences.verifyDownloads = verifyDownloads.checked;
+        preferences.automaticDownload = downloadMode.currentIndex === 2;
+        preferences.downloadWorkers = downloadMode.currentIndex === 0 ? 1 : downloadWorkers.value;
+        preferences.downloadThreshold = downloadThreshold.value;
         preferences.momentarySpeed = momentarySpeed.checked;
         preferences.startupSiteManager = startupSiteManager.checked;
         preferences.localHidden = localHidden.checked;
@@ -363,6 +366,9 @@ EditorDialog {
         alreadyConnected.currentIndex = preferences.alreadyConnected;
         dragDisabled.checked = preferences.dragDisabled;
         verifyDownloads.checked = preferences.verifyDownloads;
+        downloadMode.currentIndex = preferences.downloadWorkers <= 1 ? 0 : (preferences.automaticDownload ? 2 : 1);
+        downloadWorkers.value = preferences.downloadWorkers > 1 ? preferences.downloadWorkers : 4;
+        downloadThreshold.value = preferences.downloadThreshold;
         momentarySpeed.checked = preferences.momentarySpeed;
         startupSiteManager.checked = preferences.startupSiteManager;
         localHidden.checked = preferences.localHidden;
@@ -753,6 +759,30 @@ EditorDialog {
                     title: qsTr("Downloads")
                     ColumnLayout {
                         width: parent.width
+                        GridLayout {
+                            columns: 2
+                            Controls.Label { text: qsTr("Parallel downloads:") }
+                            Controls.ComboBox {
+                                id: downloadMode
+                                model: [qsTr("Off"), qsTr("Fixed"), qsTr("Automatic")]
+                                Accessible.name: qsTr("Parallel download mode")
+                            }
+                            Controls.Label { text: qsTr("Connections per large download:"); enabled: downloadMode.currentIndex > 0 }
+                            Controls.SpinBox {
+                                id: downloadWorkers
+                                enabled: downloadMode.currentIndex > 0
+                                from: 2; to: 6; editable: true
+                                Accessible.name: qsTr("Connections per large download")
+                            }
+                            Controls.Label { text: qsTr("Minimum file size (MiB):"); enabled: downloadMode.currentIndex > 0 }
+                            Controls.SpinBox {
+                                id: downloadThreshold
+                                from: 8; to: 65536; editable: true
+                                enabled: downloadMode.currentIndex > 0
+                                Accessible.name: qsTr("Minimum parallel download size in MiB")
+                            }
+                        }
+                        Hint { text: qsTr("Fixed requests the selected count. Automatic starts with one connection and tests additional connections up to this limit. Extra connections require unattended key authentication. Configure uploads and site limits in Site Manager → Transfer Settings.") }
                         Controls.CheckBox { id: verifyDownloads; text: qsTr("Verify downloads by reading the remote file again") }
                         Hint { text: qsTr("Compares file contents before saving. This doubles download traffic for ordinary files. Edited and resumed downloads are always verified.") }
                         Controls.CheckBox { id: preallocate; text: qsTr("Preallocate space before downloading") }

@@ -9,14 +9,20 @@ fi
 port=${1:-40222}
 mode=${2:-}
 if (( $# > 2 )) || [[ ! $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )) ||
-    [[ -n $mode && $mode != --without-extensions ]]; then
-    printf 'Usage: bash tools/sftp-fixture.sh [port from 1024 to 65535] [--without-extensions]\n' >&2
+    [[ -n $mode && $mode != --without-extensions && $mode != --without-readback && $mode != --without-copy-data ]]; then
+    printf 'Usage: bash tools/sftp-fixture.sh [port from 1024 to 65535] [--without-extensions|--without-readback|--without-copy-data]\n' >&2
     exit 2
 fi
 port=$((10#$port))
+fixture_sessions=2
+if [[ ${SFTP_BENCH_CHANNELS:-} == 1 ]]; then fixture_sessions=4; fi
 sftp_command='internal-sftp'
 if [[ $mode == --without-extensions ]]; then
     sftp_command+=' -P fsync,posix-rename'
+elif [[ $mode == --without-readback ]]; then
+    sftp_command+=' -P read'
+elif [[ $mode == --without-copy-data ]]; then
+    sftp_command+=' -P copy-data'
 fi
 
 sshd=$(command -v sshd)
@@ -56,7 +62,7 @@ AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 DisableForwarding yes
-MaxSessions 2
+MaxSessions ${fixture_sessions}
 PermitTTY no
 PermitUserRC no
 Subsystem sftp internal-sftp

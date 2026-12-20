@@ -995,7 +995,13 @@ impl Store {
                 anyhow::bail!("Cannot record a transfer that is not active");
             };
             match event {
-                JournalEvent::PartialPlanned(path) => attempt.partial = Some(path),
+                JournalEvent::PartialPlanned(path) => {
+                    if attempt.partial.as_ref() != Some(&path) {
+                        attempt.checkpoint = None;
+                        job.resume = None;
+                    }
+                    attempt.partial = Some(path);
+                }
                 JournalEvent::Checkpoint(checkpoint) => {
                     ensure!(
                         attempt.partial.as_ref() == Some(&checkpoint.partial),
@@ -1187,6 +1193,7 @@ mod tests {
             .join(Uuid::new_v4().to_string())
             .join("a");
         edit.resume = Some(Recovery {
+            ranges: None,
             partial: b"old.part".to_vec(),
             offset: 10,
             prefix: [4; 32],
@@ -1211,6 +1218,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_owned()).unwrap();
         let checkpoint = Recovery {
+            ranges: None,
             partial: b"/remote/.fileclaw-attempt.part".to_vec(),
             offset: 10,
             prefix: [4; 32],
@@ -1255,6 +1263,117 @@ mod tests {
         );
     }
     #[test]
+    fn replay_tracks_non_contiguous_ranges_and_abandoned_uploads() -> Result<()> {
+        use fileclaw_sftp::transfer::{RangeMap, SourceIdentity};
+        // A child exits without running Store::drop, so restart must use
+        // the actual journal and cannot rely on a clean shutdown snapshot.
+        const CHILD: &str = "FILECLAW_TEST_RANGE_JOURNAL";
+        let Some(directory) = std::env::var_os(CHILD) else {
+            for phase in ["planned", "checkpoint", "publishing", "upload", "fallback"] {
+                let root = tempfile::tempdir()?;
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "store::tests::replay_tracks_non_contiguous_ranges_and_abandoned_uploads",
+                    ])
+                    .env(CHILD, root.path())
+                    .env("FILECLAW_TEST_PHASE", phase)
+                    .status()?;
+                assert_eq!(status.code(), Some(42));
+                let reopened = Store::open(root.path().to_owned())?;
+                let jobs = reopened.jobs();
+                match (&jobs[0].state, phase) {
+                    (
+                        State::Interrupted {
+                            checkpoint: None,
+                            partial: Some(path),
+                            ..
+                        },
+                        "fallback",
+                    ) => {
+                        assert_eq!(path, b"/remote/fresh.part");
+                        assert!(jobs[0].resume.is_none());
+                    }
+                    (
+                        State::Interrupted {
+                            checkpoint: Some(saved),
+                            ..
+                        },
+                        "checkpoint" | "upload",
+                    ) => {
+                        let ranges = saved.ranges.as_ref().unwrap();
+                        assert_eq!(ranges.completed, [(2 * 1024 * 1024, [9; 32])].into());
+                        assert_eq!(saved.offset, 1024 * 1024);
+                    }
+                    (
+                        State::Interrupted {
+                            checkpoint: None, ..
+                        },
+                        "planned",
+                    )
+                    | (State::Uncertain { .. }, "publishing") => {}
+                    _ => panic!("wrong recovery state after {phase}"),
+                }
+            }
+            return Ok(());
+        };
+        let phase = std::env::var("FILECLAW_TEST_PHASE")?;
+        let store = Store::open(directory.into())?;
+        let mut row = job(State::Active(Attempt::default()));
+        let upload = matches!(phase.as_str(), "upload" | "fallback");
+        if !upload {
+            row.paths = TransferPaths::Download {
+                remote: "/remote/file".into(),
+                local: "/local/file".into(),
+            };
+        }
+        let id = row.id;
+        store.edit(|jobs| {
+            jobs.push(row);
+            Ok(())
+        })?;
+        let size = 3 * 1024 * 1024;
+        let checkpoint = Recovery {
+            partial: format!(
+                "/{}/.fileclaw-{}.part",
+                if upload { "remote" } else { "local" },
+                Uuid::new_v4()
+            )
+            .into_bytes(),
+            offset: 1024 * 1024,
+            prefix: [0; 32],
+            source: [0; 32],
+            size,
+            identity: Some(SourceIdentity {
+                size,
+                modified: Some(10),
+                local: upload.then_some((1, 42, 0, 10, 0)),
+            }),
+            ranges: Some(Box::new(RangeMap {
+                version: 1,
+                length: 1024 * 1024,
+                device: 1,
+                inode: 42,
+                completed: [(2 * 1024 * 1024, [9; 32])].into(),
+            })),
+        };
+        store.record(id, JournalEvent::PartialPlanned(checkpoint.partial.clone()))?;
+        if phase != "planned" {
+            store.record(id, JournalEvent::Checkpoint(checkpoint))?;
+        }
+        if phase == "fallback" {
+            store.record(
+                id,
+                JournalEvent::PartialPlanned(b"/remote/fresh.part".to_vec()),
+            )?;
+        }
+        if phase == "publishing" {
+            store.record(id, JournalEvent::Publishing)?;
+        }
+        std::process::exit(42)
+    }
+
+    #[test]
     fn reopens_waiting_and_finished_jobs_and_distinguishes_the_crash_windows() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_owned()).unwrap();
@@ -1280,6 +1399,7 @@ mod tests {
             .record(
                 streaming_id,
                 JournalEvent::Checkpoint(Recovery {
+                    ranges: None,
                     partial: partial.clone(),
                     offset: 10,
                     prefix: [4; 32],

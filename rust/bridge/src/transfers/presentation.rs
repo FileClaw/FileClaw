@@ -245,6 +245,20 @@ impl Queue {
             ("source", source.into_owned()),
             ("destination", destination.into_owned()),
             ("site", job.site.label()),
+            (
+                "connections",
+                active
+                    .map(|a| {
+                        let details = a.control.connection_details();
+                        let (count, reason) = &*details.borrow();
+                        if reason.is_empty() {
+                            format!("{count} SSH")
+                        } else {
+                            format!("{count} SSH · {reason}")
+                        }
+                    })
+                    .unwrap_or_default(),
+            ),
             ("phase", phase.unwrap_or(status).into()),
             ("status", status.into()),
             (
@@ -331,7 +345,11 @@ impl ffi::ConnectionBrowser {
         let now = Instant::now();
         let mut changed = false;
         let mut newly_paused = false;
+        let download_cap = (*self.download_workers()).clamp(1, 6) as usize;
         for active in self.as_mut().rust_mut().transfers.active.values_mut() {
+            if matches!(active.paths, TransferPaths::Download { .. }) {
+                active.control.set_worker_cap(download_cap);
+            }
             let bytes = *active.progress.borrow();
             let publishing = active.control.is_publishing();
             let paused = active.control.is_paused();

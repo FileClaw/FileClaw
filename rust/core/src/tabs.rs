@@ -131,6 +131,8 @@ mod tests {
             local: String::new(),
             remote: String::new(),
             limit: 0,
+            upload_workers: 1,
+            parallel: Default::default(),
         };
         book.save(Entry {
             id,

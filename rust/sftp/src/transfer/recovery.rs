@@ -11,7 +11,19 @@ use super::{JournalEvent, TransferControl};
 const CHECKPOINT_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
+pub struct RangeMap {
+    pub version: u8,
+    pub length: u64,
+    pub device: u64,
+    pub inode: u64,
+    pub completed: std::collections::BTreeMap<u64, [u8; 32]>,
+}
+
+#[derive(Clone, PartialEq, Debug, Deserialize, Serialize)]
 pub struct Recovery {
+    /// When present, offset counts completed bytes, not a contiguous prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges: Option<Box<RangeMap>>,
     pub partial: Vec<u8>,
     pub offset: u64,
     /// SHA-256 of the partial's first `offset` bytes.
@@ -59,7 +71,7 @@ impl Recovery {
 }
 
 pub(super) struct Checkpoints {
-    record: Recovery,
+    pub(super) record: Recovery,
     digest: Sha256,
     last: std::time::Instant,
 }
@@ -85,6 +97,7 @@ impl Checkpoints {
             return Ok(None);
         };
         let mut record = Recovery {
+            ranges: None,
             partial: path,
             offset: 0,
             prefix: [0; 32],
@@ -132,6 +145,10 @@ impl Checkpoints {
         saved: &Recovery,
         control: &TransferControl,
     ) -> Result<()> {
+        ensure!(
+            saved.ranges.is_none(),
+            "A segmented checkpoint cannot be restored as a prefix"
+        );
         ensure!(
             (saved.offset..=saved.size).contains(&length),
             "The partial length is outside the saved range"
@@ -317,6 +334,7 @@ mod tests {
 
     fn recovery(partial: &str) -> Recovery {
         Recovery {
+            ranges: None,
             partial: partial.as_bytes().to_vec(),
             offset: 1,
             prefix: [0; 32],

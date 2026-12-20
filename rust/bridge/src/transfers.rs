@@ -50,7 +50,7 @@ pub(super) struct Queue {
     successful_removals: HashSet<Uuid>,
     completion_pending: bool,
     completion_deferred: bool,
-    sessions: HashMap<i32, (Arc<BrowserSession>, Option<i32>)>,
+    sessions: HashMap<i32, (Arc<BrowserSession>, SiteLimits)>,
     /// Speed limits shared by every transfer in each direction, across all tabs.
     download_throttle: Arc<Throttle>,
     upload_throttle: Arc<Throttle>,
@@ -227,6 +227,26 @@ impl Queue {
 
 // Multiple tabs can share a verified site. Honor the strictest configured cap,
 // including when another tab connected without a profile.
+#[derive(Clone, Copy)]
+struct SiteLimits {
+    cap: Option<i32>,
+    upload_workers: i32,
+    parallel: fileclaw_core::sites::SiteParallel,
+}
+
+impl SiteLimits {
+    fn restrict(&mut self, other: Self) {
+        self.cap = shared_limit(self.cap, other.cap);
+        self.upload_workers = self.upload_workers.min(other.upload_workers);
+        self.parallel.disabled |= other.parallel.disabled;
+        self.parallel.automatic_upload &= other.parallel.automatic_upload;
+        self.parallel.threshold_mib = self
+            .parallel
+            .threshold_mib
+            .max(other.parallel.threshold_mib);
+    }
+}
+
 fn shared_limit(a: Option<i32>, b: Option<i32>) -> Option<i32> {
     a.into_iter().chain(b).min()
 }
@@ -237,6 +257,31 @@ fn shared_site_limit_is_independent_of_tab_order() {
     assert_eq!(caps.into_iter().fold(None, shared_limit), Some(2));
     assert_eq!(caps.into_iter().rev().fold(None, shared_limit), Some(2));
     assert_eq!(shared_limit(None, None), None);
+    let automatic = SiteLimits {
+        cap: Some(4),
+        upload_workers: 4,
+        parallel: fileclaw_core::sites::SiteParallel {
+            automatic_upload: true,
+            threshold_mib: 512,
+            ..Default::default()
+        },
+    };
+    let restricted = SiteLimits {
+        cap: Some(2),
+        upload_workers: 2,
+        parallel: fileclaw_core::sites::SiteParallel {
+            disabled: true,
+            ..Default::default()
+        },
+    };
+    for (mut site, other) in [(automatic, restricted), (restricted, automatic)] {
+        site.restrict(other);
+        assert!(site.parallel.disabled);
+        assert_eq!(site.cap, Some(2));
+        assert_eq!(site.upload_workers, 2);
+        assert_eq!(site.parallel.threshold_mib, 512);
+        assert!(!site.parallel.automatic_upload);
+    }
 }
 
 impl ffi::ConnectionBrowser {
@@ -248,11 +293,17 @@ impl ffi::ConnectionBrowser {
         let Some(session) = tab.rust().session.clone() else {
             return;
         };
-        self.as_mut()
-            .rust_mut()
-            .transfers
-            .sessions
-            .insert(id, (session, tab.rust().active_site_limit));
+        self.as_mut().rust_mut().transfers.sessions.insert(
+            id,
+            (
+                session,
+                SiteLimits {
+                    cap: tab.rust().active_site_limit,
+                    upload_workers: tab.rust().active_upload_workers,
+                    parallel: tab.rust().active_parallel,
+                },
+            ),
+        );
         self.dispatch_transfer();
     }
 

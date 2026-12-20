@@ -135,6 +135,8 @@ fn connection(node: Node, notes: &mut Vec<&'static str>) -> Result<Connection> {
         remote,
         wallet: None,
         limit: 0,
+        upload_workers: 1,
+        parallel: Default::default(),
     };
     site.validate()?;
     Ok(site)

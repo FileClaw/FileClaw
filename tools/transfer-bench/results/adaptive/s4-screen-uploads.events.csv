@@ -1,0 +1,3 @@
+pair,mode,logins,client_cpu_s,last_change_s,worker_seconds,small_first_s,small_done_s,discarded_bytes,events
+0,trial4-8,2,1.6354,7.932,24.680,,,,0.903s 1 @ 0 B Measuring throughput | 7.932s 2 @ 184549376 B Testing additional connection | 9.965s 2 @ 268435456 B Verifying remote data
+0,auto4-8,2,1.6038,3.302,26.112,,,,0.853s 1 @ 0 B Measuring throughput | 3.302s 2 @ 50626560 B Testing additional connection | 7.870s 2 @ 268435456 B Verifying remote data

@@ -43,7 +43,10 @@ EditorDialog {
         (authField.currentIndex === 1) === selected.useKey &&
         (authField.currentIndex === 2) === selected.useWallet && keyFile.toString() === selected.key.toString() &&
         localField.text === selected.localPath && remoteField.text === (selected.remotePath === "." ? "" : selected.remotePath) &&
-        siteLimit.value === selected.limit && comments.text === selected.comments
+        siteLimit.value === selected.limit && uploadMode.currentIndex === (selected.uploadWorkers > 1 ? (selected.automaticUpload ? 2 : 1) : 0) &&
+        (uploadMode.currentIndex === 0 || uploadWorkers.value === selected.uploadWorkers) &&
+        uploadThreshold.value === (selected.uploadThreshold || 256) && parallelDisabled.checked === Boolean(selected.parallelDisabled) &&
+        comments.text === selected.comments
 
     readonly property bool canSave: bridge.sitesReady && entryName.text.trim().length > 0
     width: Math.min(936, parent.width - 28)
@@ -64,7 +67,8 @@ EditorDialog {
                 ? (manager.selected.isFolder ? manager.selected.id : manager.selected.parent)
                 : "",
             host: row.host, user: row.user, port: row.port, useKey: row.useKey, key: row.key,
-            localPath: row.localPath, remotePath: row.remotePath, limit: row.limit
+            localPath: row.localPath, remotePath: row.remotePath, limit: row.limit, uploadWorkers: row.uploadWorkers,
+            automaticUpload: row.automaticUpload, uploadThreshold: row.uploadThreshold, parallelDisabled: row.parallelDisabled
         });
         entryName.forceActiveFocus();
     }
@@ -84,6 +88,10 @@ EditorDialog {
         localField.text = data.localPath || "";
         remoteField.text = data.remotePath === "." ? "" : (data.remotePath || "");
         siteLimit.value = data.limit || 0;
+        uploadMode.currentIndex = data.uploadWorkers > 1 ? (data.automaticUpload ? 2 : 1) : 0;
+        uploadWorkers.value = data.uploadWorkers > 1 ? data.uploadWorkers : 4;
+        uploadThreshold.value = data.uploadThreshold || 256;
+        parallelDisabled.checked = Boolean(data.parallelDisabled);
         comments.text = data.comments || "";
         entriesView.reveal(entryId);
         editor.contentItem.contentY = 0;
@@ -101,7 +109,9 @@ EditorDialog {
                    ? bridge.save_site_folder(entryId, parent, entryName.text)
                    : bridge.save_site(entryId, parent, [
                        entryName.text, hostField.text, userField.text, portField.text,
-                       localField.text, remoteField.text, comments.text
+                       localField.text, remoteField.text, comments.text,
+                       String(uploadMode.currentIndex === 0 ? 1 : uploadWorkers.value), String(uploadMode.currentIndex === 2),
+                       String(uploadThreshold.value), String(parallelDisabled.checked)
                    ], keyFile, authField.currentIndex, siteLimit.value);
         if (!id.length) return false;
         populate(entries.find(row => row.id === id));
@@ -491,7 +501,36 @@ EditorDialog {
                                         textFromValue: (value, locale) => value === 0 ? qsTr("Global limit") : Number(value).toLocaleString(locale, "f", 0)
                                     }
                                 }
-                                Note { text: qsTr("Choose 1–10 simultaneous transfers, or use the global limit. The total and direction limits in Settings still apply.") }
+                                Controls.CheckBox {
+                                    id: parallelDisabled
+                                    text: qsTr("Disable parallel downloads and uploads for this site")
+                                }
+                                GridLayout {
+                                    columns: 2
+                                    enabled: !parallelDisabled.checked
+                                    Controls.Label { text: qsTr("Parallel uploads:") }
+                                    Controls.ComboBox {
+                                        id: uploadMode
+                                        model: [qsTr("Off"), qsTr("Fixed"), qsTr("Automatic")]
+                                        Accessible.name: qsTr("Parallel upload mode")
+                                    }
+                                    Controls.Label { text: qsTr("Connections per large upload:") }
+                                    Controls.SpinBox {
+                                        id: uploadWorkers
+                                        from: 2; to: 6
+                                        enabled: uploadMode.currentIndex > 0
+                                        Accessible.name: qsTr("Connections per large upload")
+                                    }
+                                    Controls.Label { text: qsTr("Minimum upload size (MiB):") }
+                                    Controls.SpinBox {
+                                        id: uploadThreshold
+                                        from: 8; to: 65536; editable: true
+                                        enabled: uploadMode.currentIndex > 0
+                                        Accessible.name: qsTr("Minimum parallel upload size in MiB")
+                                    }
+                                }
+                                Note { text: qsTr("Automatic starts with one connection and tests additional connections up to the selected count. Parallel uploads require unattended key authentication and read back the entire file. Reconnect to apply changes.") }
+                                Note { text: qsTr("The site limit also caps SSH connections used for parallel transfers. Global transfer limits still apply.") }
                             }
                         }
                         DialogGroup {

@@ -108,6 +108,9 @@ mod ffi {
         #[qproperty(i32, burst_tolerance, cxx_name = "burstTolerance")]
         #[qproperty(QString, invalid_replacement, cxx_name = "invalidReplacement")]
         #[qproperty(bool, verify_downloads, cxx_name = "verifyDownloads")]
+        #[qproperty(bool, automatic_download, cxx_name = "automaticDownload")]
+        #[qproperty(i32, download_workers, cxx_name = "downloadWorkers")]
+        #[qproperty(i32, download_threshold, cxx_name = "downloadThreshold")]
         #[qproperty(bool, preallocate)]
         #[qproperty(bool, queue_saving, cxx_name = "queueSaving")]
         #[qproperty(bool, transfers_working, cxx_name = "transfersWorking")]
@@ -603,6 +606,8 @@ pub struct ConnectionBrowserRust {
     site_file: Option<PathBuf>,
     import: Option<sites::Preview>,
     active_site_limit: Option<i32>,
+    active_upload_workers: i32,
+    active_parallel: fileclaw_core::sites::SiteParallel,
     status: QString,
     message_log: QString,
     diagnostic_log: QString,
@@ -675,6 +680,9 @@ pub struct ConnectionBrowserRust {
     invalid_replacement: QString,
     preallocate: bool,
     verify_downloads: bool,
+    automatic_download: bool,
+    download_workers: i32,
+    download_threshold: i32,
     queue_saving: bool,
     transfers_working: bool,
     transfers_running: bool,
@@ -740,6 +748,8 @@ impl Default for ConnectionBrowserRust {
             site_file: None,
             import: None,
             active_site_limit: None,
+            active_upload_workers: 1,
+            active_parallel: Default::default(),
             status: QString::from("Disconnected"),
             message_log: QString::default(),
             diagnostic_log: QString::default(),
@@ -804,6 +814,9 @@ impl Default for ConnectionBrowserRust {
             burst_tolerance: 0,
             invalid_replacement: QString::from("_"),
             verify_downloads: false,
+            automatic_download: false,
+            download_workers: 1,
+            download_threshold: 256,
             preallocate: false,
             queue_saving: false,
             transfers_working: false,
@@ -880,6 +893,8 @@ impl ffi::ConnectionBrowser {
             remote_start: RemotePath::from("."),
             local_start: String::new(),
             site_limit: None,
+            upload_workers: 1,
+            parallel: Default::default(),
             remember_recent: true,
             profile_id: None,
             wallet_id: None,
@@ -1029,6 +1044,8 @@ impl ffi::ConnectionBrowser {
                     Ok(session) => {
                         object.as_mut().rust_mut().session = Some(Arc::new(session));
                         object.as_mut().rust_mut().active_site_limit = options.site_limit;
+                        object.as_mut().rust_mut().active_upload_workers = options.upload_workers;
+                        object.as_mut().rust_mut().active_parallel = options.parallel;
 
                         object.as_mut().report("Connected");
                         if *object.can_reconnect() && let Some(id) = options.profile_id {
@@ -1075,6 +1092,8 @@ impl ffi::ConnectionBrowser {
 
     fn disconnect_session(mut self: Pin<&mut Self>) {
         self.as_mut().rust_mut().active_site_limit = None;
+        self.as_mut().rust_mut().active_upload_workers = 1;
+        self.as_mut().rust_mut().active_parallel = Default::default();
         self.as_mut().abort_request();
         // The global queue retains the session until its workers finish cancellation.
         if !*self.can_reconnect() {

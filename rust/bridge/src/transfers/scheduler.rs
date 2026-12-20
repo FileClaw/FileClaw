@@ -49,7 +49,7 @@ impl ffi::ConnectionBrowser {
             let entry = sessions
                 .entry(session.identity().clone())
                 .or_insert_with(|| (*serial, session.clone(), *cap));
-            entry.2 = shared_limit(entry.2, *cap);
+            entry.2.restrict(*cap);
             if *serial < entry.0 {
                 entry.0 = *serial;
                 entry.1 = session.clone();
@@ -77,7 +77,7 @@ impl ffi::ConnectionBrowser {
             let only = (!*self.processing()).then_some(&queue.requested_edits);
             let eligible_sites = sessions.iter().filter_map(|(site, (_, _, limit))| {
                 if only.is_none()
-                    && limit.is_some_and(|cap| {
+                    && limit.cap.is_some_and(|cap| {
                         active.iter().filter(|(_, s)| *s == site).count() >= cap as usize
                     })
                 {
@@ -91,20 +91,20 @@ impl ffi::ConnectionBrowser {
                 next_eligible(
                     std::slice::from_ref(job),
                     &job.site,
-                    *limit,
+                    limit.cap,
                     limits,
                     &active,
                     &active_ids,
                     only,
                 )?;
-                Some((job.clone(), session.clone()))
+                Some((job.clone(), session.clone(), *limit))
             });
-            let Some((job, session)) = candidate else {
+            let Some((job, session, limit)) = candidate else {
                 break;
             };
             if let Err(error) =
                 self.as_mut()
-                    .start_transfer(runtime, job, session.clone(), store.clone())
+                    .start_transfer(runtime, job, session.clone(), store.clone(), limit)
             {
                 self.storage_error(error);
                 return false;
@@ -119,6 +119,7 @@ impl ffi::ConnectionBrowser {
         job: Job,
         session: Arc<BrowserSession>,
         store: Arc<Store>,
+        site: SiteLimits,
     ) -> Result<()> {
         let id = job.id;
         // Reserve the slot immediately, but never start network work before the
@@ -158,6 +159,35 @@ impl ffi::ConnectionBrowser {
             )
             .with_preallocation(options.preallocate)
             .with_replacement(options.replacement);
+        let site_limit = if site.parallel.disabled {
+            1
+        } else {
+            site.cap.unwrap_or(6).clamp(1, 6) as usize
+        };
+        if download && job.conflict.batch.is_some() {
+            let options = fileclaw_sftp::transfer::DownloadOptions {
+                automatic: *self.automatic_download(),
+                workers: (*self.download_workers()).clamp(1, 6) as usize,
+                site_limit,
+                threshold_mib: (*self.download_threshold()).clamp(8, 65536) as u64,
+                ..Default::default()
+            };
+            control = control.with_download_workers(session.clone(), options);
+        }
+        if !download && job.conflict.batch.is_some() {
+            let options = fileclaw_sftp::transfer::ParallelOptions {
+                automatic: site.parallel.automatic_upload,
+                threshold_mib: site.parallel.threshold_mib as u64,
+                workers: site.upload_workers.clamp(1, 6) as usize,
+                site_limit,
+                ..Default::default()
+            };
+            control = control.with_upload_workers(
+                session.clone(),
+                options,
+                self.rust().transfers.download_throttle.clone(),
+            );
+        }
         if job.conflict.batch.is_none() {
             control.track_edit();
         }

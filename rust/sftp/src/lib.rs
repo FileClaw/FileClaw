@@ -26,6 +26,30 @@ use transfer::{DestinationPolicy, TransferControl, download_file, upload_file};
 
 const HOST: &str = "127.0.0.1";
 
+// Keep enough receive credit for a full read pipeline (~4 MiB) while
+// the peer waits for the half-window replenishment to arrive.
+fn transfer_transport() -> client::Config {
+    client::Config {
+        window_size: 8 * 1024 * 1024,
+        ..Default::default()
+    }
+}
+
+fn transfer_config(channel_open: Duration) -> russh_sftp::client::Config {
+    // At 1 Gbit/s, the default 512 KiB write pipeline covers about 4 ms.
+    // Avoid the measured cost of a deeper queue on low-latency links.
+    // At most 2 MiB of outstanding write payload per open file. Keep the
+    // conservative 32 KiB framing and honor smaller server limits.
+    russh_sftp::client::Config {
+        max_concurrent_writes: if channel_open < Duration::from_millis(4) {
+            16
+        } else {
+            64
+        },
+        ..Default::default()
+    }
+}
+
 pub struct Fixture {
     pub directory: PathBuf,
     port: u16,
@@ -49,24 +73,68 @@ impl Fixture {
         })
     }
 
-    pub async fn connect(&self) -> Result<client::Handle<HostPin>> {
-        tokio::time::timeout(Duration::from_secs(8), self.connect_and_authenticate())
-            .await
-            .context("SSH login timed out")?
+    /// Exercise the desktop login path with the disposable server's exact key.
+    pub async fn browser(&self) -> Result<Arc<browser::BrowserSession>> {
+        use browser::{Authentication, BrowserSession, Endpoint, Prompt, TrustDecision};
+        let endpoint = Endpoint::parse(HOST, &self.user, &self.port.to_string())?;
+        let pin = russh::keys::load_public_key(self.directory.join("host_key.pub"))?
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(prompt) = rx.recv().await {
+                if let Prompt::HostKey {
+                    fingerprint,
+                    answer,
+                    ..
+                } = prompt
+                {
+                    let _ = answer.send(if fingerprint == pin {
+                        TrustDecision::Once
+                    } else {
+                        TrustDecision::Reject
+                    });
+                }
+            }
+        });
+        Ok(Arc::new(
+            BrowserSession::connect(
+                endpoint,
+                Authentication::KeyFile(self.directory.join("client_key")),
+                self.directory.join("pins"),
+                tx,
+            )
+            .await?,
+        ))
     }
 
-    async fn connect_and_authenticate(&self) -> Result<client::Handle<HostPin>> {
+    pub async fn connect(&self) -> Result<client::Handle<HostPin>> {
+        self.connect_with_config(transfer_transport()).await
+    }
+
+    pub async fn connect_with_config(
+        &self,
+        config: client::Config,
+    ) -> Result<client::Handle<HostPin>> {
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            self.connect_and_authenticate(config),
+        )
+        .await
+        .context("SSH login timed out")?
+    }
+
+    async fn connect_and_authenticate(
+        &self,
+        config: client::Config,
+    ) -> Result<client::Handle<HostPin>> {
         let verifier = HostPin {
             port: self.port,
             known_hosts: self.directory.join("known_hosts"),
         };
-        let mut ssh = client::connect(
-            Arc::new(client::Config::default()),
-            (HOST, self.port),
-            verifier,
-        )
-        .await
-        .context("Connecting to the fixture with its pinned host key")?;
+        let mut ssh = client::connect(Arc::new(config), (HOST, self.port), verifier)
+            .await
+            .context("Connecting to the fixture with its pinned host key")?;
         let key = russh::keys::load_secret_key(self.directory.join("client_key"), None)
             .context("Loading the fixture client key")?;
         let result = ssh
@@ -119,15 +187,21 @@ async fn open_raw_session<H: client::Handler>(ssh: &client::Handle<H>) -> Result
 }
 
 async fn open_session<H: client::Handler>(ssh: &client::Handle<H>) -> Result<SftpSession> {
+    let started = std::time::Instant::now();
     let channel = ssh
         .channel_open_session()
         .await
         .context("Opening SSH session channel")?;
+    let config = transfer_config(started.elapsed());
+    log::debug!(
+        "Transfer channel allows {} outstanding writes",
+        config.max_concurrent_writes
+    );
     channel
         .request_subsystem(true, "sftp")
         .await
         .context("Requesting SFTP subsystem")?;
-    SftpSession::new(channel.into_stream())
+    SftpSession::new_with_config(channel.into_stream(), config)
         .await
         .context("Initializing SFTP")
 }
@@ -269,4 +343,123 @@ async fn verify_bytes(mut input: File, mut download: File, mut remaining: u64) -
         "Download has trailing bytes"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use russh_sftp::protocol::{Data, Handle, OpenFlags, SftpHandle, Status, StatusCode};
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::Notify;
+
+    #[test]
+    fn write_depth_tracks_channel_open_latency() {
+        assert_eq!(
+            transfer_config(Duration::from_millis(1)).max_concurrent_writes,
+            16
+        );
+        assert_eq!(
+            transfer_config(Duration::from_millis(4)).max_concurrent_writes,
+            64
+        );
+    }
+
+    struct Server(Arc<Notify>);
+
+    impl russh_sftp::server::Handler for Server {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            path: SftpString,
+            _: OpenFlags,
+            _: FileAttributes,
+        ) -> Result<Handle, StatusCode> {
+            Ok(Handle {
+                id,
+                handle: path.into(),
+            })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            _: SftpHandle,
+            offset: u64,
+            len: u32,
+        ) -> Result<Data, StatusCode> {
+            if offset >= 100_003 {
+                return Err(StatusCode::Eof);
+            }
+            let end = (offset + u64::from(len.min(4093))).min(100_003);
+            Ok(Data {
+                id,
+                data: (offset..end).map(|i| i as u8).collect(),
+            })
+        }
+
+        async fn write(
+            &mut self,
+            _: u32,
+            _: SftpHandle,
+            _: u64,
+            data: Vec<u8>,
+        ) -> Result<Status, StatusCode> {
+            assert!(data.len() <= 32768);
+            self.0.notified().await;
+            Err(StatusCode::PermissionDenied)
+        }
+    }
+
+    async fn session(block: Arc<Notify>, latency_ms: u64) -> Result<SftpSession> {
+        let (client, server) = tokio::io::duplex(8192);
+        tokio::spawn(russh_sftp::server::run(server, Server(block)));
+        Ok(
+            SftpSession::new_with_config(
+                client,
+                transfer_config(Duration::from_millis(latency_ms)),
+            )
+            .await?,
+        )
+    }
+
+    #[tokio::test]
+    async fn pipeline_handles_short_reads_and_final_tail() -> Result<()> {
+        let sftp = session(Arc::default(), 20).await?;
+        let mut file = sftp.open("small chunks").await?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).await?;
+        assert!(data.iter().copied().eq((0..100_003).map(|i| i as u8)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipeline_is_bounded_and_surfaces_delayed_rejection() -> Result<()> {
+        use futures_util::FutureExt;
+        for (latency, depth) in [(1, 16), (20, 64)] {
+            let block = Arc::new(Notify::new());
+            let sftp = session(block.clone(), latency).await?;
+            let mut file = sftp.create("denied").await?;
+            // Withhold acknowledgements. Each poll accepts one bounded frame
+            // until the configured depth, then waits for the oldest reply.
+            let chunk = vec![0; 65536];
+            for _ in 0..depth {
+                let sent = file
+                    .write(&chunk)
+                    .now_or_never()
+                    .expect("pipeline stalled early")?;
+                assert!((1..=32768).contains(&sent));
+            }
+            assert!(file.write(&chunk).now_or_never().is_none());
+            block.notify_one();
+            let err = file.flush().await.unwrap_err();
+            assert!(err.to_string().contains("Permission"), "{err}");
+        }
+        Ok(())
+    }
 }

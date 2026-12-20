@@ -23,9 +23,37 @@ glibc 2.43 or newer.
 - Password and SSH key authentication, proxy support and SSH jump hosts
 - Drag-and-drop transfers between FileClaw and your file manager
 - A transfer queue with pause, resume, priorities and retries
+- Optional parallel uploads and downloads of a single large file over multiple SSH connections
 - Remote file editing with a prompt to upload saved changes
 
 FileClaw supports SFTP only. FTP and FTPS are unsupported.
+
+### Parallel transfers
+
+Downloads and uploads each have three modes. **Off** uses one connection and
+is the default. **Fixed** requests 2–6 connections. **Automatic** starts
+with one and tests additional connections up to your limit. The queue
+shows the active count and why a transfer is using fewer connections.
+Existing multi-connection settings stay in Fixed mode.
+
+- Set downloads in **Settings → Transfers → Downloads**. Interrupted downloads
+  resume by checking completed ranges.
+- Set uploads in **Site Manager → Transfer Settings** and reconnect. You can
+  disable parallel transfers in both directions for a site. The strictest
+  limits among connected tabs for that site apply.
+
+Both directions default to a 256 MiB minimum file size. Extra connections
+require unattended SSH key authentication and count toward the site limit.
+On high-latency links, try **Fixed** with four connections first.
+**Automatic** is experimental. It avoids extra logins on fast local links,
+backs off when other transfers need the site and can take several seconds
+to find a useful connection count. See the [performance comparison](tools/transfer-bench/results/adaptive/README.md).
+
+FileClaw tests random writes on a disposable file in the target directory.
+If the server fails the test, the upload uses one connection. Parallel uploads
+read the entire staged file back before publication. This consumes about one
+file’s worth of download traffic and can slow down transfers on fast local
+networks. See the [upload measurements](tools/transfer-bench/results/uploads/README.md).
 
 ## Screenshots
 

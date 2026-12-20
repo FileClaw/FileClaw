@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+transfer-metrics = []
+
 [dependencies]
 zeroize = "1"
 anyhow.workspace = true

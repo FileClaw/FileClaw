@@ -1,0 +1,155 @@
+s4-change-downloads.csv
+Namespace(uploads=False, downloads=True, timeline=True, mib=256, pairs=0, rtt=20, rate='1gbit', without_extensions=False, asyncssh=False, modes=['default', '2-8', '4-8', '8-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/release/examples/download_bench bd9cfeb262174c1b5b1d2bb174da412c6a8b6cfa34414a39350850e9f19293cb
+rtt min/avg/max/mdev = 20.030/20.033/20.038/0.003 ms
+
+s4-change-uploads.csv
+Namespace(uploads=True, downloads=False, timeline=True, mib=256, pairs=0, rtt=20, rate='1gbit', without_extensions=False, asyncssh=False, modes=['default', '2-8', '4-8', '8-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/release/examples/upload_bench 7f9bcc3516f11412d34fb338214c94648b82270bdff3a8acaa16cf80abd6c434
+rtt min/avg/max/mdev = 20.023/20.027/20.035/0.005 ms
+
+s4-final-downloads.csv
+Namespace(uploads=False, downloads=True, timeline=False, mib=256, pairs=3, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage2-download b9cbf8d0d5a69d185476f788e813a22232f136d057103e302520df15d0a78ae3
+target/stage1-download 672a350317b747112b471f3c073fbe0b4d67cf1ad1a4a59f80c161f42e189f2f
+target/release/examples/download_bench bd9cfeb262174c1b5b1d2bb174da412c6a8b6cfa34414a39350850e9f19293cb
+rtt min/avg/max/mdev = 50.024/50.030/50.038/0.005 ms
+
+s4-final-uploads.csv
+Namespace(uploads=True, downloads=False, timeline=False, mib=256, pairs=3, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage3-upload e5e25cf5b65ecea6f5b72e0e52e4ac85c06ddd616c465b73bf8fb506db0cbed9
+target/stage1-upload 822d813a20b0902bc5a9e6227fe61ec2368167d011fe4915d82dfd2dc05a9e15
+target/release/examples/upload_bench 7f9bcc3516f11412d34fb338214c94648b82270bdff3a8acaa16cf80abd6c434
+rtt min/avg/max/mdev = 50.030/50.034/50.042/0.005 ms
+
+s4-large-downloads.csv
+Namespace(uploads=False, downloads=True, timeline=False, mib=1024, pairs=0, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage2-download b9cbf8d0d5a69d185476f788e813a22232f136d057103e302520df15d0a78ae3
+target/stage1-download 672a350317b747112b471f3c073fbe0b4d67cf1ad1a4a59f80c161f42e189f2f
+target/release/examples/download_bench bd9cfeb262174c1b5b1d2bb174da412c6a8b6cfa34414a39350850e9f19293cb
+rtt min/avg/max/mdev = 50.014/50.017/50.022/0.003 ms
+
+s4-large-uploads.csv
+Namespace(uploads=True, downloads=False, timeline=False, mib=1024, pairs=0, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage3-upload e5e25cf5b65ecea6f5b72e0e52e4ac85c06ddd616c465b73bf8fb506db0cbed9
+target/stage1-upload 822d813a20b0902bc5a9e6227fe61ec2368167d011fe4915d82dfd2dc05a9e15
+target/release/examples/upload_bench 7f9bcc3516f11412d34fb338214c94648b82270bdff3a8acaa16cf80abd6c434
+rtt min/avg/max/mdev = 50.021/50.030/50.048/0.012 ms
+
+s4-local-downloads.csv
+Namespace(uploads=False, downloads=True, timeline=False, mib=256, pairs=5, rtt=0, rate='', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage2-download b9cbf8d0d5a69d185476f788e813a22232f136d057103e302520df15d0a78ae3
+target/stage1-download 672a350317b747112b471f3c073fbe0b4d67cf1ad1a4a59f80c161f42e189f2f
+target/release/examples/download_bench bd9cfeb262174c1b5b1d2bb174da412c6a8b6cfa34414a39350850e9f19293cb
+rtt min/avg/max/mdev = 0.014/0.016/0.019/0.002 ms
+
+s4-local-uploads.csv
+Namespace(uploads=True, downloads=False, timeline=False, mib=256, pairs=5, rtt=0, rate='', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage3-upload e5e25cf5b65ecea6f5b72e0e52e4ac85c06ddd616c465b73bf8fb506db0cbed9
+target/stage1-upload 822d813a20b0902bc5a9e6227fe61ec2368167d011fe4915d82dfd2dc05a9e15
+target/release/examples/upload_bench 7f9bcc3516f11412d34fb338214c94648b82270bdff3a8acaa16cf80abd6c434
+rtt min/avg/max/mdev = 0.010/0.012/0.016/0.002 ms
+
+s4-original.csv
+Namespace(uploads=False, downloads=False, timeline=False, mib=256, pairs=0, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stock']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/release/examples/transfer_bench 41d17e50e46b1a732d215265214db3d25f3b5920c083cb152398249e7ab4a770
+target/stock-bench 466ac7447f1ee5b8283b1b37d2756dbbd503995a26b00b05fe02162729d88ece
+rtt min/avg/max/mdev = 50.030/50.031/50.034/0.001 ms
+
+s4-screen-downloads.csv
+Namespace(uploads=False, downloads=True, mib=256, pairs=0, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['auto4-8', 'trial4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/release/examples/download_bench 3af7facc8dfc0f467db7c644aea50b47d793dc07a19d147fdfd2e3ae7b89f8ee
+rtt min/avg/max/mdev = 50.016/50.022/50.026/0.004 ms
+
+s4-screen-uploads.csv
+Namespace(uploads=True, downloads=False, mib=256, pairs=0, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['auto4-8', 'trial4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/release/examples/upload_bench 32727215d44cf0cfba9d188dd59c62ba9997e7b841b1f1d7b7133e2d9dde0aff
+rtt min/avg/max/mdev = 50.017/50.020/50.027/0.004 ms
+
+s4-short-downloads.csv
+Namespace(uploads=False, downloads=True, timeline=False, mib=32, pairs=1, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage2-download b9cbf8d0d5a69d185476f788e813a22232f136d057103e302520df15d0a78ae3
+target/stage1-download 672a350317b747112b471f3c073fbe0b4d67cf1ad1a4a59f80c161f42e189f2f
+target/release/examples/download_bench bd9cfeb262174c1b5b1d2bb174da412c6a8b6cfa34414a39350850e9f19293cb
+rtt min/avg/max/mdev = 50.019/50.027/50.033/0.005 ms
+
+s4-short-uploads.csv
+Namespace(uploads=True, downloads=False, timeline=False, mib=32, pairs=1, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed4-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage3-upload e5e25cf5b65ecea6f5b72e0e52e4ac85c06ddd616c465b73bf8fb506db0cbed9
+target/stage1-upload 822d813a20b0902bc5a9e6227fe61ec2368167d011fe4915d82dfd2dc05a9e15
+target/release/examples/upload_bench 7f9bcc3516f11412d34fb338214c94648b82270bdff3a8acaa16cf80abd6c434
+rtt min/avg/max/mdev = 50.017/50.025/50.032/0.006 ms
+
+s4-wan-downloads.csv
+Namespace(uploads=False, downloads=True, mib=256, pairs=3, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed2-8', 'fixed4-8', 'fixed8-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage2-download b9cbf8d0d5a69d185476f788e813a22232f136d057103e302520df15d0a78ae3
+target/stage1-download 672a350317b747112b471f3c073fbe0b4d67cf1ad1a4a59f80c161f42e189f2f
+target/release/examples/download_bench a05eab123fdc1b739f869a385ec868464418e21a2d155be5b0cf6622de42e4b8
+rtt min/avg/max/mdev = 50.019/50.027/50.033/0.006 ms
+
+s4-wan-uploads.csv
+Namespace(uploads=True, downloads=False, timeline=False, mib=256, pairs=3, rtt=50, rate='1gbit', without_extensions=False, asyncssh=False, modes=['stage1', 'fixed2-8', 'fixed4-8', 'fixed8-8', 'auto4-8']) 7.3.9-2-cachyos verify False
+204dc175f9360818d353e8a72ad203c059d2c72f
+rustc 1.100.1 (20ddd0171 2026-11-25)
+OpenSSH_10.6p2, OpenSSL 4.1.1 1 Dec 2026
+Cargo.lock fcd3e0b8805ca1d3f638703df0ccd56ec0dc19e64a1488b1653570c5a220ece9
+target/stage3-upload e5e25cf5b65ecea6f5b72e0e52e4ac85c06ddd616c465b73bf8fb506db0cbed9
+target/stage1-upload 822d813a20b0902bc5a9e6227fe61ec2368167d011fe4915d82dfd2dc05a9e15
+target/release/examples/upload_bench 9d6d05f24f041611ff39be4474809099b092f3facd0b930506cbc9ba7664829b
+rtt min/avg/max/mdev = 50.023/50.027/50.030/0.003 ms

@@ -24,4 +24,5 @@ cargo test --locked -p fileclaw-sftp --test links_e2e --test resume_e2e --test t
 cargo test --locked -p fileclaw-sftp --test password_login signs_via_isolated_ssh_agent -- --ignored
 "$bin/qml_tests" -input tests/tst_sftp_fixture.qml | tee "$work/results"
 grep -q '0 failed, 0 skipped' "$work/results"
+bash tools/upload-compat.sh
 bash tools/proxy-check.sh

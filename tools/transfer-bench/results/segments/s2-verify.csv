@@ -1,0 +1,3 @@
+rtt,pair,mode,direction,bytes,setup_s,seconds
+0,0,4-8,download,67108864,0.100032,0.310472
+0,0,stage1,download,67108864,0.101273,0.135754

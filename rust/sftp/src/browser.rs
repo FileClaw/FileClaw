@@ -1,3 +1,5 @@
+mod helpers;
+pub(crate) use helpers::{Helper, KeyMismatch};
 mod keys;
 pub use keys::{KeyPreferences, inspect_private_key};
 use std::fs;
@@ -313,11 +315,9 @@ impl client::Handler for HostVerifier {
         };
         // A rekey must present the same key as the original handshake, even for Trust Once.
         if let Some(accepted) = self.accepted.get() {
-            ensure!(
-                accepted.key_data() == key.key_data(),
-                "The {} host key changed during the session",
-                self.who()
-            );
+            if accepted.key_data() != key.key_data() {
+                return Err(KeyMismatch.into());
+            }
             return Ok(true);
         }
         let saved = read_optional_pin(&self.path)?;
@@ -457,6 +457,7 @@ pub struct DialOptions {
     proxy_error: Option<String>,
     /// Keys an SSH proxy tries when it has no password: the agent and key files from Settings.
     proxy_keys: KeyPreferences,
+    jump_pin: Option<PublicKey>,
     /// Where the connection reports what it does (Settings → Debug).
     trace: Trace,
 }
@@ -466,6 +467,7 @@ pub trait Tunnel: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Tunnel for T {}
 
 struct Dialed {
+    jump_pin: Option<PublicKey>,
     stream: Box<dyn Tunnel>,
     /// The SSH proxy session that carries `stream`; it must outlive the SFTP session.
     jump: Option<client::Handle<HostVerifier>>,
@@ -484,6 +486,7 @@ impl DialOptions {
             proxy: None,
             proxy_error: None,
             proxy_keys: KeyPreferences::default(),
+            jump_pin: None,
             trace: Trace::default(),
         })
     }
@@ -572,7 +575,11 @@ impl DialOptions {
                         .with_context(|| format!("The proxy at {} timed out", proxy.address()))?
                 })
                 .await
-                .map(|stream| Dialed { stream, jump: None }),
+                .map(|stream| Dialed {
+                    stream,
+                    jump: None,
+                    jump_pin: None,
+                }),
             None => self
                 .retry(|| async {
                     trace.log(Level::Info, "Trace:", || {
@@ -599,6 +606,7 @@ impl DialOptions {
                     Dialed {
                         stream: Box::new(stream),
                         jump: None,
+                        jump_pin: None,
                     }
                 }),
         }
@@ -650,6 +658,9 @@ impl DialOptions {
             ..Default::default()
         };
         let verifier = HostVerifier::new(&proxy_endpoint, trust_store, prompts, true);
+        if let Some(key) = &self.jump_pin {
+            let _ = verifier.accepted.set(key.clone());
+        }
         let accepted = verifier.accepted.clone();
         let mut jump = tokio::time::timeout(
             Duration::from_secs(150),
@@ -713,6 +724,7 @@ impl DialOptions {
         Ok(Dialed {
             stream: Box::new(channel.into_stream()),
             jump: Some(jump),
+            jump_pin: accepted.get().cloned(),
         })
     }
 }
@@ -725,12 +737,15 @@ impl Default for DialOptions {
             proxy: None,
             proxy_error: None,
             proxy_keys: KeyPreferences::default(),
+            jump_pin: None,
             trace: Trace::default(),
         }
     }
 }
 
 pub struct BrowserSession {
+    helpers: Option<helpers::Recipe>,
+    _transport: Arc<Endpoint>,
     ssh: client::Handle<HostVerifier>,
     /// The SSH proxy session that carries `ssh`, dropped after it.
     jump: Option<client::Handle<HostVerifier>>,
@@ -738,6 +753,7 @@ pub struct BrowserSession {
     /// each listing entry's `ls -l` line, which has the owner and group names.
     sftp: Arc<RawSftpSession>,
     transfer_channel: Mutex<Option<Arc<SftpSession>>>,
+    fast_channel: std::sync::atomic::AtomicBool,
     identity: SiteIdentity,
     trace: SessionMark,
 }
@@ -851,14 +867,17 @@ impl BrowserSession {
                 let config = client::Config {
                     keepalive_interval: Some(Duration::from_secs(30)),
                     keepalive_max: 3,
-                    ..Default::default()
+                    ..crate::transfer_transport()
                 };
                 let verifier = HostVerifier::new(&endpoint, &trust_store, &prompts, false);
                 let accepted = verifier.accepted.clone();
                 let trace = dial.trace.session();
                 // The user may take time comparing a fingerprint. The TCP dial has a separate bound.
-                let Dialed { stream, jump } =
-                    dial.connect(&endpoint, &trust_store, &prompts).await?;
+                let Dialed {
+                    stream,
+                    jump,
+                    jump_pin,
+                } = dial.connect(&endpoint, &trust_store, &prompts).await?;
                 let mut ssh = tokio::time::timeout(
                     Duration::from_secs(150),
                     client::connect_stream(Arc::new(config), stream, verifier),
@@ -884,6 +903,17 @@ impl BrowserSession {
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ),
                     });
+                let mut recipe = Some(helpers::Recipe {
+                    authentication: authentication.clone(),
+                    preferences: preferences.clone(),
+                    trust_store: trust_store.clone(),
+                    dial: DialOptions {
+                        jump_pin,
+                        retries: 0,
+                        ..dial
+                    },
+                    key: accepted.get().context("Missing verified key")?.clone(),
+                });
                 let authenticated = match authentication {
                     Authentication::Password
                         if preferences
@@ -904,6 +934,7 @@ impl BrowserSession {
                             .context("The SSH session has no verified host key")?
                             .fingerprint(HashAlg::Sha256)
                             .to_string();
+                        recipe = None; // Never retain a login password for helper connections.
                         let mut retry = false;
                         loop {
                             let secret =
@@ -941,10 +972,13 @@ impl BrowserSession {
                     .fingerprint(HashAlg::Sha256)
                     .to_string();
                 Ok(Self {
+                    helpers: recipe,
+                    _transport: helpers::register(&endpoint, None).unwrap(),
                     ssh,
                     jump,
                     sftp: Arc::new(sftp),
                     transfer_channel: Mutex::new(None),
+                    fast_channel: Default::default(),
                     identity: SiteIdentity {
                         endpoint,
                         fingerprint,
@@ -955,6 +989,9 @@ impl BrowserSession {
             .await
     }
 
+    pub(crate) fn fast_channel(&self) -> bool {
+        self.fast_channel.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn identity(&self) -> &SiteIdentity {
         &self.identity
     }
@@ -968,9 +1005,14 @@ impl BrowserSession {
         trace.log(Level::Verbose, "Trace:", || {
             "Opening a transfer channel".to_owned()
         });
+        let start = std::time::Instant::now();
         let opened = tokio::time::timeout(Duration::from_secs(15), open_session(&self.ssh))
             .await
             .context("Connecting the transfer channel timed out")??;
+        self.fast_channel.store(
+            start.elapsed() < Duration::from_millis(12),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let sftp = Arc::new(opened);
         *channel = Some(sftp.clone());
         Ok(sftp)
@@ -992,6 +1034,12 @@ impl BrowserSession {
         policy: DestinationPolicy,
         control: &TransferControl,
     ) -> Result<TransferResult> {
+        for (owner, _) in control.download.iter().chain(control.upload.iter()) {
+            ensure!(
+                std::ptr::eq(self, owner.as_ref()),
+                "Transfer settings belong to another session"
+            );
+        }
         self.trace
             .trace()
             .scope(async move {
@@ -1028,6 +1076,7 @@ impl BrowserSession {
                 } else {
                     control
                 };
+                let _activity = crate::transfer::register(self.identity());
                 let result = paths.transfer(&sftp, request, policy, control).await;
                 match &result {
                     Ok(TransferResult::Published(bytes)) => {

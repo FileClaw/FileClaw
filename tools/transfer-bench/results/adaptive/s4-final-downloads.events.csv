@@ -1,0 +1,13 @@
+pair,mode,logins,client_cpu_s,last_change_s,worker_seconds,small_first_s,small_done_s,discarded_bytes,events
+0,auto4-8,3,0.9493,6.133,19.496,,,0,0.352s 1 @ 0 B Measuring throughput | 1.682s 2 @ 40435712 B Automatic | 3.387s 3 @ 108773376 B Automatic | 6.133s 2 @ 224460800 B No sustained gain | 9.141s 1 @ 268435456 B Finalizing
+0,fixed4-8,4,0.9880,,,,,,
+0,stage1,1,0.9648,0.000,7.178,,,,
+1,stage1,1,0.9734,0.000,7.172,,,,
+1,fixed4-8,4,0.9925,,,,,,
+1,auto4-8,3,0.9757,3.387,15.785,,,0,0.352s 1 @ 0 B Measuring throughput | 1.672s 2 @ 40189952 B Automatic | 3.387s 3 @ 110985216 B Automatic | 6.915s 1 @ 268435456 B Finalizing
+2,auto4-8,3,0.9788,3.391,15.887,,,0,0.352s 1 @ 0 B Measuring throughput | 1.663s 2 @ 37732352 B Automatic | 3.391s 3 @ 110493696 B Automatic | 6.930s 1 @ 268435456 B Finalizing
+2,stage1,1,0.9627,0.000,7.169,,,,
+2,fixed4-8,4,0.8284,,,,,,
+3,fixed4-8,4,0.7909,,,,,,
+3,stage1,1,0.9602,0.000,7.168,,,,
+3,auto4-8,3,0.9880,3.390,15.922,,,0,0.352s 1 @ 0 B Measuring throughput | 1.684s 2 @ 40435712 B Automatic | 3.390s 3 @ 110985216 B Automatic | 6.948s 1 @ 268435456 B Finalizing

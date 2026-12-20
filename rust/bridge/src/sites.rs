@@ -37,6 +37,22 @@ impl ConnectionRow for Connection {
             QString::from("useWallet"),
             QVariant::from(&self.wallet.is_some()),
         );
+        row.insert(
+            QString::from("uploadWorkers"),
+            QVariant::from(&self.upload_workers),
+        );
+        row.insert(
+            QString::from("parallelDisabled"),
+            QVariant::from(&self.parallel.disabled),
+        );
+        row.insert(
+            QString::from("automaticUpload"),
+            QVariant::from(&self.parallel.automatic_upload),
+        );
+        row.insert(
+            QString::from("uploadThreshold"),
+            QVariant::from(&self.parallel.threshold_mib),
+        );
         row.insert(QString::from("limit"), QVariant::from(&self.limit));
     }
 }
@@ -264,8 +280,22 @@ impl ffi::ConnectionBrowser {
     ) -> QString {
         self.edit_site(|book| {
             let values = fields.iter().map(QString::to_string).collect::<Vec<_>>();
-            let [name, host, user, port, local, remote, comments] = values.as_slice() else {
+            let [name, host, user, port, local, remote, comments, extra @ ..] = values.as_slice()
+            else {
                 anyhow::bail!("Incomplete Site Manager form");
+            };
+            let (upload_workers, parallel) = match extra {
+                [] => (1, Default::default()),
+                [workers] => (workers.parse()?, Default::default()),
+                [workers, auto, threshold, disabled] => (
+                    workers.parse()?,
+                    fileclaw_core::sites::SiteParallel {
+                        automatic_upload: auto.parse()?,
+                        threshold_mib: threshold.parse()?,
+                        disabled: disabled.parse()?,
+                    },
+                ),
+                _ => anyhow::bail!("Invalid parallel transfer settings"),
             };
             ensure!(
                 (0..=2).contains(&auth_mode),
@@ -289,6 +319,8 @@ impl ffi::ConnectionBrowser {
                 local: local.clone(),
                 remote: remote.clone(),
                 limit,
+                upload_workers,
+                parallel,
             };
             book.save_profile(
                 optional_id(id)?,

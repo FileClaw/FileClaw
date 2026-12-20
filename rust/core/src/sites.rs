@@ -9,6 +9,22 @@ use std::io::{BufReader, ErrorKind};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct SiteParallel {
+    pub disabled: bool,
+    pub automatic_upload: bool,
+    pub threshold_mib: i32,
+}
+impl Default for SiteParallel {
+    fn default() -> Self {
+        Self {
+            disabled: false,
+            automatic_upload: false,
+            threshold_mib: 256,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct ConnectionOptions {
     pub endpoint: Endpoint,
@@ -17,6 +33,8 @@ pub struct ConnectionOptions {
     pub remote_start: RemotePath,
     pub local_start: String,
     pub site_limit: Option<i32>,
+    pub upload_workers: i32,
+    pub parallel: SiteParallel,
     pub remember_recent: bool,
     pub profile_id: Option<uuid::Uuid>,
     pub wallet_id: Option<uuid::Uuid>,
@@ -37,6 +55,14 @@ pub struct Connection {
     pub remote: String,
     #[serde(default)]
     pub limit: i32,
+    #[serde(default = "one_writer")]
+    pub upload_workers: i32,
+    #[serde(default)]
+    pub parallel: SiteParallel,
+}
+
+fn one_writer() -> i32 {
+    1
 }
 
 impl Connection {
@@ -55,6 +81,8 @@ impl Connection {
             local: options.local_start.clone(),
             remote: options.remote_start.to_string_lossy().into_owned(),
             limit: options.site_limit.unwrap_or_default(),
+            upload_workers: options.upload_workers,
+            parallel: options.parallel,
         }
     }
 
@@ -77,6 +105,8 @@ impl Connection {
             },
             local_start: self.local,
             site_limit: (self.limit > 0).then_some(self.limit),
+            upload_workers: self.upload_workers,
+            parallel: self.parallel,
             remember_recent: false,
             profile_id: None,
             wallet_id: self.wallet,
@@ -100,6 +130,14 @@ impl Connection {
         ensure!(
             !self.local.contains('\0') && !self.remote.contains('\0'),
             "Folder paths cannot contain NUL bytes"
+        );
+        ensure!(
+            (8..=65536).contains(&self.parallel.threshold_mib),
+            "Set the upload threshold to 8–65536 MiB"
+        );
+        ensure!(
+            (1..=6).contains(&self.upload_workers),
+            "Set upload connections to 1–6"
         );
         ensure!(
             (0..=crate::store::Limits::MAX).contains(&self.limit),
@@ -490,6 +528,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn older_profiles_require_explicit_parallel_upload_opt_in() -> Result<()> {
+        let mut connection: Connection = serde_json::from_value(serde_json::json!({
+            "endpoint":{"host":"example.test","port":22,"user":"fixture"},
+            "key":null,
+            "limit":4
+        }))?;
+        connection.validate()?;
+        assert_eq!(connection.upload_workers, 1);
+        assert!(!connection.parallel.automatic_upload);
+        assert!(!connection.parallel.disabled);
+        assert_eq!(connection.parallel.threshold_mib, 256);
+        connection.upload_workers = 4;
+        connection.parallel.automatic_upload = true;
+        connection.parallel.disabled = true;
+        connection.parallel.threshold_mib = 512;
+        let saved: Connection = serde_json::from_slice(&serde_json::to_vec(&connection)?)?;
+        saved.validate()?;
+        assert!(saved.parallel.automatic_upload && saved.parallel.disabled);
+        assert_eq!(saved.parallel.threshold_mib, 512);
+        assert_eq!(saved.upload_workers, 4);
+        for invalid in [0, 7] {
+            connection.upload_workers = invalid;
+            assert!(connection.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bookmarks_persist_by_site_id_and_validate_within_each_scope() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("sites.json");
@@ -516,6 +582,8 @@ mod tests {
                     local: String::new(),
                     remote: String::new(),
                     limit: 0,
+                    upload_workers: 1,
+                    parallel: Default::default(),
                 }),
             })?;
             let other = book.duplicate(site)?;
@@ -596,6 +664,8 @@ mod tests {
                     local: String::new(),
                     remote: String::new(),
                     limit: 0,
+                    upload_workers: 1,
+                    parallel: Default::default(),
                 }),
             })?;
             let copy = book.duplicate(folder)?;
@@ -629,6 +699,8 @@ mod tests {
                     local: String::new(),
                     remote: String::new(),
                     limit: 0,
+                    upload_workers: 1,
+                    parallel: Default::default(),
                 }),
             })
         };
@@ -686,6 +758,8 @@ mod tests {
                     local: String::new(),
                     remote: String::new(),
                     limit: 0,
+                    upload_workers: 1,
+                    parallel: Default::default(),
                 }),
             })?;
             book.bookmarks.push(Bookmark {
@@ -709,6 +783,8 @@ mod tests {
                 local: String::new(),
                 remote: String::new(),
                 limit: 0,
+                upload_workers: 1,
+                parallel: Default::default(),
             });
             Ok(book.clear())
         })?;
@@ -747,6 +823,8 @@ mod tests {
                     local: "/imports".into(),
                     remote: "ready".into(),
                     limit: 2,
+                    upload_workers: 2,
+                    parallel: Default::default(),
                 }),
             })?;
             book.duplicate(id)
@@ -792,6 +870,7 @@ mod tests {
         assert_eq!(options.local_start, "/imports");
         assert_eq!(options.remote_start.as_bytes(), b"ready");
         assert_eq!(options.site_limit, Some(2));
+        assert_eq!(options.upload_workers, 2);
         assert!(
             matches!(options.authentication, Authentication::KeyFile(file) if file == Path::new("/keys/fixture"))
         );

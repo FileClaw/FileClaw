@@ -384,6 +384,18 @@ ColumnLayout {
                         textFormat: Text.PlainText
                         wrapMode: Text.WrapAnywhere
                     }
+                    Controls.Label {
+                        font: zoom.rowFont
+                        visible: Boolean(job.modelData.connections) && !job.modelData.isDirectory
+                        width: parent.width
+                        leftPadding: Kirigami.Units.gridUnit * 3
+                        text: job.modelData.connections || ""
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        Controls.ToolTip.visible: truncated && detailsHover.hovered
+                        Controls.ToolTip.text: text
+                        HoverHandler { id: detailsHover }
+                    }
                     // Elapsed and remaining time, a progress bar and the bytes done, under a running transfer.
                     Row {
                         objectName: "transferProgress"

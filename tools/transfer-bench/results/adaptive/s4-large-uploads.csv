@@ -1,0 +1,4 @@
+rtt,pair,mode,direction,bytes,setup_s,seconds
+50,0,auto4-8,upload,1073741824,0.900508,34.251789
+50,0,fixed4-8,upload,1073741824,0.901795,30.180597
+50,0,stage1,upload,1073741824,0.900087,57.628179
