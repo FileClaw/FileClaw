@@ -156,6 +156,25 @@ Item {
             verify(list.sorting);
             tryVerify(() => !list.sorting, 10000);
             compare(JSON.stringify(shownIds()), JSON.stringify(previousOrder(rows, 0, true, 2, 0, true)));
+            const original = shownIds();
+            for (let i = 0; i < original.length; ++i)
+                compare(list.model.rowOf(original[i]), i + 1);
+            list.openSearch();
+            const field = findChild(list, "quickSearchField");
+            // Queue many filtering and ordering changes in one event loop turn.
+            for (let i = 0; i < 80; ++i) {
+                field.text = "missing-" + i;
+                if (i % 10 === 0) list.ascending = !list.ascending;
+            }
+            field.text = "no-such-entry-123456";
+            tryVerify(() => !list.sorting, 10000);
+            compare(shownIds().length, 0);
+            for (let i = 0; i < 80; ++i) field.text = "filter-" + i;
+            verify(list.sorting);
+            findChild(list, "quickSearchField").text = "*";
+            tryVerify(() => !list.sorting, 10000);
+            compare(JSON.stringify(shownIds()), JSON.stringify(original));
+            findChild(list, "quickSearchField").text = "";
             list.ascending = false;
             list.sortKey = 2; // size
             tryVerify(() => !list.sorting, 10000);

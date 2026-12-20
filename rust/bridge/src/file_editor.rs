@@ -60,7 +60,7 @@ mod ffi {
         #[cxx_name = "checkAssociations"]
         fn check_associations(self: &FileEditor, text: &QString) -> QString;
         #[qinvokable]
-        fn watch(self: Pin<&mut FileEditor>, path: &QString);
+        fn watch(self: Pin<&mut FileEditor>, path: &QString) -> bool;
         #[qinvokable]
         fn unwatch(self: Pin<&mut FileEditor>, path: &QString);
         /// Stops watching and deletes a downloaded copy and the folder made
@@ -206,27 +206,24 @@ impl ffi::FileEditor {
             .unwrap_or_default()
     }
 
-    fn watch(mut self: Pin<&mut Self>, path: &QString) {
+    fn watch(mut self: Pin<&mut Self>, path: &QString) -> bool {
         let thread = self.qt_thread();
         let rust = self.as_mut().rust_mut().get_mut();
-        rust.watcher.watch(Path::new(&path.to_string()));
-        if rust.polling.is_some() {
-            return;
-        }
-        let running = Arc::new(AtomicBool::new(true));
-        rust.polling = Some(running.clone());
-        let _ = std::thread::Builder::new()
-            .name("edit-watcher".into())
-            .spawn(move || {
-                while running.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_secs(1));
-                    if !running.load(Ordering::SeqCst)
-                        || thread.queue(|object| object.poll()).is_err()
-                    {
-                        break;
+        rust.start_watch(Path::new(&path.to_string()), |running| {
+            std::thread::Builder::new()
+                .name("edit-watcher".into())
+                .spawn(move || {
+                    while running.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_secs(1));
+                        if !running.load(Ordering::SeqCst)
+                            || thread.queue(|object| object.poll()).is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+                .map(|_| ())
+        })
     }
 
     fn unwatch(self: Pin<&mut Self>, path: &QString) {
@@ -262,4 +259,32 @@ impl ffi::FileEditor {
                 .modified(&QString::from(path.to_string_lossy().as_ref()));
         }
     }
+}
+
+impl FileEditorRust {
+    fn start_watch(
+        &mut self,
+        path: &Path,
+        spawn: impl FnOnce(Arc<AtomicBool>) -> std::io::Result<()>,
+    ) -> bool {
+        if self.polling.is_none() {
+            let running = Arc::new(AtomicBool::new(true));
+            if spawn(running.clone()).is_err() {
+                return false;
+            }
+            self.polling = Some(running);
+        }
+        self.watcher.watch(path);
+        true
+    }
+}
+
+#[test]
+fn failed_watcher_creation_leaves_monitoring_retryable() {
+    let mut editor = FileEditorRust::default();
+    let path = Path::new("test.txt");
+    assert!(!editor.start_watch(path, |_| Err(std::io::Error::other("no threads"))));
+    assert!(editor.watcher.is_empty() && editor.polling.is_none());
+    assert!(editor.start_watch(path, |_| Ok(())));
+    assert!(editor.polling.is_some() && !editor.watcher.is_empty());
 }

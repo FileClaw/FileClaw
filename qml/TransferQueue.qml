@@ -84,12 +84,19 @@ ColumnLayout {
         return (category === "queued" ? bridge.queuedTransfers
               : category === "failed" ? bridge.failedTransfers : bridge.successfulTransfers) || [];
     }
-    readonly property int waiting: rowsIn("queued").length
+    // Stable ordering and membership between queue edits. Only active rows change on a tick.
+    readonly property var layoutRows: rowsIn("queued")
+    readonly property var progress: bridge.progressRows ?? null
+    function current(row) { return progress?.[row?.id] ?? row; }
+    // Status order only changes when an active row changes phase.
+    readonly property string phases: sortColumn === 5 && progress
+        ? JSON.stringify(Object.keys(progress).map(id => [id, progress[id].phase ?? progress[id].status])) : ""
+    readonly property int waiting: layoutRows.length
     readonly property string summary: waiting ? qsTr("Queue: %1").arg(waiting) : qsTr("Queue: empty")
     // Bytes per second across active transfers, by direction.
     readonly property var speeds: {
         const total = { download: 0, upload: 0 };
-        for (const row of Array.from(rowsIn("queued"))) {
+        for (const row of (progress ? Object.keys(progress).map(id => progress[id]) : Array.from(layoutRows))) {
             if (!row.speed) continue;
             total[row.direction === "Upload" ? "upload" : "download"] += Number(row.speed);
         }
@@ -200,12 +207,29 @@ ColumnLayout {
         onTriggered: queue.bridge.sample_transfer_progress()
     }
 
+    // Keep only IDs. A preceding "Always" choice may resolve several jobs.
+    property var pendingConflicts: []
+    readonly property bool promptReady: canPrompt && !dialogOpen && !bridge.queueSaving
+    onPromptReadyChanged: if (promptReady) Qt.callLater(queue.showNextConflict)
+    function showNextConflict() {
+        if (!promptReady || !pendingConflicts.length) return;
+        const failed = rowsIn("failed");
+        while (pendingConflicts.length) {
+            const id = pendingConflicts.shift();
+            const row = failed.find(item => item.id === id && item.canResolve);
+            if (!row) continue;
+            tabs.currentIndex = 1;
+            conflict.showFor(id, row.source, row.destination, row.direction === "Upload", row.canReplace,
+                             [row.sourceSize, row.sourceModified, row.targetSize, row.targetModified]);
+            return;
+        }
+    }
     Connections {
         target: queue.bridge
-        function onTransferConflict(id, destination, upload, canReplace, source, stamps) {
-            if (!queue.canPrompt) return;
-            tabs.currentIndex = 1;
-            conflict.showFor(id, source, destination, upload, canReplace, stamps);
+        function onTransferConflict(id) {
+            if (conflict.visible && conflict.jobId === id || queue.pendingConflicts.includes(id)) return;
+            queue.pendingConflicts.push(id);
+            Qt.callLater(queue.showNextConflict);
         }
     }
 
@@ -277,7 +301,13 @@ ColumnLayout {
                 const category = ["queued", "failed", "successful"][Math.min(tabs.currentIndex, 2)];
                 const column = queue.sortColumn;
                 // One copy: indexing the bridge's list directly re-reads it for every row.
-                const rows = Array.from(queue.rowsIn(category));
+                const rows = Array.from(category === "queued" ? queue.layoutRows : queue.rowsIn(category));
+                if (column === 5 && category === "queued" && queue.phases) {
+                    const phases = Object.create(null);
+                    for (const [id, status] of JSON.parse(queue.phases)) phases[id] = status;
+                    for (let i = 0; i < rows.length; ++i)
+                        if (phases[rows[i].id]) rows[i] = Object.assign({}, rows[i], { status: phases[rows[i].id] });
+                }
                 if (column < 0) return rows;
                 const direction = queue.ascending ? 1 : -1;
                 return rows.sort((a, b) => {
@@ -306,18 +336,20 @@ ColumnLayout {
                 for (const id of selectedIds) set[id] = true;
                 return set;
             }
-            property int anchorIndex: -1
+            property string anchorId: ""
             function select(index, modifiers) {
                 currentIndex = index;
                 const id = visibleJobs[index]?.id;
+                const anchorIndex = (modifiers & Qt.ShiftModifier) && anchorId
+                    ? visibleJobs.findIndex(row => row.id === anchorId) : -1;
                 if (!id) {
                     selectedIds = [];
-                    anchorIndex = -1;
+                    anchorId = "";
                 } else if ((modifiers & Qt.ShiftModifier) && anchorIndex >= 0) {
                     selectedIds = visibleJobs.slice(Math.min(index, anchorIndex),
                         Math.max(index, anchorIndex) + 1).map(row => row.id);
                 } else {
-                    anchorIndex = index;
+                    anchorId = id;
                     selectedIds = !(modifiers & Qt.ControlModifier) ? [id]
                         : selectedSet[id] === true ? selectedIds.filter(item => item !== id) : selectedIds.concat(id);
                 }
@@ -326,7 +358,7 @@ ColumnLayout {
             delegate: Rectangle {
                 id: job
                 required property int index
-                readonly property var modelData: list.visibleJobs[index] || list.emptyJob
+                readonly property var modelData: queue.current(list.visibleJobs[index]) || list.emptyJob
                 width: list.contentWidth
                 height: contents.implicitHeight
                 color: list.selectedSet[modelData.id] === true && (list.activeFocus || (queue.jobMenu?.visible ?? false))
@@ -430,10 +462,10 @@ ColumnLayout {
             }
             function showActions(pos) {
                 const jobMenu = queue.contextMenu();
-                jobMenu.entry = visibleJobs[currentIndex] || emptyJob;
-                jobMenu.rows = visibleJobs.slice();
+                jobMenu.entry = queue.current(visibleJobs[currentIndex]) || emptyJob;
+                jobMenu.rows = visibleJobs.map(row => queue.current(row));
                 jobMenu.selection = selectedSet[jobMenu.entry.id] === true
-                    ? visibleJobs.filter(row => selectedSet[row.id] === true)
+                    ? jobMenu.rows.filter(row => selectedSet[row.id] === true)
                     : jobMenu.entry.id ? [jobMenu.entry] : [];
                 if (pos) jobMenu.popup(list, pos.x, pos.y);
                 else if (currentItem) jobMenu.popup(currentItem, 8, currentItem.height);
@@ -441,7 +473,7 @@ ColumnLayout {
             }
             // As the menu's "Remove selected": running transfers stop and leave the queue.
             function removeSelected() {
-                const rows = visibleJobs.filter(row => selectedSet[row.id] === true && (row.canRemove || row.canCancel));
+                const rows = visibleJobs.filter(row => selectedSet[row.id] === true).map(row => queue.current(row)).filter(row => row.canRemove || row.canCancel);
                 if (queue.bridge.queueReady && rows.length) queue.bridge.remove_transfers(rows.map(row => row.id));
             }
             Keys.onReturnPressed: showActions()
@@ -640,7 +672,7 @@ ColumnLayout {
         objectName: "queueTabs"
         onCurrentIndexChanged: {
             list.selectedIds = [];
-            list.anchorIndex = -1;
+            list.anchorId = "";
         }
         position: Controls.TabBar.Footer
         Layout.fillWidth: true
@@ -678,7 +710,7 @@ ColumnLayout {
         width: Math.min(380, parent.width - 32)
         standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
         property var ids: []
-        readonly property var keys: ["ask", "replace", "newer", "size", "size_or_newer", "rename", "skip"]
+        readonly property var keys: queue.bridge.conflict_keys()
         function choose(rows) {
             ids = rows.map(row => row.id);
             const first = rows[0].conflictAction;
@@ -739,10 +771,11 @@ ColumnLayout {
         // Source size and time, then the target's, as decimal strings; empty when unknown.
         property var stamps: ["", "", "", ""]
         // The actions in the order of the buttons, as resolve_transfer takes them.
-        readonly property var actions: ["replace", "newer", "size", "size_or_newer", "rename", "skip"]
+        readonly property var actions: queue.bridge.conflict_keys().slice(1)
         property string action: "replace"
 
         function showFor(id, sourcePath, path, isUpload, replace, fileStamps) {
+            if (visible) return;
             jobId = id;
             source = sourcePath || "";
             destination = path;

@@ -354,11 +354,14 @@ impl ffi::ConnectionBrowser {
         }
     }
 
-    pub(super) fn clear_recent_sites(self: Pin<&mut Self>) {
-        self.edit_site(|book| {
-            book.recent.clear();
-            Ok(Uuid::nil())
-        });
+    pub(super) fn clear_recent_sites(self: Pin<&mut Self>) -> bool {
+        !self
+            .edit_site(|book| {
+                book.recent.clear();
+                book.recent_generation = book.recent_generation.wrapping_add(1);
+                Ok(Uuid::nil())
+            })
+            .is_empty()
     }
 
     pub(super) fn current_site(&self) -> QVariant {
@@ -409,12 +412,25 @@ impl ffi::ConnectionBrowser {
         }
     }
 
-    pub(super) fn remember_quickconnect(mut self: Pin<&mut Self>, options: &ConnectionOptions) {
+    pub(super) fn recent_generation(&self) -> Option<u64> {
+        Book::read(self.rust().site_file.as_deref()?)
+            .ok()
+            .map(|book| book.recent_generation)
+    }
+
+    pub(super) fn remember_quickconnect(
+        mut self: Pin<&mut Self>,
+        options: &ConnectionOptions,
+        generation: u64,
+    ) {
         let Some(path) = self.rust().site_file.clone() else {
             return;
         };
         match update(&path, |book| {
-            book.remember(options);
+            // Compare under the same file lock as the update, across all tabs.
+            if book.recent_generation == generation {
+                book.remember(options);
+            }
             Ok(())
         }) {
             Ok((book, ())) => self.publish_sites(&book),

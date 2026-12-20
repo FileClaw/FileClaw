@@ -486,7 +486,7 @@ EditorDialog {
                                         id: siteLimit
                                         Layout.preferredWidth: 150
                                         from: 0
-                                        to: 10
+                                        to: manager.transfers.max_transfers()
                                         Accessible.name: qsTr("Simultaneous transfers for this site")
                                         textFromValue: (value, locale) => value === 0 ? qsTr("Global limit") : Number(value).toLocaleString(locale, "f", 0)
                                     }

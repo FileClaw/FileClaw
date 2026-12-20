@@ -101,7 +101,10 @@ impl Connection {
             !self.local.contains('\0') && !self.remote.contains('\0'),
             "Folder paths cannot contain NUL bytes"
         );
-        ensure!((0..=10).contains(&self.limit), "Set the site limit to 0–10");
+        ensure!(
+            (0..=crate::store::Limits::MAX).contains(&self.limit),
+            "Set the site limit to 0–10"
+        );
         Ok(())
     }
 }
@@ -134,6 +137,8 @@ pub struct Book {
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub recent: Vec<Connection>,
+    #[serde(default)]
+    pub recent_generation: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wallet_cleanup: Vec<Uuid>,
 }
@@ -145,6 +150,7 @@ impl Default for Book {
             version: VERSION,
             entries: Vec::new(),
             recent: Vec::new(),
+            recent_generation: 0,
             wallet_cleanup: Vec::new(),
         }
     }

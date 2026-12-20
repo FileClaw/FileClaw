@@ -24,11 +24,21 @@ impl NameFilter {
     }
 
     pub fn matches(&self, name: &str) -> bool {
-        let name = fold(name, self.case_sensitive);
-        if self.glob {
-            glob_match(&self.pattern, &name)
+        self.matches_buffered(name, &mut Vec::new())
+    }
+
+    /// Reuse one scratch allocation across an entire directory.
+    pub fn matches_buffered(&self, name: &str, buffer: &mut Vec<char>) -> bool {
+        buffer.clear();
+        if self.case_sensitive {
+            buffer.extend(name.chars());
         } else {
-            contains(&name, &self.pattern)
+            buffer.extend(name.chars().flat_map(char::to_lowercase));
+        }
+        if self.glob {
+            glob_match(&self.pattern, buffer)
+        } else {
+            contains(buffer, &self.pattern)
         }
     }
 }

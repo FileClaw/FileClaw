@@ -47,6 +47,14 @@ impl Default for LocalBrowserRust {
 }
 
 impl ffi::LocalBrowser {
+    // Transfer destinations use the resolved directory even when the panel keeps link paths.
+    pub(super) fn shows_directory(&self, folder: &QString) -> bool {
+        self.rust()
+            .directory
+            .as_ref()
+            .is_some_and(|directory| directory.real_path().to_string_lossy() == folder.to_string())
+    }
+
     pub(crate) fn transfer_directory(&self) -> Result<&Path> {
         ensure!(
             !*self.busy(),
@@ -55,15 +63,19 @@ impl ffi::LocalBrowser {
         self.rust()
             .directory
             .as_deref()
-            .map(LocalDirectory::real_path)
-            .context("Open a local directory")
+            .context("Open a local directory")?
+            .checked_real_path()
     }
 
     pub(crate) fn transfer_entry(&self, id: &QString) -> Result<&Entry<OsString>> {
         self.rust().entries.entry(id)
     }
 
-    pub(crate) fn local_source(&self, id: &QString) -> Result<(PathBuf, EntryKind, Option<u64>)> {
+    pub(crate) fn local_source(
+        &self,
+        directory: &Path,
+        id: &QString,
+    ) -> Result<(PathBuf, EntryKind, Option<u64>)> {
         let entry = self.transfer_entry(id)?;
         if entry.kind == EntryKind::Link {
             let Some((_, target)) = self
@@ -76,11 +88,7 @@ impl ffi::LocalBrowser {
             };
             return Ok((target.path.clone(), target.kind, target.size));
         }
-        Ok((
-            self.transfer_directory()?.join(&entry.name),
-            entry.kind,
-            entry.size,
-        ))
+        Ok((directory.join(&entry.name), entry.kind, entry.size))
     }
 
     pub(super) fn resolve_link(mut self: Pin<&mut Self>, id: &QString, preview: bool) {
@@ -310,11 +318,13 @@ impl ffi::LocalBrowser {
     }
 
     fn publish_rows(mut self: Pin<&mut Self>) {
+        let directory = self.rust().directory.clone();
+        let hidden = self.rust().show_hidden;
         let listing = self
             .as_mut()
             .rust_mut()
             .entries
-            .publish(|name| name.to_string_lossy().into_owned());
+            .publish_local(directory, hidden);
         let revision = self.rust().entries.revision();
         self.as_mut().set_revision(revision);
         self.set_listing(listing);

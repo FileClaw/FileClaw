@@ -3,7 +3,8 @@
 //! Large listings sort on a worker thread and the newest request wins.
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+mod worker;
+use worker::{Latest, spawn_worker, submit_sort};
 
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
 use cxx_qt_lib::{
@@ -109,6 +110,11 @@ pub mod qobject {
         /// The order changed or new rows arrived; rows now mean different entries.
         #[qsignal]
         fn ordered(self: Pin<&mut FileListModel>);
+        #[qsignal]
+        #[cxx_name = "countsReady"]
+        fn counts_ready(self: Pin<&mut FileListModel>);
+        #[qinvokable]
+        fn count_visible(self: Pin<&mut FileListModel>, first: i32, last: i32);
         /// Sorting by type needs the Filetype text: answer with `set_types`.
         #[qsignal]
         #[cxx_name = "typesNeeded"]
@@ -178,6 +184,9 @@ const SYNCHRONOUS_ROWS: usize = 5_000;
 const ENTRY_ROLE: i32 = 0x0100 + 1; // Qt::UserRole + 1
 
 struct Job {
+    filter: Option<NameFilter>,
+    sorted: Option<Arc<Vec<u32>>>,
+    latest: Arc<std::sync::atomic::AtomicU64>,
     generation: u64,
     listing: Arc<Listing>,
     keys: Arc<SortKeys>,
@@ -259,11 +268,15 @@ pub struct FileListModelRust {
     supplied: Arc<Listing>,
     /// The rows on screen, all of them in sorted order, and those the filter shows.
     shown: Arc<Listing>,
-    sorted: Vec<u32>,
+    sorted_valid: bool,
+    sorted: Arc<Vec<u32>>,
+    latest: Arc<std::sync::atomic::AtomicU64>,
+    viewport: Arc<std::sync::atomic::AtomicU64>,
+    inverse: Vec<i32>,
     order: Vec<u32>,
     /// Incremented per sort request; older results are dropped.
     generation: u64,
-    worker: Option<Sender<Job>>,
+    worker: Option<Latest<Job>>,
 }
 
 impl Default for FileListModelRust {
@@ -287,7 +300,11 @@ impl Default for FileListModelRust {
             type_labels: QStringList::default(),
             supplied: empty.clone(),
             shown: empty,
-            sorted: Vec::new(),
+            sorted_valid: false,
+            sorted: Default::default(),
+            latest: Default::default(),
+            viewport: Default::default(),
+            inverse: vec![],
             order: Vec::new(),
             generation: 0,
             worker: None,
@@ -436,11 +453,10 @@ impl qobject::FileListModel {
         let Some(index) = state.shown.index_of(&id.to_string()) else {
             return -1;
         };
-        state
-            .order
-            .iter()
-            .position(|&candidate| candidate as usize == index)
-            .map_or(-1, |position| (position + state.offset()) as i32)
+        match state.inverse.get(index) {
+            Some(&row) if row >= 0 => row + state.offset() as i32,
+            _ => -1,
+        }
     }
 
     fn row_named(&self, name: &QString) -> i32 {
@@ -549,8 +565,55 @@ impl qobject::FileListModel {
         }
     }
 
-    /// Sort the newest rows by the current settings, now or in the background.
+    /// Count only visible folders. Scrolling invalidates pending requests.
+    fn count_visible(self: Pin<&mut Self>, first: i32, last: i32) {
+        use std::sync::atomic::Ordering;
+        let state = self.rust();
+        let token = state.viewport.clone();
+        let generation = token.fetch_add(1, Ordering::Relaxed) + 1;
+        let listing = state.shown.clone();
+        if !listing.has_counts() {
+            return;
+        }
+        let indices = (first.max(0)..=last.min(state.count - 1))
+            .filter_map(|row| state.source_index(row))
+            .filter(|&i| listing.needs_count(i))
+            .collect::<Vec<_>>();
+        if indices.is_empty() {
+            return;
+        }
+        let Ok(runtime) = crate::runtime() else {
+            return;
+        };
+        let thread = self.qt_thread();
+        static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        runtime.spawn(async move {
+            let Ok(permit) = LIMIT.acquire().await else {
+                return;
+            };
+            let stale = move || token.load(Ordering::Relaxed) != generation;
+            if stale() {
+                return;
+            }
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                for index in indices {
+                    if stale() {
+                        return;
+                    }
+                    listing.count_folder(index, &stale);
+                }
+                if !stale() {
+                    let _ = thread.queue(|model| model.counts_ready());
+                }
+            });
+        });
+    }
     fn refresh(mut self: Pin<&mut Self>) {
+        self.as_mut().rust_mut().sorted_valid = false;
+        self.reorder(false)
+    }
+    fn reorder(mut self: Pin<&mut Self>, reuse: bool) {
         let state = self.rust();
         let listing = state.source();
         let spec = state.spec();
@@ -569,13 +632,27 @@ impl qobject::FileListModel {
         }
         let collation = LocaleCollation::for_locale(&locale);
         self.as_mut().rust_mut().generation += 1;
-        if listing.len() <= SYNCHRONOUS_ROWS {
-            let order = sorting::sort(&listing.sort_rows, &keys, &*collation, &spec);
+        let state = self.rust();
+        state
+            .latest
+            .store(state.generation, std::sync::atomic::Ordering::Relaxed);
+        let filter = NameFilter::new(&state.filter_text.to_string(), state.filter_case_sensitive);
+        let sorted = state.reusable_order(&listing, reuse);
+        if listing.len() <= SYNCHRONOUS_ROWS
+            && !(matches!(spec.column, Column::Size) && listing.has_counts())
+        {
+            let sorted = sorted.unwrap_or_else(|| {
+                Arc::new(sorting::sort(&listing.sort_rows, &keys, &*collation, &spec))
+            });
+            let visible = visible_rows(&listing, &sorted, filter.as_ref(), || false).unwrap();
             self.as_mut().set_sorting(false);
-            self.show(listing, order);
+            self.show(listing, sorted, visible, filter.is_some());
             return;
         }
         let job = Job {
+            filter,
+            sorted,
+            latest: self.rust().latest.clone(),
             generation: self.rust().generation,
             listing,
             keys,
@@ -585,60 +662,41 @@ impl qobject::FileListModel {
             thread: self.qt_thread(),
         };
         self.as_mut().set_sorting(true);
-        let worker = self
-            .as_mut()
-            .rust_mut()
-            .worker
-            .get_or_insert_with(spawn_worker)
-            .clone();
-        if let Err(error) = worker.send(job) {
-            // The worker is gone; sort here rather than show nothing.
-            let job = error.0;
+        if let Some(job) = submit_sort(&mut self.as_mut().rust_mut().worker, job, spawn_worker) {
+            // Thread creation and disconnected workers both fall back to local sorting.
             job.prepare_types();
-            let order = sorting::sort(
-                &job.listing.sort_rows,
-                &job.keys,
-                &*job.collation,
-                &job.spec,
-            );
-            self.as_mut().rust_mut().worker = None;
+            let Some((sorted, visible)) = job.compute() else {
+                return;
+            };
             self.as_mut().set_sorting(false);
-            self.show(job.listing, order);
+            self.show(job.listing, sorted, visible, job.filter.is_some());
         }
     }
-
-    /// Show the current rows again, after a change to ".." or the filter.
-    fn reshow(mut self: Pin<&mut Self>) {
-        let (listing, sorted) = (self.rust().shown.clone(), self.rust().sorted.clone());
-        self.as_mut().show(listing, sorted);
+    fn reshow(self: Pin<&mut Self>) {
+        self.reorder(true)
     }
-
-    fn show(mut self: Pin<&mut Self>, listing: Arc<Listing>, sorted: Vec<u32>) {
-        let filter = NameFilter::new(
-            &self.rust().filter_text.to_string(),
-            self.rust().filter_case_sensitive,
-        );
-        let order = match &filter {
-            Some(filter) => sorted
-                .iter()
-                .copied()
-                .filter(|&index| filter.matches(&listing.sort_rows[index as usize].name))
-                .collect(),
-            None => sorted.clone(),
-        };
-        self.as_mut().set_filtering(filter.is_some());
+    fn show(
+        mut self: Pin<&mut Self>,
+        listing: Arc<Listing>,
+        sorted: Arc<Vec<u32>>,
+        visible: VisibleRows,
+        filtered: bool,
+    ) {
+        self.as_mut().set_filtering(filtered);
         self.as_mut().begin_reset_model();
         let new_rows = !Arc::ptr_eq(&self.rust().shown, &listing);
         let mut state = self.as_mut().rust_mut();
         let previous = std::mem::replace(&mut state.shown, listing);
         // Freeing a large listing and its keys takes tens of milliseconds; keep it off the GUI thread.
-        if previous.len() > SYNCHRONOUS_ROWS {
-            let _ = std::thread::Builder::new()
-                .name("file list free".into())
-                .spawn(move || drop(previous));
+        if should_release_off_thread(new_rows, previous.len())
+            && let Ok(runtime) = crate::runtime()
+        {
+            runtime.spawn_blocking(move || drop(previous));
         }
+        state.sorted_valid = true;
         state.sorted = sorted;
-        state.order = order;
+        state.order = visible.order;
+        state.inverse = visible.inverse;
         let count = (state.order.len() + state.offset()) as i32;
         self.as_mut().set_count(count);
         if new_rows {
@@ -650,7 +708,68 @@ impl qobject::FileListModel {
     }
 }
 
+struct VisibleRows {
+    order: Vec<u32>,
+    inverse: Vec<i32>,
+}
+fn visible_rows(
+    listing: &Listing,
+    sorted: &[u32],
+    filter: Option<&NameFilter>,
+    stale: impl Fn() -> bool,
+) -> Option<VisibleRows> {
+    let mut order = Vec::with_capacity(sorted.len());
+    let mut inverse = vec![-1; listing.len()];
+    let mut buffer = Vec::new();
+    for (position, &index) in sorted.iter().enumerate() {
+        if position % 256 == 0 && stale() {
+            return None;
+        }
+        if filter.is_none_or(|filter| {
+            filter.matches_buffered(&listing.sort_rows[index as usize].name, &mut buffer)
+        }) {
+            inverse[index as usize] = order.len() as i32;
+            order.push(index);
+        }
+    }
+    Some(VisibleRows { order, inverse })
+}
 impl Job {
+    fn stale(&self) -> bool {
+        self.latest.load(std::sync::atomic::Ordering::Relaxed) != self.generation
+    }
+    fn compute(&self) -> Option<(Arc<Vec<u32>>, VisibleRows)> {
+        let stale = || self.stale();
+        if stale() {
+            return None;
+        }
+        let mut counted;
+        let rows = if self.sorted.is_none()
+            && matches!(self.spec.column, Column::Size)
+            && self.listing.has_counts()
+        {
+            counted = self.listing.sort_rows.clone();
+            for (index, row) in counted.iter_mut().enumerate().filter(|(_, r)| r.folder) {
+                if stale() {
+                    return None;
+                }
+                row.items = self.listing.count_folder(index, stale);
+            }
+            &counted
+        } else {
+            &self.listing.sort_rows
+        };
+        let sorted = self.sorted.clone().unwrap_or_else(|| {
+            Arc::new(sorting::sort(
+                rows,
+                &self.keys,
+                &*self.collation,
+                &self.spec,
+            ))
+        });
+        let visible = visible_rows(&self.listing, &sorted, self.filter.as_ref(), stale)?;
+        Some((sorted, visible))
+    }
     /// Supplies the Filetype column to the sort keys, if this sort needs it.
     fn prepare_types(&self) {
         if let Some(labels) = &self.type_labels
@@ -661,37 +780,6 @@ impl Job {
                 .set_types(&*self.collation as &dyn Collation, &types);
         }
     }
-}
-
-fn spawn_worker() -> Sender<Job> {
-    let (sender, receiver) = channel::<Job>();
-    std::thread::Builder::new()
-        .name("file list sort".into())
-        .spawn(move || {
-            while let Ok(mut job) = receiver.recv() {
-                // Skip requests that a newer one has already replaced.
-                while let Ok(newer) = receiver.try_recv() {
-                    job = newer;
-                }
-                job.prepare_types();
-                let order = sorting::sort(
-                    &job.listing.sort_rows,
-                    &job.keys,
-                    &*job.collation,
-                    &job.spec,
-                );
-                let (generation, listing) = (job.generation, job.listing);
-                let _ = job.thread.queue(move |mut model| {
-                    if model.rust().generation != generation {
-                        return;
-                    }
-                    model.as_mut().set_sorting(false);
-                    model.show(listing, order);
-                });
-            }
-        })
-        .expect("start the file list sort thread");
-    sender
 }
 
 fn parent_entry() -> QVariant {
@@ -709,4 +797,38 @@ fn parent_entry() -> QVariant {
         map.insert(QString::from(key), QVariant::from(&QString::from(value)));
     }
     QVariant::from(&map)
+}
+
+fn should_release_off_thread(replaced: bool, len: usize) -> bool {
+    replaced && len > SYNCHRONOUS_ROWS
+}
+impl FileListModelRust {
+    fn reusable_order(&self, listing: &Arc<Listing>, reuse: bool) -> Option<Arc<Vec<u32>>> {
+        (reuse && self.sorted_valid && Arc::ptr_eq(listing, &self.shown))
+            .then(|| self.sorted.clone())
+    }
+}
+#[test]
+fn filters_do_not_schedule_listing_destruction() {
+    assert!(!should_release_off_thread(false, SYNCHRONOUS_ROWS + 1));
+    assert!(should_release_off_thread(true, SYNCHRONOUS_ROWS + 1));
+}
+#[test]
+fn in_flight_filter_reuses_order_but_sort_change_invalidates_it() {
+    let mut model = FileListModelRust {
+        sorting: true,
+        sorted_valid: true,
+        ..Default::default()
+    };
+    assert!(Arc::ptr_eq(
+        &model.reusable_order(&model.shown, true).unwrap(),
+        &model.sorted
+    ));
+    assert!(
+        model
+            .reusable_order(&Arc::new(Listing::empty(42)), true)
+            .is_none()
+    );
+    model.sorted_valid = false;
+    assert!(model.reusable_order(&model.shown, true).is_none());
 }

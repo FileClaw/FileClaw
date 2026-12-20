@@ -24,7 +24,9 @@ impl<Name> Default for Snapshot<Name> {
 
 impl<Name: Clone> Snapshot<Name> {
     pub fn replace(&mut self, entries: Vec<Entry<Name>>) {
-        self.revision += 1;
+        // Rows can outlive a tab switch while the next listing sorts.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT_REVISION.fetch_add(1, AtomicOrdering::Relaxed);
         self.entries = entries;
     }
 
@@ -96,11 +98,14 @@ impl<Name: Clone> Snapshot<Name> {
 
     /// Publish the entries for `FileListModel` and return the key that finds them.
     pub fn publish(&mut self, display_name: impl Fn(&Name) -> String) -> QString {
-        let listing = Arc::new(Listing::from_entries(
+        self.register_listing(Listing::from_entries(
             self.revision,
             &self.entries,
             display_name,
-        ));
+        ))
+    }
+    fn register_listing(&mut self, listing: Listing) -> QString {
+        let listing = Arc::new(listing);
         let key = register(&listing);
         // Keep the listing alive while it is the browser's current one.
         self.published = Some(listing);
@@ -137,6 +142,35 @@ impl Kind {
     }
 }
 
+struct Counts {
+    directory: Arc<fileclaw_sftp::local::LocalDirectory>,
+    hidden: bool,
+    folders:
+        std::collections::HashMap<usize, (std::ffi::OsString, std::sync::OnceLock<Option<u64>>)>,
+}
+impl Snapshot<std::ffi::OsString> {
+    pub fn publish_local(
+        &mut self,
+        directory: Option<Arc<fileclaw_sftp::local::LocalDirectory>>,
+        hidden: bool,
+    ) -> QString {
+        let mut listing = Listing::from_entries(self.revision, &self.entries, |name| {
+            name.to_string_lossy().into_owned()
+        });
+        listing.counts = directory.map(|directory| Counts {
+            directory,
+            hidden,
+            folders: self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| listing.sort_rows[*i].folder)
+                .map(|(i, e)| (i, (e.name.clone(), Default::default())))
+                .collect(),
+        });
+        self.register_listing(listing)
+    }
+}
 /// One directory listing as the file list shows it. Immutable once published; shared between
 /// the browser that read it, the model that shows it and sort workers.
 pub struct Listing {
@@ -146,6 +180,8 @@ pub struct Listing {
     pub links_to_directories: Vec<bool>,
     /// Entry IDs supplied with the rows. None means "<revision>:<index>".
     ids: Option<Vec<String>>,
+    counts: Option<Counts>,
+    supplied_indices: std::collections::HashMap<String, usize>,
     /// Collation keys per locale name, built on first use.
     keys: Mutex<Vec<(String, Arc<SortKeys>)>>,
 }
@@ -201,6 +237,8 @@ impl Listing {
             kinds: Vec::new(),
             links_to_directories: Vec::new(),
             ids: None,
+            counts: None,
+            supplied_indices: Default::default(),
             keys: Mutex::new(Vec::new()),
         }
     }
@@ -244,7 +282,12 @@ impl Listing {
             });
             listing.kinds.push(kind);
             listing.links_to_directories.push(link_to_directory);
-            ids.push(text("entryId"));
+            let id = text("entryId");
+            listing
+                .supplied_indices
+                .entry(id.clone())
+                .or_insert(ids.len());
+            ids.push(id);
         }
         listing.ids = Some(ids);
         listing
@@ -263,7 +306,7 @@ impl Listing {
 
     pub fn index_of(&self, id: &str) -> Option<usize> {
         match &self.ids {
-            Some(ids) => ids.iter().position(|candidate| candidate == id),
+            Some(_) => self.supplied_indices.get(id).copied(),
             None => {
                 let (revision, index) = id.split_once(':')?;
                 let index = index.parse::<usize>().ok()?;
@@ -291,6 +334,29 @@ impl Listing {
         created
     }
 
+    pub fn needs_count(&self, index: usize) -> bool {
+        self.counts
+            .as_ref()
+            .and_then(|c| c.folders.get(&index))
+            .is_some_and(|(_, v)| v.get().is_none())
+    }
+    pub fn count_folder(&self, index: usize, cancelled: impl Fn() -> bool) -> Option<u64> {
+        let counts = self.counts.as_ref()?;
+        let (name, value) = counts.folders.get(&index)?;
+        if let Some(result) = value.get() {
+            return *result;
+        }
+        let result = counts
+            .directory
+            .count_items(name, counts.hidden, &cancelled);
+        if !cancelled() {
+            let _ = value.set(result);
+        }
+        result
+    }
+    pub fn has_counts(&self) -> bool {
+        self.counts.as_ref().is_some_and(|c| !c.folders.is_empty())
+    }
     /// The row as a JavaScript object for QML.
     pub fn entry(&self, index: usize) -> QVariant {
         let row = &self.sort_rows[index];
@@ -307,7 +373,20 @@ impl Listing {
         );
         let bytes = row.size.map(|size| size.to_string()).unwrap_or_default();
         insert("bytes", QVariant::from(&QString::from(&bytes)));
-        let items = row.items.map(|items| items.to_string()).unwrap_or_default();
+        let items = row
+            .items
+            .or_else(|| {
+                self.counts
+                    .as_ref()?
+                    .folders
+                    .get(&index)?
+                    .1
+                    .get()
+                    .copied()
+                    .flatten()
+            })
+            .map(|items| items.to_string())
+            .unwrap_or_default();
         insert("items", QVariant::from(&QString::from(&items)));
         let modified = row
             .modified

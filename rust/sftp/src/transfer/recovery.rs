@@ -21,7 +21,7 @@ pub struct Recovery {
     pub source: [u8; 32],
     pub size: u64,
     /// The source's size and modification time when the transfer began. A resume goes on
-    /// only while both still match, so the source is not read in advance. Older records
+    /// only while both and the source prefix still match. Older records
     /// lack it and check [`Self::source`] instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SourceIdentity>,
@@ -33,6 +33,9 @@ pub struct SourceIdentity {
     pub size: u64,
     /// Seconds since the epoch, when the server reports it.
     pub modified: Option<i64>,
+    /// Local device, inode, nanosecond mtime component and full change time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<(u64, u64, i64, i64, i64)>,
 }
 
 impl Recovery {
@@ -58,6 +61,7 @@ impl Recovery {
 pub(super) struct Checkpoints {
     record: Recovery,
     digest: Sha256,
+    last: std::time::Instant,
 }
 
 impl Checkpoints {
@@ -95,7 +99,9 @@ impl Checkpoints {
             );
             match saved.identity {
                 Some(previous) => ensure!(
-                    previous == identity,
+                    previous.size == identity.size
+                        && previous.modified == identity.modified
+                        && (previous.local.is_none() || previous.local == identity.local),
                     "The source changed since the transfer was interrupted"
                 ),
                 None => {
@@ -114,6 +120,7 @@ impl Checkpoints {
         Ok(Some(Self {
             record,
             digest: Sha256::new(),
+            last: std::time::Instant::now(),
         }))
     }
 
@@ -129,10 +136,11 @@ impl Checkpoints {
             (saved.offset..=saved.size).contains(&length),
             "The partial length is outside the saved range"
         );
-        // The partial must still hold what was recorded. The source is not read again: its
-        // identity was checked in `prepare`.
+        // Size and mtime can survive replacement. Compare the current source
+        // with the partial before allowing any more writes to it.
         let mut remaining = saved.offset;
         let mut buffer = vec![0; 64 * 1024];
+        let mut source = vec![0; buffer.len()];
         while remaining != 0 {
             control.wait_running().await?;
             let n = remaining.min(buffer.len() as u64) as usize;
@@ -140,6 +148,16 @@ impl Checkpoints {
                 .read_exact(&mut buffer[..n])
                 .await
                 .context("Reading the saved partial")?;
+            if saved.identity.is_some() {
+                input
+                    .read_exact(&mut source[..n])
+                    .await
+                    .context("Reading the source prefix")?;
+                ensure!(
+                    source[..n] == buffer[..n],
+                    "The source prefix differs from the saved partial"
+                );
+            }
             self.digest.update(&buffer[..n]);
             remaining -= n as u64;
         }
@@ -155,6 +173,10 @@ impl Checkpoints {
         Ok(())
     }
 
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.digest.clone().finalize().into()
+    }
+
     pub(super) fn offset(&self) -> u64 {
         self.record.offset
     }
@@ -164,7 +186,14 @@ impl Checkpoints {
     }
 
     pub(super) fn due(&self, bytes: u64) -> bool {
-        bytes.saturating_sub(self.record.offset) >= CHECKPOINT_BYTES && bytes <= self.record.size
+        // Keep the first checkpoint early. On fast streams coalesce subsequent writes,
+        // bounded by both elapsed time and the maximum amount to retransmit.
+        let delta = bytes.saturating_sub(self.record.offset);
+        bytes <= self.record.size
+            && delta >= CHECKPOINT_BYTES
+            && (self.record.offset == 0
+                || delta >= 8 * CHECKPOINT_BYTES
+                || self.last.elapsed() >= std::time::Duration::from_secs(2))
     }
 
     pub(super) async fn record(&mut self, bytes: u64, control: &TransferControl) -> Result<()> {
@@ -175,6 +204,7 @@ impl Checkpoints {
             .record(JournalEvent::Checkpoint(next.clone()))
             .await?;
         self.record = next;
+        self.last = std::time::Instant::now();
         Ok(())
     }
 
@@ -224,7 +254,7 @@ impl Checkpoints {
     }
 }
 
-async fn hash_contents(
+pub(super) async fn hash_contents(
     input: &mut (impl AsyncRead + Unpin),
     control: &TransferControl,
 ) -> Result<(u64, [u8; 32])> {
@@ -232,9 +262,20 @@ async fn hash_contents(
     let mut size = 0;
     let mut buffer = vec![0; 64 * 1024];
     loop {
-        control.wait_running().await?;
+        // The last edit comparison runs inside the non-cancellable publication phase.
+        if !control.is_publishing() {
+            control.wait_running().await?;
+        }
+        let allowed = if control.verify_download
+            && !control.is_publishing()
+            && let Some(throttle) = &control.throttle
+        {
+            throttle.grant(buffer.len()).await
+        } else {
+            buffer.len()
+        };
         let n = input
-            .read(&mut buffer)
+            .read(&mut buffer[..allowed])
             .await
             .context("Reading data for verification")?;
         if n == 0 {
@@ -248,7 +289,31 @@ async fn hash_contents(
 
 #[cfg(test)]
 mod tests {
-    use super::Recovery;
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_changed_prefix_even_with_matching_metadata() -> Result<()> {
+        let mut saved = recovery("partial");
+        saved.identity = Some(SourceIdentity {
+            size: 2,
+            modified: Some(123),
+            local: None,
+        });
+        saved.prefix = Sha256::digest(b"a").into();
+        let control = TransferControl::with_journal(|_| Ok(())).resume_from(saved.clone());
+        let mut source = std::io::Cursor::new(b"bb");
+        let mut partial = std::io::Cursor::new(b"a");
+        let mut checks =
+            Checkpoints::prepare(&mut source, saved.identity, saved.partial.clone(), &control)
+                .await?
+                .unwrap();
+        let error = checks
+            .restore(&mut source, &mut partial, 1, &saved, &control)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("source prefix"));
+        Ok(())
+    }
 
     fn recovery(partial: &str) -> Recovery {
         Recovery {
@@ -261,6 +326,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn checkpoint_coalescing_is_bounded() {
+        let mut c = Checkpoints {
+            record: recovery("name"),
+            digest: Sha256::new(),
+            last: std::time::Instant::now(),
+        };
+        c.record.size = 32 * CHECKPOINT_BYTES;
+        c.record.offset = 0;
+        assert!(c.due(CHECKPOINT_BYTES));
+        c.record.offset = CHECKPOINT_BYTES;
+        assert!(!c.due(2 * CHECKPOINT_BYTES));
+        assert!(c.due(9 * CHECKPOINT_BYTES));
+        c.last -= std::time::Duration::from_secs(3);
+        assert!(c.due(2 * CHECKPOINT_BYTES));
+    }
     #[test]
     fn accepts_only_app_generated_partial_names() {
         let id = "67e55044-10b1-426f-9247-bb680e5fe0c8";

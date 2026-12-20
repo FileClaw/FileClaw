@@ -18,7 +18,9 @@ const WINDOWS_FILESYSTEMS: &[&str] = &[
 
 /// Whether `replacement` may stand in for an invalid character.
 pub fn valid_replacement(replacement: char) -> bool {
-    !(replacement.is_control() || replacement == '/' || WINDOWS_RESERVED.contains(replacement))
+    !(replacement.is_control()
+        || matches!(replacement, '/' | '.' | ' ')
+        || WINDOWS_RESERVED.contains(replacement))
 }
 
 /// Replaces characters the destination folder's filesystem cannot store. Returns `name`
@@ -52,6 +54,25 @@ pub fn local_name(name: &[u8], windows_rules: bool, replacement: char) -> Vec<u8
         }
     }
     result
+}
+
+/// Reserve each converted basename once per destination directory.
+#[derive(Default)]
+pub struct DownloadNames(std::collections::HashSet<String>);
+
+impl DownloadNames {
+    pub fn reserve(&mut self, name: &[u8]) -> anyhow::Result<()> {
+        let text = std::str::from_utf8(name)?;
+        anyhow::ensure!(
+            crate::files::is_basename(name) && name.len() <= 255 && !text.ends_with(['.', ' ']),
+            "Invalid destination name: {text}"
+        );
+        anyhow::ensure!(
+            self.0.insert(text.to_uppercase()),
+            "Multiple downloads map to {text}. Rename one before downloading."
+        );
+        Ok(())
+    }
 }
 
 /// Whether `folder` (or its nearest existing parent) is on a filesystem with Windows naming
@@ -136,6 +157,14 @@ mod tests {
             local_name("caf\u{e9}?".as_bytes(), true, '\u{2010}'),
             "caf\u{e9}\u{2010}".as_bytes()
         );
+    }
+
+    #[test]
+    fn rejects_collisions_after_conversion() {
+        let mut names = DownloadNames::default();
+        names.reserve(&local_name(b"a:b", true, '_')).unwrap();
+        assert!(names.reserve(&local_name(b"A?b", true, '_')).is_err());
+        assert!(!valid_replacement('.') && !valid_replacement(' '));
     }
 
     #[test]

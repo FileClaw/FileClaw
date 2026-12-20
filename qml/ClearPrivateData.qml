@@ -6,6 +6,12 @@ import org.kde.kirigami as Kirigami
 // Edit → Clear private data. The window does the clearing when `cleared` is emitted.
 Controls.Dialog {
     id: dialog
+    function resultMessage(failures, notes) {
+        const status = failures.length ? qsTr("Could not clear %1.").arg(failures.join(", "))
+            : notes.length ? qsTr("Clear request processed.") : qsTr("Private data cleared.");
+        return [status].concat(notes).join(" ");
+    }
+
     signal cleared(bool quickconnect, bool reconnect, bool sites, bool queue)
 
     anchors.centerIn: parent

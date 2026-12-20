@@ -82,6 +82,21 @@ fn same_scope(attributes: &HashMap<String, String>, scope: &str) -> bool {
         .is_some_and(|saved| !saved.is_empty() && saved == scope)
 }
 
+/// Fail closed if duplicate entries have the same scope or cannot be inspected.
+fn unique_item<T>(items: &[T], mut matches: impl FnMut(&T) -> Option<bool>) -> Result<&T, Lookup> {
+    let mut found = None;
+    for item in items {
+        if matches(item).ok_or(Lookup::Unavailable)? && found.replace(item).is_some() {
+            return Err(Lookup::Unavailable);
+        }
+    }
+    found.ok_or(if items.is_empty() {
+        Lookup::Missing
+    } else {
+        Lookup::Different
+    })
+}
+
 /// `path`, or `None` for the API's "no object" path.
 fn object(path: OwnedObjectPath) -> Option<OwnedObjectPath> {
     (path.as_str() != NONE).then_some(path)
@@ -216,13 +231,17 @@ impl Store {
     /// The items saved under `id`, unlocked. `None` means the service did not
     /// answer or the user did not unlock them.
     fn items(&self, id: &str) -> Option<Vec<OwnedObjectPath>> {
+        self.search(self.search_attributes(id))
+    }
+
+    fn search(&self, attributes: HashMap<&str, &str>) -> Option<Vec<OwnedObjectPath>> {
         let (mut unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
             self.bus.call_for(
                 SERVICE,
                 SERVICE_PATH,
                 SERVICE_INTERFACE,
                 "SearchItems",
-                &(self.search_attributes(id),),
+                &(attributes,),
                 START_TIMEOUT,
             )?;
         if !self.unlock(&locked) {
@@ -232,29 +251,56 @@ impl Store {
         Some(unlocked)
     }
 
+    fn attributes(&self, item: &OwnedObjectPath) -> Option<HashMap<String, String>> {
+        self.call::<_, OwnedVariant>(
+            item.as_str(),
+            PROPERTIES_INTERFACE,
+            "Get",
+            &(ITEM_INTERFACE, "Attributes"),
+        )
+        .and_then(|value| HashMap::<String, String>::try_from(value).ok())
+    }
+
+    /// Explicit cleanup includes old endpoint keys and the original shared key.
+    /// Search only this application's values, never site passwords.
+    pub fn remove_old_proxies(&self, keep: &str) -> bool {
+        let query = HashMap::from([
+            ("server", self.folder.as_str()),
+            ("xdg:schema", SCHEMA),
+            ("scope", VALUE_SCOPE),
+        ]);
+        let Some(items) = self.search(query) else {
+            return false;
+        };
+        let mut complete = true;
+        for item in items {
+            let Some(attrs) = self.attributes(&item) else {
+                complete = false;
+                continue;
+            };
+            if same_scope(&attrs, VALUE_SCOPE)
+                && attrs.get("user").is_some_and(|id| {
+                    id != keep && (id == "generic-proxy" || id.starts_with("proxy-v2-["))
+                })
+            {
+                complete &= self.delete(&item);
+            }
+        }
+        complete
+    }
+
     /// Reads the password saved under `id` for `scope`.
     pub fn lookup(&self, id: &str, scope: &str) -> Lookup {
         let Some(items) = self.items(id) else {
             return Lookup::Unavailable;
         };
-        // Saving replaces earlier items, so there is normally one. Any of them will do.
-        let Some(item) = items.first() else {
-            return Lookup::Missing;
+        let item = match unique_item(&items, |item| {
+            let attributes = self.attributes(item)?;
+            Some(same_scope(&attributes, scope))
+        }) {
+            Ok(item) => item,
+            Err(status) => return status,
         };
-        let Some(attributes) = self
-            .call::<_, OwnedVariant>(
-                item.as_str(),
-                PROPERTIES_INTERFACE,
-                "Get",
-                &(ITEM_INTERFACE, "Attributes"),
-            )
-            .and_then(|value| HashMap::<String, String>::try_from(value).ok())
-        else {
-            return Lookup::Unavailable;
-        };
-        if !same_scope(&attributes, scope) {
-            return Lookup::Different;
-        }
         let Some((_, _, value, _)) = self.call::<_, Secret>(
             item.as_str(),
             ITEM_INTERFACE,
@@ -307,7 +353,7 @@ impl Store {
 
     fn try_save(&self, id: &str, scope: &str, secret: &str) -> Option<()> {
         // Note the items saved so far, to replace them once the new one is saved.
-        let before = self.items(id);
+        let before = self.items(id)?;
         let collection = self.default_collection()?;
         if !self.unlock(std::slice::from_ref(&collection)) {
             return None;
@@ -342,11 +388,11 @@ impl Store {
             Some(item) => item,
             None => created_object(self.prompt(&prompt)?)?,
         };
-        // Leftover items are harmless: lookups prefer the new one.
-        for old in before.iter().flatten().filter(|old| **old != item) {
-            self.delete(old);
+        let mut cleaned = true;
+        for old in before.iter().filter(|old| **old != item) {
+            cleaned &= self.delete(old);
         }
-        Some(())
+        cleaned.then_some(())
     }
 
     fn delete(&self, item: &OwnedObjectPath) -> bool {
@@ -390,6 +436,20 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn duplicate_items_require_one_unambiguous_scope() {
+        for items in [[1, 2], [2, 1]] {
+            assert_eq!(unique_item(&items, |x| Some(*x == 2)).ok(), Some(&2));
+        }
+        assert!(matches!(
+            unique_item(&[1, 1], |_| Some(true)),
+            Err(Lookup::Unavailable)
+        ));
+        assert!(matches!(
+            unique_item(&[1, 2], |_| None),
+            Err(Lookup::Unavailable)
+        ));
+    }
     #[test]
     fn scope_must_match_exactly() {
         let saved = attributes(&[("scope", "host:22 user SHA256:abc")]);

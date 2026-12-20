@@ -48,25 +48,18 @@ Kirigami.ApplicationWindow {
     onWidthChanged: if (visibility === Window.Windowed) normalWidth = width
     onHeightChanged: if (visibility === Window.Windowed) normalHeight = height
     onClosing: close => {
-        // With the tray icon on, closing the window keeps the app and its transfers running.
-        if (desktopSettings.trayIcon && trayIcon.visible && !quitting && !exiting) {
+        if (!lifecycle.mayClose(window.exiting)) {
             close.accepted = false;
-            window.hide();
             return;
         }
-        quitting = false;
-        if (queueOwner.editedNames.length && !editsConfirmed) {
-            close.accepted = false;
-            if (!exiting) editsExitDialog.open();
-            return;
-        }
-        if (queueOwner.transfersRunning) {
+        if (!exiting) exitDialog.names = queueOwner.unuploaded_edit_names();
+        if (queueOwner.transfersRunning || (!exiting && exitDialog.names.length)) {
             close.accepted = false;
             if (!exiting) exitDialog.open();
             return;
         }
         desktopSettings.tabs = !desktopSettings.restoreSite ? "" : browser.save_tabs(sessions.map(tab => ({
-            site: tab.profile, local: tab.disk.treePath, active: tab === currentTab, recent: tab.label
+            site: tab.profile, local: tab.disk.treePath, active: tab === currentTab, recent: tab.forgetSession ? "" : tab.label
         })));
         desktopSettings.windowWidth = normalWidth;
         desktopSettings.windowHeight = normalHeight;
@@ -132,6 +125,7 @@ Kirigami.ApplicationWindow {
         property string proxyHost: ""
         property int proxyPort: 1080
         property string proxyUser: ""
+        property string proxyFingerprint: ""
         property bool restoreSite: true
         property bool autoConnect: false
         property bool startupSiteManager: false
@@ -147,6 +141,7 @@ Kirigami.ApplicationWindow {
         property bool dragDisabled: false
         property bool compactRows: false
         property bool keepLinkPaths: false
+        property bool verifyDownloads: false
         property bool momentarySpeed: false
         onPaneLayoutChanged: window.resetPaneSizes()
         onSwapPanesChanged: window.resetPaneSizes()
@@ -207,6 +202,7 @@ Kirigami.ApplicationWindow {
             trayAvailable: window.trayIcon.available
             fileEditor: window.fileEditor
             languages: window.desktopServices.languages()
+            onForgetOldProxies: proxyCredentials.forgetPrevious()
             onForgetPasswords: {
                 const forgotten = window.browser.forget_saved_passwords();
                 if (forgotten > 0) {
@@ -216,29 +212,21 @@ Kirigami.ApplicationWindow {
             }
             onCopyDiagnostics: window.copyDiagnostics()
             onPreferencesCommitted: window.applyConnectionPreferences()
-            proxyPassword: window.proxyPassword
-            onProxyPasswordEdited: password => window.storeProxyPassword(password)
+            proxyPassword: proxyCredentials.proxyPassword
+            onProxyPasswordEdited: (password, changedProxy) => proxyCredentials.storeProxyPassword(password, changedProxy)
         }
     }
 
-    // The proxy password is read from the desktop's password storage once at startup.
-    // Connections wait for it, so they never go out with a missing password by accident.
-    readonly property string proxySecretKey: "generic-proxy"
-    property string proxyPassword: ""
-    property bool proxyPasswordPending: false
-    readonly property bool proxyUsesPassword: desktopSettings.proxyType !== 0 && desktopSettings.proxyType !== 2
-                                              && desktopSettings.proxyUser.length > 0
-
-    function loadProxyPassword() {
-        if (!proxyUsesPassword) return;
-        proxyPasswordPending = true;
-        wallet.loadValue(window, proxySecretKey);
-    }
-
-    function storeProxyPassword(password) {
-        proxyPassword = password;
-        if (password) wallet.saveValue(proxySecretKey, password);
-        else wallet.removeValue(proxySecretKey);
+    ProxyCredentials {
+        id: proxyCredentials
+        settings: desktopSettings
+        wallet: window.wallet
+        appWindow: window
+        onLoaded: {
+            window.applyConnectionPreferences();
+            window.continueStartup();
+        }
+        onNotice: message => window.showPassiveNotification(message)
     }
 
     function syncHidden() {
@@ -258,9 +246,10 @@ Kirigami.ApplicationWindow {
     function applyConnectionPreferences() {
         browser.set_key_preferences(privateKeyFiles, desktopSettings.useSshAgent);
         browser.set_connection_preferences(desktopSettings.dialTimeout, desktopSettings.dialRetries);
-        browser.set_proxy(proxyPasswordPending ? -1 : desktopSettings.proxyType, desktopSettings.proxyHost,
+        currentTab.proxyGeneration = proxyCredentials.proxyGeneration;
+        browser.set_proxy(proxyCredentials.proxyPasswordPending ? -1 : desktopSettings.proxyType, desktopSettings.proxyHost,
                           desktopSettings.proxyPort, desktopSettings.proxyUser,
-                          desktopSettings.proxyType === 2 ? "" : proxyPassword);
+                          desktopSettings.proxyType === 2 ? "" : proxyCredentials.proxyPassword, desktopSettings.proxyFingerprint);
         browser.set_log_timestamps(desktopSettings.logTimestamps);
         applyDebugOptions();
     }
@@ -355,39 +344,22 @@ Kirigami.ApplicationWindow {
     readonly property var sizeFormat: ({ mode: desktopSettings.sizeFormat, thousandsSeparator: desktopSettings.thousandsSeparator,
                                          decimals: desktopSettings.sizeDecimals })
 
-    // Set by File → Quit and the tray menu, so closing quits instead of going to the tray.
-    property bool quitting: false
-    function quit() {
-        quitting = true;
-        if (!visible) showWindow();
-        close();
+    WindowLifecycle {
+        id: lifecycle
+        appWindow: window
+        tray: window.trayIcon
+        trayEnabled: desktopSettings.trayIcon
+        maximized: desktopSettings.maximized
+        saving: queueOwner.queueSaving
     }
-    function showWindow() {
-        if (visibility === Window.Hidden || visibility === Window.Minimized)
-            desktopSettings.maximized ? showMaximized() : showNormal();
-        raise();
-        requestActivate();
-    }
-    Binding {
-        target: window.trayIcon
-        property: "visible"
-        value: desktopSettings.trayIcon
-    }
-    Connections {
-        target: window.trayIcon
-        function onActivated() {
-            if (window.visible && window.active) window.close();
-            else window.showWindow();
-        }
-        function onQuitRequested() { window.quit(); }
-    }
+    function quit() { lifecycle.quit(); }
 
     // Hold off idle sleep while anything is transferring or a server operation runs.
     Binding {
         target: window.sleepInhibitor
         property: "active"
         value: desktopSettings.preventSleep
-            && (queueOwner.transfersRunning || window.sessions.some(tab => tab.net.busy))
+            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt))
     }
     Binding {
         target: window.sleepInhibitor
@@ -447,7 +419,7 @@ Kirigami.ApplicationWindow {
         if (!desktopSettings.bottomState || !bottomPanes.restoreState(desktopSettings.bottomState))
             sideLog.Controls.SplitView.preferredWidth = Qt.binding(() => bottomPanes.width * 0.4);
         panesRestored = true;
-        window.loadProxyPassword();
+        proxyCredentials.loadProxyPassword();
         window.applyConnectionPreferences();
         window.syncDebugMenu();
         queueOwner.set_momentary_speed(desktopSettings.momentarySpeed);
@@ -479,7 +451,7 @@ Kirigami.ApplicationWindow {
     property var startup: []
     property var startupTarget
     function continueStartup() {
-        if (!startupTarget || browser.busy || proxyPasswordPending) return;
+        if (!startupTarget || browser.busy || proxyCredentials.proxyPasswordPending) return;
         const next = startup.shift();
         if (next) {
             activate(next.tab);
@@ -506,51 +478,42 @@ Kirigami.ApplicationWindow {
         onRejected: rows = []
     }
 
-    function queueFinished() {
-        if (window.exiting || queueOwner.transfersRunning || queue.waiting) return;
-        const message = qsTr("Transfer queue finished");
-        switch (queue.completionAction) {
-        case 1:
-            window.showPassiveNotification(message);
-            if (!window.active) window.desktopServices.notifyCompletion(message);
-            break;
-        case 2:
-            window.alert(0);
-            break;
-        case 3:
-        case 6:
-            if (queue.completionAction === 6) queue.completionAction = 0;
-            window.quit();
-            break;
-        case 4:
-            if (!window.desktopServices.runQueueCommand(queue.completionCommand))
-                window.showPassiveNotification(qsTr("Could not start the queue completion command."));
-            break;
-        case 5:
-            window.desktopServices.playCompletionSound();
-            break;
-        }
+    QueueCompletion {
+        id: completionActions
+        appWindow: window
+        pane: queue
+        owner: queueOwner
     }
 
     ConnectionBrowser {
         id: queueOwner
-        onQueueFinished: Qt.callLater(window.queueFinished)
+        verifyDownloads: desktopSettings.verifyDownloads
+        onWorkSubmitted: lifecycle.completion = null
+        onQueueFinished: lifecycle.scheduleCompletion(completionActions.queueFinished)
+        onQueueCleared: kept => {
+            if (kept < 0) window.showPassiveNotification(qsTr("Could not clear the transfer queue."));
+            else window.showPassiveNotification(kept ? qsTr("%n running transfer(s) keep going.", "", kept)
+                                                    : qsTr("Transfer queue cleared."));
+        }
         Component.onCompleted: initialize_queue(window.queueDirectory)
         onTransferErrorChanged: if (transferError.length) window.showPassiveNotification(transferError)
         onTransfersRunningChanged: if (!transfersRunning && window.exiting) Qt.callLater(window.close)
         onEditReady: path => {
-            if (desktopSettings.watchEdits) window.fileEditor.watch(path);
+            if (desktopSettings.watchEdits && !window.fileEditor.watch(path)) {
+                window.showPassiveNotification(qsTr("Could not monitor changes. Reopen the remote file to try again."));
+                return;
+            }
             const error = window.fileEditor.open(path, window.editSettings);
             if (error) window.showPassiveNotification(error);
         }
         onEditUploaded: name => window.showPassiveNotification(qsTr("Uploaded %1.").arg(name))
         onDiscardEdit: path => window.fileEditor.discard(path)
         onEditPromptReady: Qt.callLater(window.showNextChange)
-        onTransferCompleted: (direction, serial, job) => {
+        onDestinationChanged: (remote, serial, folder) => {
             for (const tab of window.sessions) {
-                if (tab.serial !== serial) continue;
-                if (direction === "upload" && tab.net.connected) tab.refreshRemote.restart();
-                if (direction === "download") tab.refreshLocal.restart();
+                if (remote && tab.serial === serial && tab.net.connected && tab.net.remotePath === folder)
+                    tab.refreshRemote.restart();
+                if (!remote && tab.disk.shows_directory(folder)) tab.refreshLocal.restart();
             }
         }
     }
@@ -559,6 +522,8 @@ Kirigami.ApplicationWindow {
         id: session
         property int serial: 0
         property string profile: ""
+        property int proxyGeneration: -1
+        property bool forgetSession: false
         property string label: ""
         property string initialFolder: ""
         property int linkFileAction: 0
@@ -602,8 +567,10 @@ Kirigami.ApplicationWindow {
             onConnectedChanged: {
                 if (connected) {
                     queueOwner.attach_session(session.net, session.serial);
+                    session.forgetSession = !canReconnect;
                     session.label = current_site().label;
-                    session.profile = lastSavedSite;
+                    session.profile = canReconnect ? lastSavedSite : "";
+                    proxyCredentials.authenticated(session.proxyGeneration, proxy_password_host());
                 } else {
                     queueOwner.detach_session(session.serial);
                     session.pendingProfileFolder = "";
@@ -822,15 +789,11 @@ Kirigami.ApplicationWindow {
     }
 
     property bool exiting: false
-    Controls.Dialog {
+    QuitDialog {
         id: exitDialog
         parent: Controls.Overlay.overlay
-        anchors.centerIn: parent
-        modal: true
-        width: Math.min(540, window.width - 32)
-        title: qsTr("Cancel active transfers and quit?")
-        standardButtons: Controls.Dialog.Yes | Controls.Dialog.Cancel
-        contentItem: Controls.Label { wrapMode: Text.Wrap; text: qsTr("Waiting jobs will be saved. Finalizing transfers will finish.") }
+        names: []
+        running: queueOwner.transfersRunning
         onAccepted: {
             window.exiting = true;
             queueOwner.stop_transfers();
@@ -839,7 +802,7 @@ Kirigami.ApplicationWindow {
         }
     }
     readonly property bool canTransfer: queueOwner.queueReady && browser.connected && browser.remotePath.length > 0
-        && !browser.busy && !local.busy && local.path.length > 0
+        && !browser.busy && !local.busy && !localFiles.sorting && !remoteFiles.sorting && local.path.length > 0
 
     property bool useKey: initialKey.toString().length > 0
     function connectNow() {
@@ -958,7 +921,7 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    readonly property bool actionsReady: !exiting && !exitDialog.visible && !editsExitDialog.visible && !alreadyConnectedDialog.visible && !clearPrivateData.visible && !hostDialog.visible && !secretDialog.visible
+    readonly property bool actionsReady: !exiting && !exitDialog.visible && !alreadyConnectedDialog.visible && !clearPrivateData.visible && !hostDialog.visible && !secretDialog.visible
         && !siteManager.visible && !desktopPreferences.visible && !keyPicker.visible
         && !bookmarks.visible && !shortcutsDialog.visible && !aboutDialog.visible
         && !localFiles.dialogOpen && !remoteFiles.dialogOpen && !queue.dialogOpen
@@ -1366,7 +1329,6 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    property bool editsConfirmed: false
     readonly property var editSettings: ({ editorMode: desktopSettings.editorMode, customEditor: desktopSettings.customEditor,
                                            useAssociations: desktopSettings.useAssociations, associations: desktopSettings.associations })
 
@@ -1404,65 +1366,11 @@ Kirigami.ApplicationWindow {
             window.showPassiveNotification(qsTr("Could not open %1: %2").arg(path.split("/").pop()).arg(message));
         }
     }
-    Controls.Dialog {
+    EditChangedDialog {
         id: editChangedDialog
-        objectName: "editChangedDialog"
-        property var entry: null
-        parent: Controls.Overlay.overlay
-        anchors.centerIn: parent
-        modal: true
-        width: Math.min(520, window.width - 32)
-        title: qsTr("File has changed")
-        standardButtons: Controls.Dialog.Yes | Controls.Dialog.No
-        onAboutToShow: finishBox.checked = false
-        contentItem: ColumnLayout {
-            Controls.Label {
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: editChangedDialog.entry
-                      ? qsTr("A file opened for editing has been changed.") + "\n\n"
-                        + qsTr("File: %1").arg(editChangedDialog.entry.name) + "\n"
-                        + qsTr("Server: %1").arg(editChangedDialog.entry.site) + "\n"
-                        + qsTr("Remote file: %1").arg(editChangedDialog.entry.remote) + "\n\n"
-                        + qsTr("Upload this file back to the server?")
-                      : ""
-            }
-            Controls.CheckBox {
-                id: finishBox
-                text: qsTr("Finish editing")
-                Controls.ToolTip.visible: hovered
-                Controls.ToolTip.text: qsTr("Stop watching the file and delete the downloaded copy.")
-            }
-        }
-        function done(upload) {
-            if (upload)
-                queueOwner.upload_edited_file(entry.edit, finishBox.checked);
-            else
-                queueOwner.decline_edit(entry.edit, finishBox.checked);
-            Qt.callLater(window.showNextChange);
-        }
-        onAccepted: done(true)
-        onRejected: done(false)
+        owner: queueOwner
+        onDecided: Qt.callLater(window.showNextChange)
     }
-    Controls.Dialog {
-        id: editsExitDialog
-        parent: Controls.Overlay.overlay
-        anchors.centerIn: parent
-        modal: true
-        width: Math.min(540, window.width - 32)
-        title: qsTr("Files are still being edited")
-        standardButtons: Controls.Dialog.Yes | Controls.Dialog.Cancel
-        contentItem: Controls.Label {
-            wrapMode: Text.Wrap
-            text: qsTr("Quitting deletes the downloaded copies of these files. Changes that were not uploaded are lost:")
-                  + "\n\n" + queueOwner.editedNames.join("\n") + "\n\n" + qsTr("Quit anyway?")
-        }
-        onAccepted: {
-            window.editsConfirmed = true;
-            window.close();
-        }
-    }
-
     ClearPrivateData {
         id: clearPrivateData
         parent: Controls.Overlay.overlay
@@ -1471,26 +1379,33 @@ Kirigami.ApplicationWindow {
 
     function clearData(quickconnect, reconnect, sites, queue) {
         const notes = [];
-        if (quickconnect) browser.clear_recent_sites();
+        const failures = [];
+        if (quickconnect && !browser.clear_recent_sites()) failures.push(qsTr("Quickconnect history"));
         if (reconnect || sites) {
             // Saved tabs and the last site are what startup restores and reconnects.
             desktopSettings.tabs = "";
             desktopSettings.lastSite = "";
             for (const tab of sessions) {
                 tab.net.forget_reconnect();
-                if (sites || !(tab.net.connected || tab.net.busy)) tab.profile = "";
+                tab.profile = "";
+                tab.forgetSession = true;
             }
             siteManager.select("");
         }
         if (sites) {
-            if (browser.clear_sites() >= 0) window.removeSavedPasswords();
+            if (browser.clear_sites() < 0) failures.push(qsTr("saved sites"));
+            else if (browser.walletCleanup.length) {
+                notes.push(qsTr("Password removal requested."));
+                window.removeSavedPasswords();
+            }
         }
         if (queue) {
             const running = queueOwner.clear_queue();
-            if (running > 0) notes.push(qsTr("%n running transfer(s) keep going.", "", running));
+            if (running < 0) failures.push(qsTr("transfer queue"));
+            else notes.push(qsTr("Clearing the transfer queue…"));
         }
         desktopSettings.sync();
-        showPassiveNotification([qsTr("Private data cleared.")].concat(notes).join(" "));
+        showPassiveNotification(clearPrivateData.resultMessage(failures, notes));
     }
 
     function copyDiagnostics() {
@@ -1541,19 +1456,6 @@ Kirigami.ApplicationWindow {
             }
         }
         function onNotice(message) { window.showPassiveNotification(message); }
-        function onValueLoaded(key, status, value) {
-            if (key !== window.proxySecretKey || !window.proxyPasswordPending) return;
-            window.proxyPasswordPending = false;
-            if (status === "found") window.proxyPassword = value;
-            else if (status === "unavailable")
-                window.showPassiveNotification(qsTr("The proxy password could not be read from the desktop’s password storage."));
-            window.applyConnectionPreferences();
-            window.continueStartup();
-        }
-        function onValueSaved(key, saved) {
-            if (key === window.proxySecretKey && !saved)
-                window.showPassiveNotification(qsTr("The proxy password could not be saved in the desktop’s password storage. It is used until you close the app."));
-        }
         function onCleanupFinished(ids) {
             Qt.callLater(function() { browser.acknowledge_wallet_cleanup(ids); });
         }
@@ -2493,7 +2395,7 @@ Kirigami.ApplicationWindow {
                             Controls.SpinBox {
                                 id: downloadLimitBox
                                 enabled: speedLimitsEnabled.checked
-                                from: 1; to: 1048576; stepSize: 10; editable: true
+                                from: 1; to: queueOwner.max_speed_kib(); stepSize: 10; editable: true
                                 Layout.preferredWidth: 140
                                 Accessible.name: qsTr("Download limit in KiB/s")
                                 onValueModified: speedLimitPopup.apply()
@@ -2503,7 +2405,7 @@ Kirigami.ApplicationWindow {
                             Controls.SpinBox {
                                 id: uploadLimitBox
                                 enabled: speedLimitsEnabled.checked
-                                from: 1; to: 1048576; stepSize: 10; editable: true
+                                from: 1; to: queueOwner.max_speed_kib(); stepSize: 10; editable: true
                                 Layout.preferredWidth: 140
                                 Accessible.name: qsTr("Upload limit in KiB/s")
                                 onValueModified: speedLimitPopup.apply()

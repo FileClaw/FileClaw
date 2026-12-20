@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
@@ -39,6 +39,69 @@ pub struct TreeEntry {
     pub size: Option<u64>,
 }
 
+// Limit both wide trees and path amplification before publishing a queue expansion.
+const MAX_ENTRIES: usize = 100_000;
+const MAX_DEPTH: usize = 128;
+const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
+fn check_budget(entries: usize, depth: usize, bytes: usize) -> Result<()> {
+    ensure!(
+        entries <= MAX_ENTRIES && depth <= MAX_DEPTH && bytes <= MAX_PATH_BYTES,
+        "Folder exceeds the transfer scan limit. Queue smaller subfolders separately."
+    );
+    Ok(())
+}
+#[test]
+fn traversal_budget_bounds_width_depth_and_memory() {
+    assert!(check_budget(MAX_ENTRIES, MAX_DEPTH, MAX_PATH_BYTES).is_ok());
+    for (count, depth, bytes) in [
+        (MAX_ENTRIES + 1, 1, 1),
+        (1, MAX_DEPTH + 1, 1),
+        (1, 1, MAX_PATH_BYTES + 1),
+    ] {
+        assert!(check_budget(count, depth, bytes).is_err());
+    }
+}
+// Charge both destination and source paths before retaining a directory entry.
+// Only one directory is being read, so this starts at the plan's current totals.
+struct DirectoryBudget {
+    entries: usize,
+    bytes: usize,
+    parent_bytes: usize,
+    depth: usize,
+}
+impl DirectoryBudget {
+    fn reserve(&mut self, name: usize, directory: bool) -> Result<()> {
+        self.entries += 1;
+        self.bytes = self
+            .bytes
+            .saturating_add(self.parent_bytes)
+            .saturating_add(name.saturating_mul(2));
+        check_budget(
+            self.entries,
+            self.depth + usize::from(directory),
+            self.bytes,
+        )
+    }
+}
+
+#[test]
+fn rejects_an_oversized_page_before_retaining_all_names() {
+    let mut budget = DirectoryBudget {
+        entries: 0,
+        depth: 0,
+        bytes: MAX_PATH_BYTES - 12,
+        parent_bytes: 4,
+    };
+    let mut retained = Vec::new();
+    for name in [b"test", b"more", b"last"] {
+        if budget.reserve(name.len(), false).is_err() {
+            break;
+        }
+        retained.push(name);
+    }
+    assert_eq!(retained, vec![b"test"]);
+}
+
 pub(super) async fn scan(
     sftp: &SftpSession,
     root: &TransferPaths,
@@ -53,52 +116,100 @@ pub(super) async fn scan(
         let folder = local.clone();
         tokio::task::spawn_blocking(move || crate::local_names::uses_windows_rules(&folder)).await?
     };
-    let mut pending = vec![(local.clone(), remote.clone())];
+    let mut pending = vec![(local.clone(), remote.clone(), 0usize)];
+    let mut bytes = 0usize;
+    let mut discovered = 0usize;
     let mut plan = TreePlan {
         entries: Vec::new(),
         skipped: 0,
     };
-    while let Some((local, remote)) = pending.pop() {
+    while let Some((local, remote, depth)) = pending.pop() {
         control.wait_running().await?;
+        let mut budget = DirectoryBudget {
+            entries: discovered,
+            bytes,
+            depth,
+            parent_bytes: local.as_os_str().len() + remote.as_bytes().len() + 2,
+        };
         let mut entries = if upload {
             let path = local.clone();
+            let control = control.clone();
             tokio::task::spawn_blocking(move || {
                 let folder = LocalDirectory::open_strict(&path)
                     .with_context(|| format!("Opening source folder {path:?}"))?;
-                Ok::<_, anyhow::Error>(
-                    folder
-                        .entries(true)?
-                        .into_iter()
-                        .map(|entry| Entry {
-                            details: Default::default(),
-                            name: entry.name.as_bytes().to_vec(),
-                            kind: entry.kind,
-                            size: entry.size,
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                folder.entries_checked(true, |entry| {
+                    if *control.state.borrow() == super::State::Cancelled {
+                        return Err(super::TransferIssue::Cancelled.into());
+                    }
+                    budget.reserve(entry.name.len(), entry.kind == EntryKind::Directory)?;
+                    Ok(Entry {
+                        details: Default::default(),
+                        name: entry.name.into_vec(),
+                        kind: entry.kind,
+                        size: entry.size,
+                    })
+                })
             })
             .await??
         } else {
             check_remote_directory(sftp, &remote, control).await?;
-            remote_entries(sftp, &remote).await?
+            let raw = control
+                .scan_channel
+                .as_ref()
+                .context("Missing directory scan channel")?;
+            crate::browser::read_folder(raw, &remote, Some(control.clone()), move |file| {
+                let kind = match file.attrs.file_type() {
+                    FileType::Dir => EntryKind::Directory,
+                    FileType::File => EntryKind::File,
+                    FileType::Symlink => EntryKind::Link,
+                    FileType::Other => EntryKind::Other,
+                };
+                budget.reserve(file.filename.as_bytes().len(), kind == EntryKind::Directory)?;
+                Ok(Entry {
+                    details: Default::default(),
+                    name: file.filename.as_bytes().to_vec(),
+                    kind,
+                    size: file.attrs.size,
+                })
+            })
+            .await?
         };
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         ensure!(
             entries.windows(2).all(|pair| pair[0].name != pair[1].name),
             "The source directory returned duplicate names"
         );
+        let mut names = crate::local_names::DownloadNames::default();
         let mut has_children = false;
         for entry in entries {
+            if discovered.is_multiple_of(128) {
+                control.wait_running().await?;
+                tokio::task::yield_now().await;
+            }
+            discovered += 1;
+            control
+                .discovered
+                .store(discovered, std::sync::atomic::Ordering::Relaxed);
+            bytes = bytes.saturating_add(
+                local.as_os_str().len() + remote.as_bytes().len() + 2 * entry.name.len() + 2,
+            );
+            check_budget(
+                discovered,
+                depth + usize::from(entry.kind == EntryKind::Directory),
+                bytes,
+            )?;
             require_basename(&entry.name).context("Invalid source directory entry")?;
             let local_name =
                 crate::local_names::local_name(&entry.name, windows_rules, control.replacement());
+            if windows_rules && matches!(entry.kind, EntryKind::File | EntryKind::Directory) {
+                names.reserve(&local_name)?;
+            }
             let child_local = local.join(OsStr::from_bytes(&local_name));
             let child_remote = remote.join(entry.name.as_slice());
             match entry.kind {
                 EntryKind::Directory => {
                     has_children = true;
-                    pending.push((child_local, child_remote));
+                    pending.push((child_local, child_remote, depth + 1));
                 }
                 EntryKind::File => {
                     has_children = true;
@@ -136,25 +247,6 @@ pub(super) async fn scan(
         }
     }
     Ok(plan)
-}
-
-async fn remote_entries(sftp: &SftpSession, path: &RemotePath) -> Result<Vec<Entry<Vec<u8>>>> {
-    Ok(sftp
-        .read_dir(path)
-        .await
-        .with_context(|| format!("Reading source folder {path:?}"))?
-        .map(|entry| Entry {
-            details: Default::default(),
-            name: entry.file_name().as_bytes().to_vec(),
-            kind: match entry.file_type() {
-                FileType::Dir => EntryKind::Directory,
-                FileType::File => EntryKind::File,
-                FileType::Symlink => EntryKind::Link,
-                FileType::Other => EntryKind::Other,
-            },
-            size: entry.metadata().size,
-        })
-        .collect())
 }
 
 pub(super) async fn transfer_member(

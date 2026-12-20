@@ -77,6 +77,8 @@ Item {
             enterLink();
             compare(local.path, root + "/links/projects");
             compare(local.treePath, root + "/links/projects");
+            verify(local.shows_directory(root + "/storage/projects"));
+            verify(!local.shows_directory(root + "/storage"));
             local.navigate("..");
             tryCompare(local, "path", root + "/links", 20000, "up returns to the folder holding the link");
 

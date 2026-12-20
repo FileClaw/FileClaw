@@ -35,6 +35,7 @@ EditorDialog {
     // Applying "Do not save passwords" after saving them: the window converts the sites
     // and removes the stored passwords.
     signal forgetPasswords()
+    signal forgetOldProxies()
     readonly property int sizeMode: sizeBytes.checked ? 0 : sizeIec.checked ? 1 : sizeBinary.checked ? 2 : 3
     readonly property var sizePreview: ({ mode: sizeMode, thousandsSeparator: thousandsSeparator.checked, decimals: sizeDecimals.value })
     property string page: "connection"
@@ -55,12 +56,12 @@ EditorDialog {
         { id: "logging", name: qsTr("Logging"), depth: 0 },
         { id: "debug", name: qsTr("Debug"), depth: 0 }
     ]
-    readonly property var actionKeys: ["ask", "replace", "newer", "size", "size_or_newer", "rename", "skip"]
+    readonly property var actionKeys: rules.conflict_keys()
     // The page search: null when the field is empty, otherwise the IDs of the pages whose
     // name or settings contain every word typed, in tree order.
     // The desktop's editor for text files. Asking KDE can take about 50 ms after its list of
     // applications changes, so the dialog asks only once the Editing page or a search needs it.
-    readonly property string textEditor: (page === "editing" || pageSearch.text.length > 0) && fileEditor
+    readonly property string textEditor: (pageSearch.text.length > 0 || page === "editing") && fileEditor
                                          ? fileEditor.textEditor : ""
     readonly property var matchingPages: {
         const words = searchable(pageSearch.text).split(/\s+/).filter(word => word.length > 0);
@@ -72,7 +73,8 @@ EditorDialog {
             return words.every(word => text.includes(word));
         }).map(entry => entry.id);
     }
-    onMatchingPagesChanged: {
+    onMatchingPagesChanged: Qt.callLater(dialog.selectMatch)
+    function selectMatch() {
         if (matchingPages?.length && !matchingPages.includes(page)) page = matchingPages[0];
     }
     // Case and accents do not matter: "Proxy" finds "proxy", "desactive" finds "désactivé".
@@ -107,33 +109,21 @@ EditorDialog {
     readonly property bool transferPage: page === "transfers" || page === "conflicts"
     // The proxy password lives in the desktop's password storage, not in the settings file.
     property string proxyPassword: ""
-    signal proxyPasswordEdited(string password)
+    signal proxyPasswordEdited(string password, bool changedProxy)
+    readonly property string proxyIdentity: JSON.stringify([proxyType, proxySettings.host.trim(), proxySettings.port, proxySettings.user])
+    property string originalProxy: ""
+    onProxyIdentityChanged: {
+        if (visible && proxySettings)
+            proxySettings.password = proxyIdentity === originalProxy ? proxyPassword : "";
+    }
     // Proxy types as the bridge numbers them: none, HTTP CONNECT, SOCKS 4, SOCKS 5, SSH.
-    readonly property int proxyType: proxyHttp.checked ? 1 : proxySocks4.checked ? 2 : proxySocks5.checked ? 3
-                                     : proxySsh.checked ? 4 : 0
-    readonly property string proxyError: {
-        if (proxyType === 0) return "";
-        if (!proxyHost.text.trim()) return qsTr("Enter the proxy host.");
-        if (proxyType === 1 && proxyUser.text.includes(":")) return qsTr("HTTP proxy user names cannot contain a colon.");
-        if (proxyType === 3 && (utf8Length(proxyUser.text) > 255 || utf8Length(proxyPasswordField.text) > 255))
-            return qsTr("SOCKS 5 user names and passwords are limited to 255 bytes.");
-        if (proxyType === 4 && !proxyUser.text.trim()) return qsTr("Enter the SSH proxy user name.");
-        if (proxyType === 4 && !/^(\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*|[A-Za-z0-9.-]+)$/.test(proxyHost.text.trim()))
-            return qsTr("Enter a valid SSH proxy host.");
-        return "";
-    }
-    function utf8Length(text) {
-        return encodeURIComponent(text).replace(/%[0-9A-F]{2}/g, "x").length;
-    }
-    // Characters Windows filesystems reject, as the transfer engine replaces them.
-    readonly property string windowsReserved: "\\:*?\"<>|"
-    readonly property string replacementError: {
-        const text = replacement.text;
-        if (Array.from(text).length !== 1) return qsTr("Enter one replacement character.");
-        if (text === "/" || windowsReserved.includes(text) || text.charCodeAt(0) < 0x20)
-            return qsTr("The replacement cannot itself be a character that gets replaced.");
-        return "";
-    }
+    readonly property int proxyType: proxySettings.typeIndex
+    property var rules: transfers
+    readonly property string proxyError: rules.proxy_error(proxyType, proxySettings.host, proxySettings.port,
+                                                          proxySettings.user, proxySettings.password)
+    readonly property string windowsReserved: rules.windows_reserved()
+    readonly property string replacementError: rules.valid_replacement(replacement.text)
+        ? "" : qsTr("Enter one character that is allowed in a filename.")
     // A custom date or time format needs at least one strftime code.
     readonly property string dateError: (dateCustom.checked && !dateCustomText.text.includes("%"))
                                         || (timeCustom.checked && !timeCustomText.text.includes("%"))
@@ -213,13 +203,13 @@ EditorDialog {
 
     component Limit: Controls.SpinBox {
         from: 1
-        to: 10
+        to: rules.max_transfers()
         editable: true
         Layout.preferredWidth: 96
     }
     component Speed: Controls.SpinBox {
         from: 1
-        to: 1048576
+        to: rules.max_speed_kib()
         stepSize: 10
         editable: true
         Layout.preferredWidth: 140
@@ -269,12 +259,15 @@ EditorDialog {
 
     function apply() {
         if (!inputValid) return;
+        const changedProxy = proxyIdentity !== originalProxy;
+        if (changedProxy) preferences.proxyFingerprint = "";
         preferences.proxyType = proxyType;
-        preferences.proxyHost = proxyHost.text.trim();
-        preferences.proxyPort = proxyPort.value;
-        preferences.proxyUser = proxyType === 0 ? preferences.proxyUser : proxyUser.text;
-        const password = proxyType === 2 ? "" : proxyPasswordField.text;
-        if (proxyType !== 0 && password !== proxyPassword) proxyPasswordEdited(password);
+        preferences.proxyHost = proxySettings.host.trim();
+        preferences.proxyPort = proxySettings.port;
+        preferences.proxyUser = proxyType === 0 ? preferences.proxyUser : proxySettings.user;
+        const password = proxyType === 0 || proxyType === 2 || !proxySettings.user ? "" : proxySettings.password;
+        if (changedProxy || password !== proxyPassword) proxyPasswordEdited(password, changedProxy);
+        originalProxy = proxyIdentity;
         preferences.privateKeyFiles = keyFiles.slice();
         preferences.useSshAgent = useAgent.checked;
         if (transfers.queueReady && (totalLimit.value !== transfers.transferLimit ||
@@ -299,6 +292,7 @@ EditorDialog {
         preferences.preventSleep = preventSleep.checked;
         preferences.alreadyConnected = alreadyConnected.currentIndex;
         preferences.dragDisabled = dragDisabled.checked;
+        preferences.verifyDownloads = verifyDownloads.checked;
         preferences.momentarySpeed = momentarySpeed.checked;
         preferences.startupSiteManager = startupSiteManager.checked;
         preferences.localHidden = localHidden.checked;
@@ -326,10 +320,14 @@ EditorDialog {
         const forget = preferences.savePasswords && dontSavePasswords.checked;
         preferences.savePasswords = savePasswords.checked;
         if (forget) forgetPasswords();
+        if (forgetProxies.checked) {
+            forgetProxies.checked = false;
+            forgetOldProxies();
+        }
         preferences.logTimestamps = timestamps.checked;
-        preferences.debugMenu = debugMenu.checked;
-        preferences.debugLevel = debugLevel.currentIndex;
-        preferences.rawListing = rawListing.checked;
+        preferences.debugMenu = debugSettings.showMenu;
+        preferences.debugLevel = debugSettings.level;
+        preferences.rawListing = debugSettings.raw;
         preferences.dialTimeout = timeout.value;
         preferences.dialRetries = retries.value;
         preferences.restoreSite = restoreSite.checked;
@@ -340,6 +338,7 @@ EditorDialog {
 
     onAboutToShow: {
         pageSearch.clear();
+        forgetProxies.checked = false;
         keyFiles = Array.from(preferences.privateKeyFiles);
         useAgent.checked = preferences.useSshAgent;
         keyError = "";
@@ -363,6 +362,7 @@ EditorDialog {
         preventSleep.checked = preferences.preventSleep;
         alreadyConnected.currentIndex = preferences.alreadyConnected;
         dragDisabled.checked = preferences.dragDisabled;
+        verifyDownloads.checked = preferences.verifyDownloads;
         momentarySpeed.checked = preferences.momentarySpeed;
         startupSiteManager.checked = preferences.startupSiteManager;
         localHidden.checked = preferences.localHidden;
@@ -391,19 +391,19 @@ EditorDialog {
         sizeDecimals.value = preferences.sizeDecimals;
         (preferences.savePasswords ? savePasswords : dontSavePasswords).checked = true;
         timestamps.checked = preferences.logTimestamps;
-        debugMenu.checked = preferences.debugMenu;
-        debugLevel.currentIndex = Math.max(0, Math.min(4, preferences.debugLevel));
-        rawListing.checked = preferences.rawListing;
+        debugSettings.showMenu = preferences.debugMenu;
+        debugSettings.level = Math.max(0, Math.min(4, preferences.debugLevel));
+        debugSettings.raw = preferences.rawListing;
         timeout.value = preferences.dialTimeout;
         retries.value = preferences.dialRetries;
         restoreSite.checked = preferences.restoreSite;
         autoConnect.checked = preferences.autoConnect;
-        proxyNone.checked = true;
-        [proxyNone, proxyHttp, proxySocks4, proxySocks5, proxySsh][preferences.proxyType]?.toggle();
-        proxyHost.text = preferences.proxyHost;
-        proxyPort.value = preferences.proxyPort;
-        proxyUser.text = preferences.proxyUser;
-        proxyPasswordField.text = proxyPassword;
+        proxySettings.selectType(preferences.proxyType);
+        proxySettings.host = preferences.proxyHost;
+        proxySettings.port = preferences.proxyPort;
+        proxySettings.user = preferences.proxyUser;
+        originalProxy = proxyIdentity;
+        proxySettings.password = proxyPassword;
         updateButtons();
         pageIndex = pageTexts();
     }
@@ -484,74 +484,10 @@ EditorDialog {
                         Hint { text: qsTr("If the server is unreachable, the client waits one second between attempts. Set this to 0 to try only once.") }
                     }
                 }
-                DialogGroup {
-                    page: "proxy"
+                ProxySettings {
+                    id: proxySettings
                     visible: dialog.page === page
-                    title: qsTr("Generic proxy")
-                    ColumnLayout {
-                        width: parent.width
-                        Controls.Label { text: qsTr("Type of generic proxy:") }
-                        Controls.ButtonGroup { id: proxyTypes }
-                        Controls.RadioButton { id: proxyNone; text: qsTr("None"); Controls.ButtonGroup.group: proxyTypes }
-                        Controls.RadioButton { id: proxyHttp; text: qsTr("HTTP/1.1 using CONNECT method"); Controls.ButtonGroup.group: proxyTypes }
-                        Controls.RadioButton { id: proxySocks4; text: qsTr("SOCKS 4"); Controls.ButtonGroup.group: proxyTypes }
-                        Controls.RadioButton { id: proxySocks5; text: qsTr("SOCKS 5"); Controls.ButtonGroup.group: proxyTypes }
-                        Controls.RadioButton { id: proxySsh; text: qsTr("SSH"); Controls.ButtonGroup.group: proxyTypes }
-                        GridLayout {
-                            Layout.fillWidth: true
-                            Layout.topMargin: Kirigami.Units.smallSpacing
-                            columns: 2
-                            columnSpacing: 14
-                            enabled: dialog.proxyType !== 0
-                            Controls.Label { text: qsTr("Proxy host:") }
-                            Controls.TextField {
-                                id: proxyHost
-                                Layout.fillWidth: true
-                                Accessible.name: qsTr("Proxy host")
-                                inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhUrlCharactersOnly
-                            }
-                            Controls.Label { text: qsTr("Proxy port:") }
-                            Controls.SpinBox {
-                                id: proxyPort
-                                from: 1
-                                to: 65535
-                                editable: true
-                                Accessible.name: qsTr("Proxy port")
-                                textFromValue: value => String(value)
-                                valueFromText: text => Number(text)
-                            }
-                            Controls.Label { text: dialog.proxyType === 2 ? qsTr("User ID:") : qsTr("Proxy user:") }
-                            Controls.TextField {
-                                id: proxyUser
-                                Layout.fillWidth: true
-                                Accessible.name: qsTr("Proxy user")
-                                placeholderText: dialog.proxyType === 4 ? qsTr("Required") : qsTr("Optional")
-                            }
-                            Controls.Label { text: qsTr("Proxy password:") }
-                            Controls.TextField {
-                                id: proxyPasswordField
-                                Layout.fillWidth: true
-                                enabled: dialog.proxyType !== 2
-                                echoMode: TextInput.Password
-                                Accessible.name: qsTr("Proxy password")
-                                placeholderText: dialog.proxyType === 2 ? qsTr("SOCKS 4 has no password")
-                                               : dialog.proxyType === 4 ? qsTr("Optional · empty uses the SSH agent and key files")
-                                               : qsTr("Optional")
-                            }
-                        }
-                        Hint {
-                            visible: text.length > 0
-                            text: dialog.proxyError
-                            color: Kirigami.Theme.negativeTextColor
-                        }
-                        Hint {
-                            text: qsTr("New SFTP connections go through this proxy, and the proxy looks up the server name. The server’s host key is still verified, so the proxy cannot read or change the session. The password is kept in the desktop’s password storage.")
-                        }
-                        Hint {
-                            visible: dialog.proxyType === 4
-                            text: qsTr("An SSH proxy is a jump host, as with ssh -J. You verify its own host key first, then the server’s. Without a proxy password it logs in with the SSH agent and key files from the SFTP page.")
-                        }
-                    }
+                    errorText: dialog.proxyError
                 }
                 DialogGroup {
                     page: "sftp"
@@ -814,9 +750,11 @@ EditorDialog {
                     page: "transfers"
                     visible: dialog.page === page
                     enabled: dialog.transfers.queueReady
-                    title: qsTr("Preallocation")
+                    title: qsTr("Downloads")
                     ColumnLayout {
                         width: parent.width
+                        Controls.CheckBox { id: verifyDownloads; text: qsTr("Verify downloads by reading the remote file again") }
+                        Hint { text: qsTr("Compares file contents before saving. This doubles download traffic for ordinary files. Edited and resumed downloads are always verified.") }
                         Controls.CheckBox { id: preallocate; text: qsTr("Preallocate space before downloading") }
                         Hint { text: qsTr("Reserves the file’s full size on disk when a download starts, which reduces fragmentation and fails early if the disk is too full. Filesystems without support skip this.") }
                     }
@@ -938,6 +876,15 @@ EditorDialog {
                             visible: dontSavePasswords.checked && dialog.preferences.savePasswords
                             color: Kirigami.Theme.neutralTextColor
                             text: qsTr("Applying this removes every saved server password from the password storage and switches those sites to “Ask for password”. The proxy password is still kept, because proxy connections need it.")
+                        }
+                        Controls.CheckBox {
+                            id: forgetProxies
+                            objectName: "forgetOldProxyPasswords"
+                            text: qsTr("Remove saved passwords for previous proxies")
+                        }
+                        Hint {
+                            visible: forgetProxies.checked
+                            text: qsTr("Applying keeps only the configured proxy’s password. With no proxy selected, all saved proxy passwords are removed.")
                         }
                     }
                 }
@@ -1320,44 +1267,9 @@ EditorDialog {
                         Controls.CheckBox { id: remoteHidden; text: qsTr("Show hidden remote files") }
                     }
                 }
-                DialogGroup {
-                    page: "debug"
+                DebugSettings {
+                    id: debugSettings
                     visible: dialog.page === page
-                    title: qsTr("Debugging settings")
-                    ColumnLayout {
-                        width: parent.width
-                        Controls.CheckBox {
-                            id: debugMenu
-                            text: qsTr("Show debug menu")
-                        }
-                        Hint { text: qsTr("Adds a Debug menu with the settings below and commands to copy or clear the message log and open the settings and transfer queue folders.") }
-                        RowLayout {
-                            Layout.topMargin: Kirigami.Units.largeSpacing
-                            Controls.Label { text: qsTr("Debug information in message log:") }
-                            Controls.ComboBox {
-                                id: debugLevel
-                                Accessible.name: qsTr("Debug information in message log")
-                                model: [qsTr("0 - None"), qsTr("1 - Warning"), qsTr("2 - Info"), qsTr("3 - Verbose"), qsTr("4 - Debug")]
-                            }
-                        }
-                        Hint {
-                            text: [qsTr("Shows nothing beyond the usual status and error messages."),
-                                   qsTr("Adds failed connection attempts, failed listings and transfers, and warnings from the SSH library."),
-                                   qsTr("Adds each step of connecting and the commands sent: listings, transfers, folders created, renamed and deleted, with how long they took."),
-                                   qsTr("Adds details such as the TCP addresses, resolved paths and transfer channels."),
-                                   qsTr("Adds the SSH and SFTP libraries' own messages. They are not tied to a tab, so each tab with a connection at this level shows them.")][debugLevel.currentIndex] ?? ""
-                        }
-                        Hint {
-                            text: qsTr("The higher the debug level, the more information will be displayed in the message log. Displaying debug information has a negative impact on performance.")
-                        }
-                        Hint { text: qsTr("If reporting bugs, please provide logs with \"Verbose\" logging level. Debug lines name servers and paths; review them before sharing.") }
-                        Controls.CheckBox {
-                            id: rawListing
-                            Layout.topMargin: Kirigami.Units.largeSpacing
-                            text: qsTr("Show raw directory listing")
-                        }
-                        Hint { text: qsTr("Logs each line of the server's own directory listing (ls -l style). Reading them takes one extra request per listing.") }
-                    }
                 }
                 DialogGroup {
                     page: "logging"

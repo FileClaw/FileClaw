@@ -2,11 +2,13 @@
 //!
 //! Each tab owns a [`Trace`]. The engine reports what it does through it at a level; the
 //! tab chooses how much it wants to see, and can change that while connected.
-//! [`Level::Debug`] also forwards the SSH and SFTP libraries' own log records. Those carry
-//! no connection, so they go to every tab with an open session at that level.
+//! [`Level::Debug`] also forwards the SSH and SFTP libraries' own log records. Only records emitted
+//! within a scoped operation can be attributed to a tab.
 
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Once};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -44,7 +46,7 @@ pub struct Trace {
     inner: Option<Arc<Inner>>,
 }
 
-static TRACES: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
+tokio::task_local! {static CURRENT: Trace;}
 static LIBRARY: Once = Once::new();
 
 impl Trace {
@@ -56,10 +58,6 @@ impl Trace {
             sessions: AtomicUsize::new(0),
             sink: Box::new(sink),
         });
-        if let Ok(mut traces) = TRACES.lock() {
-            traces.retain(|trace| trace.strong_count() > 0);
-            traces.push(Arc::downgrade(&inner));
-        }
         LIBRARY.call_once(|| {
             // Another logger may already be installed (tests); then library records are not shown.
             if log::set_logger(&LibraryLog).is_ok() {
@@ -69,6 +67,9 @@ impl Trace {
         Self { inner: Some(inner) }
     }
 
+    pub(crate) async fn scope<F: Future>(&self, future: F) -> F::Output {
+        CURRENT.scope(self.clone(), future).await
+    }
     /// 0 shows nothing, up to 4 for [`Level::Debug`].
     pub fn set_level(&self, level: u8) {
         if let Some(inner) = &self.inner {
@@ -164,26 +165,22 @@ impl log::Log for LibraryLog {
         } else {
             Level::Debug
         };
-        let Ok(traces) = TRACES.lock() else { return };
-        let mut text = None;
-        for inner in traces.iter().filter_map(Weak::upgrade) {
-            if inner.sessions.load(Ordering::Relaxed) == 0
-                || inner.level.load(Ordering::Relaxed) < level as u8
+        let _ = CURRENT.try_with(|trace| {
+            if trace
+                .inner
+                .as_ref()
+                .is_some_and(|inner| inner.sessions.load(Ordering::Relaxed) > 0)
             {
-                continue;
+                trace.log(level, level.label(), || {
+                    format!("{} · {}", record.target(), record.args())
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(400)
+                        .collect()
+                });
             }
-            let text = text.get_or_insert_with(|| {
-                let line: String = format!("{} · {}", record.target(), record.args())
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(400)
-                    .collect();
-                line
-            });
-            (inner.sink)(level, level.label(), text.clone());
-        }
+        });
     }
-
     fn flush(&self) {}
 }
 
@@ -247,15 +244,19 @@ mod tests {
                     .build(),
             );
         };
-        record(log::Level::Debug, "russh::client", "beginning re-key");
-        record(log::Level::Trace, "russh::cipher", "packet bytes");
-        record(
-            log::Level::Debug,
-            "russh::keys::agent::client",
-            "sign_request",
-        );
-        record(log::Level::Warn, "russh_sftp::client", "unexpected packet");
-        record(log::Level::Debug, "other_crate", "not ours");
+        let _other_session = closed.session();
+        record(log::Level::Debug, "russh::client", "unattributed");
+        CURRENT.sync_scope(open.clone(), || {
+            record(log::Level::Debug, "russh::client", "beginning re-key");
+            record(log::Level::Trace, "russh::cipher", "packet bytes");
+            record(
+                log::Level::Debug,
+                "russh::keys::agent::client",
+                "sign_request",
+            );
+            record(log::Level::Warn, "russh_sftp::client", "unexpected packet");
+            record(log::Level::Debug, "other_crate", "not ours");
+        });
         let lines = lines.lock().unwrap();
         assert_eq!(
             *lines,

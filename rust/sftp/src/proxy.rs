@@ -28,7 +28,8 @@ pub struct Proxy {
     host: String,
     port: u16,
     user: String,
-    password: String,
+    password: zeroize::Zeroizing<String>,
+    password_host: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 impl fmt::Debug for Proxy {
@@ -86,8 +87,23 @@ impl Proxy {
             } else {
                 user.to_owned()
             },
-            password: password.to_owned(),
+            password: zeroize::Zeroizing::new(password.to_owned()),
+            password_host: Default::default(),
         })
+    }
+
+    /// Bind an SSH password to its first verified host key, including across retries.
+    pub fn bind_password(&self, fingerprint: &str) -> Result<()> {
+        ensure!(
+            !fingerprint.is_empty()
+                && self.password_host.get_or_init(|| fingerprint.to_owned()) == fingerprint,
+            "The SSH proxy key changed. Re-enter the proxy password in Settings."
+        );
+        Ok(())
+    }
+
+    pub fn password_host(&self) -> Option<&str> {
+        self.password_host.get().map(String::as_str)
     }
 
     pub fn kind(&self) -> ProxyKind {
@@ -115,18 +131,55 @@ impl Proxy {
         authority(&self.host, self.port)
     }
 
+    fn requires_tls(&self) -> bool {
+        matches!(self.kind, ProxyKind::Http | ProxyKind::Socks5)
+            && !self.user.is_empty()
+            && !self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+
+    async fn secure_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: S,
+    ) -> Result<tokio_rustls::client::TlsStream<S>> {
+        use tokio_rustls::{
+            TlsConnector,
+            rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+        };
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[expect(
+            deprecated,
+            reason = "Share the existing russh ring backend for conventional TLS"
+        )]
+        let config = ClientConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::ring::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = ServerName::try_from(self.host.clone()).context("Invalid TLS proxy host")?;
+        TlsConnector::from(std::sync::Arc::new(config))
+            .connect(name, stream)
+            .await
+            .context("Proxy TLS verification failed. Authenticated remote proxies require TLS")
+    }
+
     /// Connects to the proxy and asks it for a tunnel to `host:port`. Not for SSH proxies,
     /// which `DialOptions` dials with host-key verification.
-    pub async fn connect(&self, host: &str, port: u16) -> Result<tokio::net::TcpStream> {
-        let mut stream = tokio::net::TcpStream::connect((self.host.as_str(), self.port))
+    pub async fn connect(&self, host: &str, port: u16) -> Result<Box<dyn crate::browser::Tunnel>> {
+        let stream = tokio::net::TcpStream::connect((self.host.as_str(), self.port))
             .await
             .with_context(|| format!("Could not reach the proxy at {}", self.address()))?;
+        let mut stream: Box<dyn crate::browser::Tunnel> = if self.requires_tls() {
+            Box::new(self.secure_stream(stream).await?)
+        } else {
+            Box::new(stream)
+        };
         self.open_tunnel(&mut stream, host, port).await?;
         Ok(stream)
     }
 
     /// Runs the handshake on a stream that is already connected to the proxy.
-    pub async fn open_tunnel<S>(&self, stream: &mut S, host: &str, port: u16) -> Result<()>
+    async fn open_tunnel<S>(&self, stream: &mut S, host: &str, port: u16) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -143,10 +196,14 @@ impl Proxy {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let target = authority(host, port);
-        let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
+        let mut request =
+            zeroize::Zeroizing::new(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"));
         if !self.user.is_empty() {
-            let credentials = base64(format!("{}:{}", self.user, self.password).as_bytes());
-            request.push_str(&format!("Proxy-Authorization: Basic {credentials}\r\n"));
+            let plain = zeroize::Zeroizing::new(format!("{}:{}", self.user, self.password()));
+            let credentials = zeroize::Zeroizing::new(base64(plain.as_bytes()));
+            request.push_str("Proxy-Authorization: Basic ");
+            request.push_str(&credentials);
+            request.push_str("\r\n");
         }
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
@@ -258,7 +315,10 @@ impl Proxy {
         match choice[1] {
             0 => {}
             2 if authenticate => {
-                let mut login = vec![1, self.user.len() as u8];
+                let mut login = zeroize::Zeroizing::new(Vec::with_capacity(
+                    3 + self.user.len() + self.password.len(),
+                ));
+                login.extend([1, self.user.len() as u8]);
                 login.extend_from_slice(self.user.as_bytes());
                 login.push(self.password.len() as u8);
                 login.extend_from_slice(self.password.as_bytes());
@@ -372,8 +432,39 @@ mod tests {
     use super::*;
     use tokio::io::duplex;
 
+    #[test]
+    fn proxy_password_stays_bound_to_the_verified_key() {
+        let proxy = proxy(ProxyKind::Ssh, "alice", "secret");
+        let retry = proxy.clone();
+        let _: &zeroize::Zeroizing<String> = &proxy.password;
+        proxy.bind_password("first").unwrap();
+        assert!(retry.bind_password("other").is_err());
+        retry.bind_password("first").unwrap();
+    }
+
     fn proxy(kind: ProxyKind, user: &str, password: &str) -> Proxy {
         Proxy::new(kind, "proxy.example", 1080, user, password).unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_credentials_require_tls_before_proxy_authentication() {
+        for kind in [ProxyKind::Http, ProxyKind::Socks5] {
+            let proxy = proxy(kind, "alice", "secret");
+            assert!(proxy.requires_tls());
+            let (client, mut server) = duplex(8192);
+            let (result, first) = tokio::join!(proxy.secure_stream(client), async move {
+                let first = server.read_u8().await.unwrap();
+                server.shutdown().await.unwrap();
+                first
+            });
+            assert_eq!(first, 22); // TLS handshake record
+            assert!(result.is_err());
+            assert!(
+                !Proxy::new(kind, "127.0.0.1", 1080, "alice", "secret")
+                    .unwrap()
+                    .requires_tls()
+            );
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as Controls
 import QtTest
+import FileClaw.Bridge
 import "../qml"
 import "../qml/DateFormat.js" as DateFormat
 Item {
@@ -16,7 +17,7 @@ Item {
         property bool restoreSite: true; property bool autoConnect: false
         property bool startupSiteManager: false; property int paneLayout: 0; property int logPosition: 0
         property bool swapPanes: false; property bool trayIcon: false; property bool preventSleep: true
-        property int alreadyConnected: 0; property bool dragDisabled: false; property bool momentarySpeed: false; property bool compactRows: false
+        property int alreadyConnected: 0; property bool dragDisabled: false; property bool verifyDownloads: false; property bool momentarySpeed: false; property bool compactRows: false
         property int folderActivation: 0; property int folderSort: 0; property int nameSort: 0
         property bool ownerNames: true; property bool keepLinkPaths: false
         property int sizeFormat: 0; property bool thousandsSeparator: true; property int sizeDecimals: 1
@@ -28,6 +29,7 @@ Item {
         property int dateMode: 0; property string dateCustom: "%Y-%m-%d"; property int timeMode: 0; property string timeCustom: "%H:%M"
         property int proxyType: 3; property string proxyHost: "proxy.example.org"; property int proxyPort: 1080
         property string proxyUser: "alice"
+        property string proxyFingerprint: ""
         function sync() {}
     }
     QtObject {
@@ -44,6 +46,7 @@ Item {
     QtObject { id: keys; function inspect_key_file(f) { return {}; } function agent_available() { return true; } }
     DesktopPreferences {
         id: dialog
+        rules: ConnectionBrowser {}
         parent: Controls.Overlay.overlay
         preferences: prefs; transfers: queue; keyBrowser: keys; hostKeys: null; diagnosticsAvailable: false
         proxyPassword: "secret"
@@ -53,6 +56,7 @@ Item {
             function checkAssociations(text) { return text.includes("broken") ? "Line 1 needs an extension followed by a command." : ""; }
         }
     }
+    SignalSpy { id: proxyCleanup; target: dialog; signalName: "forgetOldProxies" }
     SignalSpy { id: edited; target: dialog; signalName: "proxyPasswordEdited" }
     TestCase {
         name: "ProxyPreferences"; when: windowShown
@@ -76,6 +80,25 @@ Item {
             const ok = dialog.footer.standardButton(Controls.DialogButtonBox.Ok);
             const apply = dialog.footer.standardButton(Controls.DialogButtonBox.Apply);
             verify(ok.enabled);
+
+            host.text = "other.example.org";
+            compare(password.text, "");
+            host.text = "proxy.example.org";
+            compare(password.text, "secret");
+            user.text = "different";
+            compare(password.text, "");
+            user.text = "alice";
+            compare(password.text, "secret");
+
+            const port = findNamed(dialog.contentItem, "Proxy port");
+            port.value = 1081;
+            compare(password.text, "");
+            port.value = 1080;
+            compare(password.text, "secret");
+            findText(dialog.contentItem, "HTTP/1.1 using CONNECT method").checked = true;
+            compare(password.text, "");
+            findText(dialog.contentItem, "SOCKS 5").checked = true;
+            compare(password.text, "secret");
 
             // Invalid settings cannot be saved.
             host.text = "  ";
@@ -167,11 +190,13 @@ Item {
             findText(dialog.contentItem, "Disable drag and drop of files and folders").checked = true;
             verify(!findText(dialog.contentItem, "Compact file list rows").checked);
             findText(dialog.contentItem, "Compact file list rows").checked = true;
+            findText(dialog.contentItem, "Verify downloads by reading the remote file again").checked = true;
             findText(dialog.contentItem, "Display momentary transfer speed instead of average speed").checked = true;
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare([prefs.paneLayout, prefs.logPosition, prefs.alreadyConnected], [3, 2, 1]);
             verify(prefs.swapPanes && prefs.dragDisabled && prefs.momentarySpeed && prefs.preventSleep && !prefs.trayIcon);
             verify(prefs.compactRows);
+            verify(prefs.verifyDownloads);
             // The View menu's toggles are untouched by applying this page.
             verify(prefs.showToolbar && prefs.showQuick && prefs.showLog && prefs.showQueue);
 
@@ -388,6 +413,8 @@ Item {
             const dont = findText(dialog.contentItem, "Do not save passwords");
             verify(findText(dialog.contentItem, "Save passwords in the desktop’s password storage").checked);
             dont.checked = true;
+            proxyCleanup.clear();
+            findChild(dialog.contentItem, "forgetOldProxyPasswords").checked = true;
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare([prefs.folderSort, prefs.nameSort, prefs.folderActivation], [1, 2, 2]);
             verify(prefs.keepLinkPaths);
@@ -396,6 +423,7 @@ Item {
             // Applying again does not remove anything twice.
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare(forgets.length, 1);
+            compare(proxyCleanup.count, 1);
             dialog.forgetPasswords.disconnect(record);
             prefs.savePasswords = true;
             dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
@@ -403,6 +431,7 @@ Item {
         }
 
         function test_pageSearch() {
+            failOnWarning(/Binding loop detected.*matchingPages/);
             dialog.showPage("connection");
             tryCompare(dialog, "opened", true);
             const search = findNamed(dialog.contentItem, "Search settings");
@@ -421,16 +450,16 @@ Item {
             // So do the settings on a page, without regard to case, accents or word order.
             search.text = "seconds TIMEOUT";
             compare(dialog.matchingPages, ["connection"]);
-            compare(dialog.page, "connection");
+            tryCompare(dialog, "page", "connection");
             search.text = "sócks";
             verify(dialog.matchingPages.includes("proxy"));
-            compare(dialog.page, "proxy");
+            tryCompare(dialog, "page", "proxy");
             compare(shown(), ["connection", "proxy"]);
 
             // The desktop's text editor is found by name, though the dialog opened elsewhere.
             search.text = "MOUSEPAD";
             compare(dialog.matchingPages, ["editing"]);
-            compare(dialog.page, "editing");
+            tryCompare(dialog, "page", "editing");
 
             // What the user typed into a field is not searched.
             search.text = "example.org";
@@ -462,11 +491,13 @@ Item {
             const replacement = findNamed(dialog.contentItem, "Replacement character");
             const enable = findNamed(dialog.contentItem, "Download limit in KiB/s");
             compare(download.from, 0);
+            compare(download.to, 10);
+            compare(dialog.actionKeys.join(","), "ask,replace,newer,size,size_or_newer,rename,skip");
             verify(!enable.enabled);
             compare(replacement.text, "_");
 
             // A replacement that would itself be replaced cannot be saved.
-            for (const bad of [":", "/", "", "ab"]) {
+            for (const bad of [":", "/", "", "ab", "\u0085"]) {
                 replacement.text = bad;
                 verify(!ok.enabled, bad);
             }

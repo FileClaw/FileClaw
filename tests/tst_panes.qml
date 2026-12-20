@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls as Controls
 import QtTest
+import FileClaw.Bridge
 import QtQuick.Layouts
 import "../qml"
 
@@ -8,10 +9,14 @@ Item {
     width: 900
     height: 840
 
+    ConnectionBrowser { id: rules }
     QtObject {
         id: backend
+        function conflict_keys() { return rules.conflict_keys(); }
         property bool busy: false
         property bool queueReady: true
+        property var progressRows: null
+        property bool queueSaving: false
         property bool processing: false
         property var requeued: []
         function requeue_transfers(ids) { requeued = ids; }
@@ -451,19 +456,21 @@ Item {
             const names = () => sorter.orderedEntries().map(row => row.name);
             sorter.sortKey = 0;
             sorter.ascending = true;
-            compare(names(), ["Archive", "docs", "file10", "file2", "File2"]);
+            const lexical = ["file10", "file2", "File2"].sort((a,b) => a.localeCompare(b));
+            const natural = ["file2", "File2"].sort((a,b) => a.localeCompare(b)).concat("file10");
+            compare(names(), ["Archive", "docs"].concat(lexical));
             sorter.nameSort = 1; // Case sensitive: uppercase first, by code point.
             compare(names(), ["Archive", "docs", "File2", "file10", "file2"]);
             sorter.nameSort = 2; // Natural: 2 before 10.
-            compare(names(), ["Archive", "docs", "file2", "File2", "file10"]);
+            compare(names(), ["Archive", "docs"].concat(natural));
             // Prioritize flips folders to the bottom when descending; keep-on-top does not.
             sorter.ascending = false;
-            compare(names(), ["file10", "File2", "file2", "docs", "Archive"]);
+            compare(names(), natural.slice().reverse().concat(["docs", "Archive"]));
             sorter.folderSort = 1;
-            compare(names(), ["docs", "Archive", "file10", "File2", "file2"]);
+            compare(names(), ["docs", "Archive"].concat(natural.slice().reverse()));
             sorter.folderSort = 2; // Inline: folders sorted among files.
             sorter.ascending = true;
-            compare(names(), ["Archive", "docs", "file2", "File2", "file10"]);
+            compare(names(), ["Archive", "docs"].concat(natural));
             // Sizes follow the chosen format.
             sorter.sizeFormat = { mode: 1, thousandsSeparator: true, decimals: 1 };
             compare(sorter.displayText(sorter.rows[1], 1), "2" + Qt.locale().decimalPoint + "0 KiB");
@@ -868,6 +875,40 @@ Item {
             tabs.currentIndex = 0;
             backend.transferRows = original;
         }
+        function test_queueAnchorFollowsJob() {
+            const list = findChild(queue, "transferList");
+            const original = backend.transferRows, sort = queue.sortColumn, asc = queue.ascending;
+            try {
+                queue.sortColumn = -1;
+                backend.transferRows = ["3", "1", "2"].map(id => Object.assign({}, original[0], {id, total:id}));
+                list.select(0, Qt.NoModifier);
+                queue.ascending = true;
+                queue.sortColumn = 3;
+                list.select(1, Qt.ShiftModifier);
+                compare(list.selectedIds, ["2", "3"]);
+                backend.transferRows = backend.transferRows.slice(1);
+                list.select(1, Qt.ShiftModifier);
+                compare(list.selectedIds, ["2"]);
+            } finally {
+                list.select(-1, Qt.NoModifier);
+                queue.sortColumn = sort;
+                queue.ascending = asc;
+                backend.transferRows = original;
+            }
+        }
+        function test_scanCountsPreserveSortedQueue() {
+            const previous = queue.sortColumn;
+            queue.sortColumn = 5;
+            const list = findChild(queue, "transferList");
+            const progress = count => ({first: Object.assign({}, backend.transferRows[0], {phase:"Scanning folder", status:"Scanning folder · " + count})});
+            backend.progressRows = progress(1);
+            const first = list.visibleJobs;
+            backend.progressRows = progress(900);
+            verify(list.visibleJobs === first);
+            compare(queue.current(first[0]).status, "Scanning folder · 900");
+            backend.progressRows = null;
+            queue.sortColumn = previous;
+        }
         function test_queueSpeedAndDelete() {
             const original = backend.transferRows;
             const row = (id, direction, speed, canRemove, canCancel) => Object.assign({}, original[0],
@@ -901,7 +942,51 @@ Item {
                     + Qt.locale().groupSeparator + "112 bytes");
             backend.transferRows = original;
         }
+        function conflictRow(id) {
+            return Object.assign({}, backend.transferRows[0], {
+                id, category: "failed", canResolve: true, canReplace: true,
+                source: "/local/" + id, destination: "/remote/" + id,
+                sourceSize: "", sourceModified: "", targetSize: "", targetModified: ""
+            });
+        }
+        function test_serialConflictPrompts() {
+            const original = backend.transferRows;
+            const dialog = findChild(queue, "conflictDialog");
+            backend.transferRows = ["a","b","c","d"].map(conflictRow);
+            const notify = id => backend.transferConflict(id, "/remote/"+id, true, true, "/local/"+id, []);
+            notify("a");
+            tryCompare(dialog, "opened", true);
+            dialog.action = "rename";
+            queue.canPrompt = false;
+            notify("b");
+            notify("b");
+            notify("c");
+            notify("d");
+            compare(dialog.jobId, "a");
+            compare(dialog.action, "rename");
+            backend.queueSaving = true;
+            dialog.footer.accepted();
+            tryCompare(dialog, "visible", false);
+            queue.canPrompt = true;
+            // A batch decision resolved b and another operation removed c.
+            backend.transferRows = backend.transferRows.filter(row => row.id === "d");
+            backend.queueSaving = false;
+            tryCompare(dialog, "opened", true);
+            compare(dialog.jobId, "d");
+            compare(queue.pendingConflicts.length, 0);
+            dialog.close();
+            tryCompare(dialog, "visible", false);
+            backend.transferRows = original;
+            findChild(queue, "queueTabs").currentIndex = 0;
+        }
         function test_conflictPrompt() {
+            const original = backend.transferRows;
+            backend.transferRows = [
+                Object.assign(conflictRow("job"), {source: "/mnt/file.vbk", destination: "/home/me/file.vbk",
+                    direction: "Download", sourceSize: "132304031744", sourceModified: "1764579255",
+                    targetSize: "7743995904", targetModified: "1765925726"}),
+                Object.assign(conflictRow("up"), {canReplace: false})
+            ];
             const dialog = findChild(queue, "conflictDialog");
             backend.transferConflict("job", "/home/me/file.vbk", false, true, "/mnt/file.vbk",
                                      ["132304031744", "1764579255", "7743995904", "1765925726"]);
@@ -944,6 +1029,7 @@ Item {
             box("Apply to current queue only").checked = true;
             dialog.footer.accepted();
             compare(backend.resolved, ["always", "up", "skip", "", true, false]);
+            backend.transferRows = original;
             tryCompare(dialog, "visible", false);
             findChild(queue, "queueTabs").currentIndex = 0;
         }

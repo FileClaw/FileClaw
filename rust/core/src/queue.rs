@@ -88,14 +88,37 @@ pub fn next_job<'a>(
     limits: Limits,
     active: &[(&TransferPaths, &SiteIdentity)],
 ) -> Option<&'a Job> {
-    if active.len() >= limits.transfers as usize
-        || site_limit.is_some_and(|limit| {
-            active
-                .iter()
-                .filter(|(_, active_site)| *active_site == site)
-                .count()
-                >= limit as usize
-        })
+    next_eligible(
+        jobs,
+        site,
+        site_limit,
+        limits,
+        active,
+        &HashSet::new(),
+        None,
+    )
+}
+
+/// With an explicit edit selection the caller has confirmed that all ordinary
+/// workers are paused. They reserve their paths and IDs, but consume no bandwidth.
+pub fn next_eligible<'a>(
+    jobs: &'a [Job],
+    site: &SiteIdentity,
+    site_limit: Option<i32>,
+    limits: Limits,
+    active: &[(&TransferPaths, &SiteIdentity)],
+    active_ids: &HashSet<Uuid>,
+    only: Option<&HashSet<Uuid>>,
+) -> Option<&'a Job> {
+    if only.is_none()
+        && (active.len() >= limits.transfers as usize
+            || site_limit.is_some_and(|limit| {
+                active
+                    .iter()
+                    .filter(|(_, active_site)| *active_site == site)
+                    .count()
+                    >= limit as usize
+            }))
     {
         return None;
     }
@@ -105,13 +128,18 @@ pub fn next_job<'a>(
         .count();
     let downloading = active.len() - uploading;
     let matching = jobs.iter().filter(|job| {
-        if &job.site != site || !matches!(job.state, State::Waiting) {
+        if &job.site != site
+            || !matches!(job.state, State::Waiting)
+            || active_ids.contains(&job.id)
+            || only.is_some_and(|ids| !ids.contains(&job.id))
+        {
             return false;
         }
-        let can_dispatch = match job.paths {
-            TransferPaths::Upload { .. } => Limits::allows(limits.uploads, uploading),
-            TransferPaths::Download { .. } => Limits::allows(limits.downloads, downloading),
-        };
+        let can_dispatch = only.is_some()
+            || match job.paths {
+                TransferPaths::Upload { .. } => Limits::allows(limits.uploads, uploading),
+                TransferPaths::Download { .. } => Limits::allows(limits.downloads, downloading),
+            };
         can_dispatch
             && active.iter().all(|(paths, active_site)| {
                 !destinations_overlap(&job.paths, &job.site, paths, active_site)
@@ -164,6 +192,7 @@ impl Job {
         }
         self.state = State::Waiting;
         self.resume = None;
+        self.conflict.action = self.conflict.retry_action;
         self.policy = DestinationPolicy::KeepExisting;
         Ok(())
     }
@@ -176,6 +205,7 @@ impl Job {
             anyhow::bail!("This transfer has no verified checkpoint");
         };
         self.resume = Some(checkpoint.clone());
+        self.conflict.action = ConflictAction::Ask;
         self.state = State::Waiting;
         self.policy = DestinationPolicy::KeepExisting;
         Ok(())
@@ -325,6 +355,67 @@ mod tests {
         jobs[1].state = State::Cancelled;
         remove_inactive(&mut jobs, &ids);
         assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn paused_workers_reserve_destinations_but_allow_an_explicit_edit() {
+        let site = test_site("host", "a");
+        let jobs = [
+            queued(&site, download("/locked"), true),
+            queued(&site, download("/other"), true),
+            queued(&site, download("/edit"), false),
+        ];
+        let ids = HashSet::from([jobs[0].id, jobs[2].id]);
+        let paused = download("/locked");
+        let active = [(&paused, &site)];
+        let next = next_eligible(
+            &jobs,
+            &site,
+            Some(1),
+            Limits::default(),
+            &active,
+            &HashSet::new(),
+            Some(&ids),
+        );
+        assert_eq!(next.unwrap().id, jobs[2].id);
+        assert!(next_job(&jobs, &site, Some(1), Limits::default(), &active).is_none());
+    }
+
+    #[test]
+    fn renamed_attempt_is_ineligible_until_previous_worker_retires() {
+        let site = test_site("host", "a");
+        let jobs = [
+            queued(&site, download("/new"), true),
+            queued(&site, download("/other"), false),
+        ];
+        let active = download("/old");
+        let next = next_eligible(
+            &jobs,
+            &site,
+            None,
+            Limits {
+                transfers: 3,
+                downloads: 0,
+                ..Default::default()
+            },
+            &[(&active, &site)],
+            &HashSet::from([jobs[0].id]),
+            None,
+        );
+        assert_eq!(next.unwrap().id, jobs[1].id);
+    }
+
+    #[test]
+    fn retry_forgets_previous_overwrite() {
+        let mut job = queued(&test_site("host", "a"), download("/file"), false);
+        job.state = State::Failed("offline".into());
+        job.conflict.action = ConflictAction::Overwrite;
+        job.retry().unwrap();
+        assert_eq!(job.conflict.action, ConflictAction::Ask);
+        job.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::OverwriteIfNewer);
+        job.state = State::Failed("offline".into());
+        job.retry().unwrap();
+        assert_eq!(job.conflict.action, ConflictAction::OverwriteIfNewer);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  workflow_call:
   push:
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -33,7 +35,7 @@ jobs:
           # under several locales, so allow them and generate those.
           sed -i '/^NoExtract/d' /etc/pacman.conf
           pacman -Syu --noconfirm --needed \
-            cargo-audit gcc git kio kirigami kservice pkgconf \
+            python python-yaml cargo-audit gcc git kio kirigami kservice pkgconf \
             qt6-base qt6-declarative rust shellcheck ttf-dejavu
           pacman -S --noconfirm glibc
           printf '%s UTF-8\n' en_US.UTF-8 da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 >/etc/locale.gen
@@ -70,6 +72,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           shellcheck tools/*.sh
+          python3 tests/test_release.py
 
       - name: Check dependencies for security advisories
         run: cargo audit
@@ -94,6 +97,7 @@ jobs:
           XDG_CONFIG_HOME="$(mktemp -d)"
           export XDG_CONFIG_HOME
           target/debug/qml_tests -input tests
+          LC_ALL=C.UTF-8 target/debug/qml_tests -input tests
 
       # The Rust file-list sorter must order rows exactly as the previous QML
       # sorter did, whatever the locale.
@@ -105,3 +109,32 @@ jobs:
           for locale in da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 C.UTF-8; do
             LC_ALL=$locale target/debug/qml_tests -input tests/tst_filelist_sort.qml
           done
+
+  integration:
+    name: OpenSSH and proxy integration
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    timeout-minutes: 60
+    env:
+      QMAKE: /usr/bin/qmake6
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - name: Install test dependencies
+        run: |
+          pacman -Syu --noconfirm --needed gcc git kio kirigami kservice pkgconf qt6-base qt6-declarative rust ttf-dejavu openssh python python-dbus python-gobject dbus gnome-keyring
+          useradd -m fixture
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run as a regular user with disposable keys
+        run: |
+          cp -r . /home/fixture/project
+          chown -R fixture:fixture /home/fixture/project
+          cd /home/fixture/project
+          runuser -u fixture -- bash tools/integration.sh
+
+      - name: Test desktop services on a private session bus
+        run: |
+          cd /home/fixture/project
+          runuser -u fixture -- bash tools/desktop-tests.sh

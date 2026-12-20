@@ -73,6 +73,17 @@ impl LocalDirectory {
         &self.real
     }
 
+    /// Path-based consumers must still see the directory held by our descriptor.
+    pub fn checked_real_path(&self) -> Result<&Path> {
+        let opened = fs::fstat(&self.fd)?;
+        let current = fs::stat(&self.real).context("Checking the local directory")?;
+        anyhow::ensure!(
+            (opened.st_dev, opened.st_ino) == (current.st_dev, current.st_ino),
+            "The local directory moved. Reopen it before continuing"
+        );
+        Ok(&self.real)
+    }
+
     pub(crate) fn open_strict(path: &Path) -> Result<Self> {
         anyhow::ensure!(
             path.is_absolute(),
@@ -165,16 +176,18 @@ impl LocalDirectory {
                         FileType::from_raw_mode(stat.st_mode) == FileType::Directory
                     });
             }
-            if entry.kind == EntryKind::Directory || entry.details.link_to_directory {
-                entry.details.items = self.count_items(&entry.name, show_hidden);
-            }
         }
         Ok(entries)
     }
 
     /// The number of entries in the folder `name`, or a link to one, as a listing with
     /// `show_hidden` would show them. None if it cannot be read.
-    fn count_items(&self, name: &std::ffi::OsStr, show_hidden: bool) -> Option<u64> {
+    pub fn count_items(
+        &self,
+        name: &std::ffi::OsStr,
+        show_hidden: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<u64> {
         let fd = fs::openat(
             &self.fd,
             name,
@@ -184,8 +197,12 @@ impl LocalDirectory {
         .ok()?;
         let mut count = 0;
         for entry in Dir::read_from(&fd).ok()? {
-            let bytes = entry.ok()?.file_name().to_bytes().to_vec();
-            if is_basename(&bytes) && (show_hidden || !bytes.starts_with(b".")) {
+            if cancelled() {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let bytes = entry.file_name().to_bytes();
+            if is_basename(bytes) && (show_hidden || !bytes.starts_with(b".")) {
                 count += 1;
             }
         }
@@ -193,6 +210,13 @@ impl LocalDirectory {
     }
 
     pub fn entries(&self, show_hidden: bool) -> Result<Vec<Entry<OsString>>> {
+        self.entries_checked(show_hidden, Ok)
+    }
+    pub(crate) fn entries_checked<T>(
+        &self,
+        show_hidden: bool,
+        mut project: impl FnMut(Entry<OsString>) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let mut entries = Vec::new();
         for entry in Dir::read_from(&self.fd).context("Reading the local directory")? {
             let entry = entry.context("Reading the local directory entry")?;
@@ -216,7 +240,7 @@ impl LocalDirectory {
                 FileType::Symlink => EntryKind::Link,
                 _ => EntryKind::Other,
             };
-            entries.push(Entry {
+            entries.push(project(Entry {
                 details: crate::files::FileDetails {
                     modified: Some(stat.st_mtime),
                     ..Default::default()
@@ -224,7 +248,7 @@ impl LocalDirectory {
                 name: OsString::from_vec(bytes.to_vec()),
                 kind,
                 size: (kind == EntryKind::File).then_some(stat.st_size as u64),
-            });
+            })?);
         }
         Ok(entries)
     }
@@ -294,6 +318,19 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn rejects_reused_directory_path() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("original");
+        create_dir(&path)?;
+        let opened = LocalDirectory::open(&path)?;
+        opened.checked_real_path()?;
+        std::fs::rename(&path, root.path().join("moved"))?;
+        create_dir(&path)?;
+        assert!(opened.checked_real_path().is_err());
+        Ok(())
+    }
 
     #[test]
     fn manages_native_names_without_overwriting_other_entries() {
@@ -413,10 +450,10 @@ mod tests {
                 .panel_entries(show_hidden)?
                 .into_iter()
                 .map(|entry| {
-                    (
-                        entry.name.to_string_lossy().into_owned(),
-                        entry.details.items,
-                    )
+                    (entry.name.to_string_lossy().into_owned(), {
+                        assert!(entry.details.items.is_none());
+                        directory.count_items(&entry.name, show_hidden, || false)
+                    })
                 })
                 .collect();
             found.sort();
@@ -430,6 +467,10 @@ mod tests {
                 ("link".to_owned(), Some(count)),
             ]
         };
+        assert_eq!(
+            directory.count_items("folder".as_ref(), false, || true),
+            None
+        );
         assert_eq!(items(false)?, expected(2));
         assert_eq!(items(true)?, expected(3));
         Ok(())

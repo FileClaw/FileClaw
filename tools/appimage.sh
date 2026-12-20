@@ -12,7 +12,10 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out=$repo/build/appimage
-image=docker.io/library/ubuntu:26.04
+image=docker.io/library/ubuntu:26.04@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c
+rust_version=1.100.1
+snapshot=20261215T000000Z
+export SOURCE_DATE_EPOCH=1797292800
 
 # linuxdeploy and its Qt plugin, pinned to a release and checked.
 linuxdeploy_url=https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
@@ -22,8 +25,22 @@ qt_plugin_sha256=15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c9272
 
 install_deps() {
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y --no-install-recommends \
+    # Bootstrap TLS from the signed base release. Restrict all subsequent
+    # package resolution to the same dated Ubuntu archive, including security.
+    local sources
+    sources=$(mktemp --suffix=.list)
+    chmod 644 "$sources"
+    local apt=(apt-get -o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=- -o APT::Update::Error-Mode=any)
+    echo "deb http://archive.ubuntu.com/ubuntu resolute main" >"$sources"
+    "${apt[@]}" update
+    "${apt[@]}" install -y --no-install-recommends ca-certificates
+    local suite
+    : >"$sources"
+    for suite in resolute resolute-updates resolute-security; do
+        echo "deb https://snapshot.ubuntu.com/ubuntu/$snapshot/ $suite main restricted universe multiverse" >>"$sources"
+    done
+    "${apt[@]}" update
+    "${apt[@]}" install -y --no-install-recommends \
         build-essential ca-certificates curl file git pkgconf rustup \
         qmake6 qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools \
         libkf6coreaddons-dev libkf6kio-dev libkf6service-dev \
@@ -34,8 +51,9 @@ install_deps() {
         qml6-module-qtquick-window qml6-module-qt-labs-folderlistmodel \
         qml6-module-org-kde-kirigami qml6-module-org-kde-desktop \
         plasma-integration kde-style-breeze
-    rustup toolchain install stable --profile minimal
-    rustup default stable
+    rm -f "$sources"
+    rustup toolchain install "$rust_version" --profile minimal
+    rustup default "$rust_version"
 }
 
 # Downloads `url` to `file` unless it is there, and checks it.
@@ -62,6 +80,15 @@ package() {
     qt_qml=$("$QMAKE" -query QT_INSTALL_QML)
     qt_plugins=$("$QMAKE" -query QT_INSTALL_PLUGINS)
 
+    mkdir -p "$out"
+    {
+        echo "$image"
+        echo "Ubuntu snapshot $snapshot"
+        echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+        sha256sum Cargo.lock
+        rustc -Vv
+        dpkg-query -W
+    } >"$out/build-info.txt"
     cargo build --locked --release --bin fileclaw
 
     appdir=$out/AppDir
@@ -108,6 +135,7 @@ package() {
     export LINUXDEPLOY_OUTPUT_VERSION=$version
     export OUTPUT=$out/FileClaw-$version-x86_64.AppImage
     export PATH=$tools:$PATH
+    cd "$out"
     rm -f "$OUTPUT"
     "$tools/linuxdeploy-x86_64.AppImage" --appdir "$appdir" \
         --deploy-deps-only "$appdir/usr/qml/org/kde" \
@@ -134,10 +162,20 @@ in_container() {
         exit 1
     fi
     mkdir -p "$out"
-    # Root in the container makes root-owned files here, so hand them back.
-    "$engine" run --rm -v "$repo:/src" -w /src "$image" bash -c \
-        "trap 'chown -R $(id -u):$(id -g) /src/build/appimage' EXIT
-         tools/appimage.sh deps && tools/appimage.sh package"
+    # Only the output directory is writable. Build as the caller after installing packages.
+    # shellcheck disable=SC2016
+    "$engine" run --rm -v "$repo:/input:ro" -v "$out:/src/build/appimage:rw" \
+        -e "BUILD_UID=$(id -u)" -e "BUILD_GID=$(id -g)" -w /src "$image" bash -ec '
+        export RUSTUP_HOME=/opt/fileclaw-rust
+        /input/tools/appimage.sh deps
+        chmod -R a+rX "$RUSTUP_HOME"
+        export HOME=/tmp/builder
+        mkdir "$HOME"
+        # cxx-qt creates .qmlls.ini alongside Cargo.toml. Give it a disposable source tree.
+        cp -r /input/{Cargo.toml,Cargo.lock,LICENSE,README.md,rust,qml,data,tools} /src/
+        chown "$BUILD_UID:$BUILD_GID" "$HOME" /src /src/rust/bridge /src/rust/qml-tests
+        exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --clear-groups tools/appimage.sh package'
+
 }
 
 case ${1:-container} in

@@ -50,7 +50,7 @@ Item {
 
         function test_filtersByName() {
             compare(files.filtered, false);
-            compare(names(), ["..", "Archive", "reports", "notes.txt", "notes.txt.bak", "Report.pdf"]);
+            compare(names(), ["..", "Archive", "reports"].concat(["notes.txt", "notes.txt.bak", "Report.pdf"].sort((a,b) => a.localeCompare(b))));
 
             // Plain text matches anywhere in the name, in any case; ".." stays.
             files.openSearch();

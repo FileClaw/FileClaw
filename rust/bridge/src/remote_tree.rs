@@ -7,6 +7,7 @@ use fileclaw_sftp::browser::RemotePath;
 pub struct RemoteTree {
     root: Option<RemotePath>,
     children: BTreeMap<RemotePath, Vec<RemotePath>>,
+    loaded: BTreeSet<RemotePath>,
     expanded: BTreeSet<RemotePath>,
     pending: BTreeMap<RemotePath, u64>,
     next_fetch: u64,
@@ -18,6 +19,7 @@ impl RemoteTree {
     pub fn clear(&mut self) {
         self.root = None;
         self.children.clear();
+        self.loaded.clear();
         self.expanded.clear();
         self.pending.clear();
         self.visible.clear();
@@ -65,7 +67,7 @@ impl RemoteTree {
             return None;
         }
         self.expanded.insert(path.clone());
-        if self.children.contains_key(path) || self.pending.contains_key(path) {
+        if self.loaded.contains(path) || self.pending.contains_key(path) {
             return None;
         }
         self.next_fetch += 1;
@@ -102,12 +104,15 @@ impl RemoteTree {
             {
                 self.children
                     .retain(|candidate, _| !in_subtree(candidate, removed));
+                self.loaded
+                    .retain(|candidate| !in_subtree(candidate, removed));
                 self.expanded
                     .retain(|candidate| !in_subtree(candidate, removed));
                 self.pending
                     .retain(|candidate, _| !in_subtree(candidate, removed));
             }
         }
+        self.loaded.insert(path.clone());
         self.children.insert(path.clone(), children);
     }
 
@@ -171,6 +176,16 @@ fn in_subtree(path: &RemotePath, root: &RemotePath) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn seeded_ancestor_still_fetches_siblings() {
+        let mut tree = RemoteTree::default();
+        let path = RemotePath::from("/home/user");
+        let home = RemotePath::from("/home");
+        tree.show_directory(&path, vec![]);
+        assert!(tree.toggle(&home).is_none());
+        assert!(tree.toggle(&home).is_some());
+        assert!(tree.pending.contains_key(&home));
+    }
     #[test]
     fn direct_paths_reveal_ancestors_and_preserve_known_siblings() {
         let mut tree = RemoteTree::default();

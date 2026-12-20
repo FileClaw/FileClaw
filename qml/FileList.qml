@@ -81,7 +81,13 @@ ColumnLayout {
         table.positionViewAtCell(Qt.point(header.order.indexOf(0), row), TableView.Contain);
     }
 
+    property var pendingSelection: null
     function restoreSelection(ids) {
+        if (sorting) {
+            pendingSelection = { listing: listing, ids: ids };
+            return;
+        }
+        pendingSelection = null;
         selection.clear();
         anchorRow = -1;
         const rows = ids.map(id => listModel.rowOf(id)).filter(row => row >= 0).sort((a, b) => a - b);
@@ -151,7 +157,7 @@ ColumnLayout {
         return text || qsTr("Empty directory");
     }
     readonly property bool dialogOpen: deleteDialog.visible || folderDialog.visible
-    readonly property bool canEdit: available && !working
+    readonly property bool canEdit: available && !working && !sorting
     // Double-click on a file: 0 transfer, 1 add to queue, 2 nothing.
     property int fileActivation: 0
     // Double-click on a folder: 0 enter, 1 transfer, 2 add to queue, 3 nothing.
@@ -221,6 +227,17 @@ ColumnLayout {
     readonly property bool sorting: listModel.sorting
     // Bumped whenever rows change meaning, so bindings that read the model re-evaluate.
     property int orderVersion: 0
+    property int countVersion: 0
+    Timer {
+        interval: 60
+        id: countVisible
+        onTriggered: listModel.count_visible(table.topRow, table.bottomRow)
+    }
+    Connections {
+        target: table
+        function onTopRowChanged() { countVisible.restart(); }
+        function onBottomRowChanged() { countVisible.restart(); }
+    }
 
     FileListModel {
         id: listModel
@@ -231,6 +248,7 @@ ColumnLayout {
         nameSort: fileList.nameSort
         folderSort: fileList.folderSort
         ownerNames: fileList.ownerNames
+        onCountsReady: ++fileList.countVersion
         filterText: fileList.filterText
         filterCaseSensitive: quickSearch.caseSensitive
         parentRow: fileList.available && !fileList.atRoot
@@ -242,7 +260,12 @@ ColumnLayout {
             fileList.anchorRow = -1;
             selection.clear();
             ++fileList.orderVersion;
+            countVisible.restart();
+            const pending = fileList.pendingSelection;
+            fileList.pendingSelection = null;
             if (fileList.pendingReveal) Qt.callLater(fileList.finishReveal);
+            else if (pending && pending.listing === fileList.listing)
+                fileList.restoreSelection(pending.ids);
         }
     }
     onRowsChanged: if (!listing) listModel.setRows(rows)
@@ -255,7 +278,7 @@ ColumnLayout {
         : Array.from(selection.selectedRows(0), index => index.row)
             .filter(row => !(listModel.parentRow && row === 0)).sort((a, b) => a - b))
     readonly property var selected: selectedRows.map(row => listModel.entry(row)).filter(row => row && row.entryId)
-    readonly property bool canTransferSelection: canTransfer && selected.length > 0
+    readonly property bool canTransferSelection: !sorting && canTransfer && selected.length > 0
         && selected.every(row => row.kind === "File" || row.kind === "Folder")
     Timer {
         id: renameDelay
@@ -319,7 +342,7 @@ ColumnLayout {
     function openRow(index, activation, folderAction) {
         const folder = folderAction ?? folderActivation;
         const row = listModel.entry(index);
-        if (!row || !available || working) return;
+        if (!row || !canEdit) return;
         linkPreview.stop();
         if (row.kind === "Link") openLink(row.entryId, activation, folder);
         else activateEntry(row, activation, folder);
@@ -352,7 +375,7 @@ ColumnLayout {
     }
 
     function selectRow(row, modifiers) {
-        if (row < 0 || !available || working) return;
+        if (row < 0 || !canEdit) return;
         const index = table.model.index(row, 0);
         selection.setCurrentIndex(index, ItemSelectionModel.NoUpdate);
         if ((modifiers & Qt.ShiftModifier) && anchorRow >= 0) {
@@ -402,7 +425,7 @@ ColumnLayout {
     Controls.Action {
         id: editAction
         text: qsTr("View/Edit")
-        enabled: fileList.available && !fileList.working && fileList.selected.length > 0
+        enabled: fileList.canEdit && fileList.selected.length > 0
                  && fileList.selected.every(row => row.kind === "File")
         onTriggered: fileList.editEntries(fileList.selected.map(row => row.entryId))
     }
@@ -647,7 +670,7 @@ ColumnLayout {
             delegate: Controls.TableViewDelegate {
                 id: cell
                 readonly property int field: header.order[column] ?? 0
-                readonly property var entry: (fileList.orderVersion, listModel.entry(row))
+                readonly property var entry: (fileList.orderVersion, fileList.countVersion, listModel.entry(row))
                 // TableView can retain the old delegates until its next layout pass.
                 opacity: entry ? 1 : 0
                 readonly property string value: fileList.displayText(entry, field)

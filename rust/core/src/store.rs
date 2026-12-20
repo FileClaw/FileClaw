@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
+use std::io::{BufReader, ErrorKind};
+mod conflicts;
+mod journal;
+use journal::{append, persist, replay};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use fileclaw_sftp::browser::SiteIdentity;
@@ -37,15 +40,16 @@ impl Default for Limits {
 }
 
 impl Limits {
+    pub const MAX: i32 = 10;
     pub fn validate(self) -> Result<()> {
         ensure!(
-            (1..=10).contains(&self.transfers),
+            (1..=Self::MAX).contains(&self.transfers),
             "Set the total transfer limit to a value from 1 to 10"
         );
         ensure!(
             [self.uploads, self.downloads]
                 .iter()
-                .all(|value| (0..=10).contains(value)),
+                .all(|value| (0..=Self::MAX).contains(value)),
             "Set each direction's limit to a value from 0 (no limit) to 10"
         );
         Ok(())
@@ -221,17 +225,30 @@ pub struct ConflictDefaults {
 
 #[derive(Clone, PartialEq, Default, Deserialize, Serialize)]
 pub struct ConflictHandling {
+    #[serde(skip)]
+    pub edit_digest: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_session: Option<Uuid>,
     pub batch: Option<Uuid>,
     pub action: ConflictAction,
+    /// Only persistent rules survive a failed attempt. Old records default to Ask.
+    #[serde(default)]
+    pub(crate) retry_action: ConflictAction,
     rename_base: Option<TransferPaths>,
     rename_index: u32,
 }
 
 impl ConflictHandling {
+    pub fn set_rule(&mut self, action: ConflictAction) {
+        self.action = action;
+        self.retry_action = action;
+    }
+
     pub fn new(batch: Uuid, action: ConflictAction) -> Self {
         Self {
             batch: Some(batch),
             action,
+            retry_action: action,
             ..Self::default()
         }
     }
@@ -328,6 +345,27 @@ pub struct Job {
 }
 
 impl Job {
+    fn is_temporary_edit(&self) -> bool {
+        if self.conflict.edit_session.is_some() {
+            return true;
+        }
+        // Older queues did not store an edit ID. Do not treat every batchless
+        // legacy job as temporary.
+        let local = match &self.paths {
+            TransferPaths::Upload { local, .. } | TransferPaths::Download { local, .. } => local,
+        };
+        self.conflict.batch.is_none()
+            && local.parent().is_some_and(|dir| {
+                dir.file_name()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| Uuid::parse_str(v).is_ok())
+                    && dir
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|v| v.as_encoded_bytes().starts_with(b"fileclaw-edit-"))
+            })
+    }
+
     pub fn accepts_batch_action(&self) -> bool {
         (!self.kind.is_directory() || matches!(self.kind, JobKind::Folder))
             && matches!(
@@ -353,7 +391,11 @@ impl Job {
             | ConflictAction::OverwriteIfSizeDiffersOrNewer) => {
                 match action.overwrites(source, target) {
                     Some(true) if replace => {
-                        self.policy = DestinationPolicy::Replace;
+                        self.policy = if action == ConflictAction::Overwrite {
+                            DestinationPolicy::Replace
+                        } else {
+                            DestinationPolicy::IfUnchanged { source, target }
+                        };
                         self.state = State::Waiting;
                     }
                     Some(false) => self.state = State::Skipped,
@@ -500,24 +542,52 @@ struct QueueFile {
 /// One line of queue.journal. Changes to single jobs are appended there instead of
 /// rewriting the whole queue, which costs time in proportion to the queue for every
 /// step of every transfer.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 enum Entry {
     Generation(u64),
     Put(Box<Job>),
+    Settings(Limits, ConflictDefaults),
+    Options(TransferOptions),
     Remove(Vec<Uuid>),
     /// A folder job and the member jobs its scan found, inserted right after it.
     Expand(Box<Job>, Vec<Job>),
 }
 
-#[derive(Serialize)]
-enum EntryRef<'a> {
-    Generation(u64),
-    Put(&'a Job),
-    Remove(&'a [Uuid]),
-    Expand(&'a Job, &'a [Job]),
-}
-
-impl EntryRef<'_> {
+impl Entry {
+    fn apply(self, file: &mut QueueFile, index: &JobIndex) -> Result<()> {
+        match self {
+            Self::Generation(_) => anyhow::bail!("Unexpected journal generation"),
+            Self::Settings(limits, defaults) => {
+                limits.validate()?;
+                file.limits = limits;
+                file.conflict_defaults = defaults;
+            }
+            Self::Options(options) => {
+                options.validate()?;
+                file.options = options;
+            }
+            Self::Put(job) => {
+                let position = *index
+                    .positions
+                    .get(&job.id)
+                    .context("A journal entry changes a job the queue does not have")?;
+                file.jobs[position] = *job;
+            }
+            Self::Expand(folder, members) => {
+                let position = *index
+                    .positions
+                    .get(&folder.id)
+                    .context("A journal entry expands a job the queue does not have")?;
+                file.jobs[position] = *folder;
+                file.jobs.splice(position + 1..position + 1, members);
+            }
+            Self::Remove(ids) => {
+                let ids: HashSet<_> = ids.into_iter().collect();
+                file.jobs.retain(|job| !ids.contains(&job.id));
+            }
+        }
+        Ok(())
+    }
     /// How many jobs the entry writes, so the journal is compacted once it holds about
     /// as much as the queue itself.
     fn size(&self) -> usize {
@@ -528,8 +598,13 @@ impl EntryRef<'_> {
     }
 }
 
+mod index;
+pub use index::IndexedJobs;
+use index::JobIndex;
+
 struct Snapshot {
-    file: QueueFile,
+    index: Arc<JobIndex>,
+    file: Arc<QueueFile>,
     write_failed: bool,
     /// Open for appending, or None until the next snapshot starts a journal.
     journal: Option<File>,
@@ -539,6 +614,7 @@ struct Snapshot {
 pub struct Store {
     directory: PathBuf,
     _lock: File,
+    writer: Mutex<()>,
     snapshot: Mutex<Snapshot>,
 }
 
@@ -582,6 +658,9 @@ impl Store {
             file.version
         );
         file.limits.validate().context("Reading transfer limits")?;
+        if !fileclaw_sftp::local_names::valid_replacement(file.options.replacement) {
+            file.options.replacement = '_';
+        }
         let replayed = match File::open(directory.join("queue.journal")) {
             Ok(journal) => {
                 replay(&mut file, journal).context("Reading the transfer queue journal")?
@@ -611,6 +690,24 @@ impl Store {
                 job.resume = None;
                 recovered = true;
             }
+            // The editor registry and temporary directory belong to the previous
+            // process. Preserve publication uncertainty and all partial paths.
+            if job.is_temporary_edit()
+                && (job.state.restartable()
+                    || matches!(job.state, State::Waiting | State::Conflict { .. }))
+            {
+                job.state = State::Uncertain {
+                    reason: "Editing session ended. Reopen the remote file before editing again."
+                        .into(),
+                    partial: job
+                        .state
+                        .partial()
+                        .map(<[u8]>::to_vec)
+                        .or_else(|| job.resume.as_ref().map(|saved| saved.partial.clone())),
+                };
+                job.resume = None;
+                recovered = true;
+            }
         }
         let mut journal = None;
         if recovered {
@@ -621,8 +718,10 @@ impl Store {
         Ok(Self {
             directory,
             _lock: File::from(lock),
+            writer: Mutex::new(()),
             snapshot: Mutex::new(Snapshot {
-                file,
+                index: Arc::new(JobIndex::build(&file.jobs)),
+                file: Arc::new(file),
                 write_failed: false,
                 journal,
                 journal_entries: 0,
@@ -631,29 +730,67 @@ impl Store {
     }
 
     pub fn jobs(&self) -> Vec<Job> {
-        self.snapshot
+        self.with_jobs(|jobs| jobs.to_vec())
+    }
+
+    /// Keep a consistent view without holding the publication lock during reads.
+    pub fn with_jobs<T>(&self, read: impl FnOnce(&[Job]) -> T) -> T {
+        let file = self
+            .snapshot
             .lock()
             .expect("queue lock poisoned")
             .file
-            .jobs
-            .clone()
+            .clone();
+        read(&file.jobs)
     }
 
-    /// Run `read` on the jobs without copying the queue. `read` must not use the store.
-    pub fn with_jobs<T>(&self, read: impl FnOnce(&[Job]) -> T) -> T {
-        read(&self.snapshot.lock().expect("queue lock poisoned").file.jobs)
+    /// The rows and their indexes must always come from the same commit.
+    pub fn with_index<T>(&self, read: impl FnOnce(IndexedJobs<'_>) -> T) -> T {
+        let snapshot = self.snapshot.lock().expect("queue lock poisoned");
+        let (file, index) = (snapshot.file.clone(), snapshot.index.clone());
+        drop(snapshot);
+        read(index.view(&file.jobs))
     }
 
     /// A copy of one job, without copying the queue.
     pub fn job(&self, id: Uuid) -> Option<Job> {
-        self.snapshot
-            .lock()
-            .expect("queue lock poisoned")
-            .file
-            .jobs
-            .iter()
-            .find(|job| job.id == id)
-            .cloned()
+        let snapshot = self.snapshot.lock().expect("queue lock poisoned");
+        Some(snapshot.file.jobs[*snapshot.index.positions.get(&id)?].clone())
+    }
+    /// Each site contributes its first eligible job. Preserve global priority and FIFO.
+    pub fn first_waiting<'a, T>(
+        &self,
+        sites: impl Iterator<Item = &'a SiteIdentity>,
+        only: Option<&HashSet<Uuid>>,
+        mut select: impl FnMut(&Job) -> Option<T>,
+    ) -> Option<T> {
+        let snapshot = self.snapshot.lock().expect("queue lock poisoned");
+        let (file, index) = (snapshot.file.clone(), snapshot.index.clone());
+        drop(snapshot);
+        if let Some(ids) = only {
+            return ids
+                .iter()
+                .filter_map(|id| {
+                    let i = *index.positions.get(id)?;
+                    let row = &file.jobs[i];
+                    if !matches!(row.state, State::Waiting) {
+                        return None;
+                    }
+                    select(row).map(|value| ((std::cmp::Reverse(row.priority), i), value))
+                })
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, value)| value);
+        }
+        sites
+            .filter_map(|site| {
+                index
+                    .waiting
+                    .get(site)?
+                    .iter()
+                    .find_map(|&key| select(&file.jobs[key.1]).map(|value| (key, value)))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, value)| value)
     }
 
     pub fn write_failed(&self) -> bool {
@@ -690,19 +827,14 @@ impl Store {
 
     pub fn set_options(&self, options: TransferOptions) -> Result<()> {
         options.validate()?;
-        self.update(|file| {
-            file.options = options;
-            Ok(())
-        })
+        let _writer = self.writer.lock().expect("queue writer poisoned");
+        self.journal(self.writable()?, Entry::Options(options))
     }
 
     pub fn set_settings(&self, limits: Limits, conflict_defaults: ConflictDefaults) -> Result<()> {
         limits.validate()?;
-        self.update(|file| {
-            file.limits = limits;
-            file.conflict_defaults = conflict_defaults;
-            Ok(())
-        })
+        let _writer = self.writer.lock().expect("queue writer poisoned");
+        self.journal(self.writable()?, Entry::Settings(limits, conflict_defaults))
     }
 
     pub fn edit(&self, edit: impl FnOnce(&mut Vec<Job>) -> Result<()>) -> Result<()> {
@@ -710,10 +842,11 @@ impl Store {
     }
 
     fn update(&self, edit: impl FnOnce(&mut QueueFile) -> Result<()>) -> Result<()> {
-        let mut snapshot = self.writable()?;
-        let mut file = snapshot.file.clone();
+        let _writer = self.writer.lock().expect("queue writer poisoned");
+        let current = self.writable()?.file.clone();
+        let mut file = (*current).clone();
         edit(&mut file)?;
-        self.replace(&mut snapshot, file)
+        self.replace(file)
     }
 
     fn writable(&self) -> Result<std::sync::MutexGuard<'_, Snapshot>> {
@@ -726,88 +859,133 @@ impl Store {
     }
 
     /// Write `file` as a new snapshot with an empty journal.
-    fn replace(&self, snapshot: &mut Snapshot, mut file: QueueFile) -> Result<()> {
-        file.generation = snapshot.file.generation.wrapping_add(1);
-        match persist(&self.directory, &file) {
-            Ok(journal) => {
-                snapshot.file = file;
-                snapshot.journal = Some(journal);
-                snapshot.journal_entries = 0;
-                Ok(())
-            }
-            Err(error) => {
-                snapshot.write_failed = true;
-                Err(error)
-            }
-        }
+    // The writer lock keeps the source stable while readers continue to use it.
+    fn replace(&self, mut file: QueueFile) -> Result<()> {
+        file.generation = file.generation.wrapping_add(1);
+        let journal = persist(&self.directory, &file).inspect_err(|_| {
+            self.snapshot
+                .lock()
+                .expect("queue lock poisoned")
+                .write_failed = true;
+        })?;
+        self.publish(file, journal, 0);
+        Ok(())
+    }
+
+    fn publish(&self, file: QueueFile, journal: File, journal_entries: usize) {
+        let next = Snapshot {
+            index: Arc::new(JobIndex::build(&file.jobs)),
+            file: Arc::new(file),
+            journal: Some(journal),
+            journal_entries,
+            write_failed: false,
+        };
+        let previous = std::mem::replace(
+            &mut *self.snapshot.lock().expect("queue lock poisoned"),
+            next,
+        );
+        drop(previous);
     }
 
     /// Record `entry` in the journal, then `apply` it. Falls back to a new snapshot when
     /// there is no journal yet or it has grown long.
     fn journal(
         &self,
-        snapshot: &mut Snapshot,
-        entry: EntryRef<'_>,
-        apply: impl FnOnce(&mut QueueFile),
+        mut snapshot: std::sync::MutexGuard<'_, Snapshot>,
+        entry: Entry,
     ) -> Result<()> {
         let limit = JOURNAL_ENTRIES.max(snapshot.file.jobs.len());
-        let Some(journal) = snapshot
-            .journal
-            .as_mut()
-            .filter(|_| snapshot.journal_entries < limit)
-        else {
-            let mut file = snapshot.file.clone();
-            apply(&mut file);
-            return self.replace(snapshot, file);
-        };
-        if let Err(error) = append(journal, &entry) {
-            snapshot.write_failed = true;
-            return Err(error);
+        let settings = matches!(entry, Entry::Settings(..) | Entry::Options(_));
+        if snapshot.journal_entries >= limit || (snapshot.journal.is_none() && !settings) {
+            let (current, index) = (snapshot.file.clone(), snapshot.index.clone());
+            drop(snapshot);
+            let mut file = (*current).clone();
+            entry.apply(&mut file, &index)?;
+            return self.replace(file);
         }
-        snapshot.journal_entries += entry.size();
-        apply(&mut snapshot.file);
+        // Readers keep seeing the last acknowledged state while disk I/O runs.
+        let existing = snapshot.journal.take();
+        let generation = snapshot.file.generation;
+        drop(snapshot);
+        let result = (|| {
+            let mut journal = match existing {
+                Some(journal) => journal,
+                None => journal::start(&self.directory, generation)?,
+            };
+            append(&mut journal, &entry)?;
+            Ok::<_, anyhow::Error>(journal)
+        })();
+        let mut snapshot = self.writable()?;
+        let journal = result.inspect_err(|_| snapshot.write_failed = true)?;
+        let count = snapshot.journal_entries + entry.size();
+        let Snapshot { file, index, .. } = &mut *snapshot;
+        if settings && let Some(file) = Arc::get_mut(file) {
+            entry.apply(file, index)?;
+            snapshot.journal_entries = count;
+            snapshot.journal = Some(journal);
+            return Ok(());
+        }
+        // Preserve the cheap single-job path when nobody is reading this version.
+        // New readers cannot acquire references until this lock is released.
+        if Arc::strong_count(&snapshot.file) == 1
+            && Arc::strong_count(&snapshot.index) == 1
+            && let Entry::Put(job) = entry
+        {
+            let snapshot = &mut *snapshot;
+            let file = Arc::get_mut(&mut snapshot.file).expect("exclusive queue writer");
+            let index = Arc::get_mut(&mut snapshot.index).expect("exclusive index writer");
+            let i = index.positions[&job.id];
+            index.replace(i, &file.jobs[i], &job);
+            file.jobs[i] = *job;
+            snapshot.journal_entries = count;
+            snapshot.journal = Some(journal);
+        } else {
+            let (current, index) = (snapshot.file.clone(), snapshot.index.clone());
+            drop(snapshot);
+            let mut file = (*current).clone();
+            entry.apply(&mut file, &index)?;
+            self.publish(file, journal, count);
+        }
         Ok(())
     }
 
     pub fn change_job(&self, id: Uuid, edit: impl FnOnce(&mut Job) -> Result<()>) -> Result<()> {
-        let mut snapshot = self.writable()?;
+        let _writer = self.writer.lock().expect("queue writer poisoned");
+        let snapshot = self.writable()?;
         let index = snapshot
-            .file
-            .jobs
-            .iter()
-            .position(|job| job.id == id)
+            .index
+            .positions
+            .get(&id)
+            .copied()
             .context("The transfer is no longer available")?;
         let mut job = snapshot.file.jobs[index].clone();
         edit(&mut job)?;
-        let snapshot = &mut *snapshot;
-        let entry = EntryRef::Put(&job);
-        let changed = job.clone();
-        self.journal(snapshot, entry, move |file| file.jobs[index] = changed)
+        ensure!(job.id == id, "Cannot change a transfer identifier");
+
+        self.journal(snapshot, Entry::Put(Box::new(job)))
     }
 
-    /// Remove the jobs `select` names that are not running, as `queue::remove_inactive`.
-    pub fn remove_inactive(&self, select: impl FnOnce(&[Job]) -> HashSet<Uuid>) -> Result<()> {
-        let mut snapshot = self.writable()?;
-        let ids = select(&snapshot.file.jobs);
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut kept = snapshot.file.jobs.clone();
-        crate::queue::remove_inactive(&mut kept, &ids);
-        let remaining: HashSet<Uuid> = kept.iter().map(|job| job.id).collect();
-        let removed: Vec<Uuid> = snapshot
-            .file
-            .jobs
-            .iter()
-            .map(|job| job.id)
-            .filter(|id| !remaining.contains(id))
-            .collect();
+    /// Resolve removal against the current commit under the writer lock.
+    pub fn remove_inactive(
+        &self,
+        select: impl FnOnce(IndexedJobs<'_>) -> HashSet<Uuid>,
+    ) -> Result<()> {
+        let _writer = self.writer.lock().expect("queue writer poisoned");
+        let removed = self.with_index(|view| view.removable(select(view)));
         if removed.is_empty() {
             return Ok(());
         }
-        let snapshot = &mut *snapshot;
-        self.journal(snapshot, EntryRef::Remove(&removed), move |file| {
-            file.jobs = kept
+        self.journal(self.writable()?, Entry::Remove(removed))
+    }
+
+    pub fn remove_successful(&self, ids: HashSet<Uuid>) -> Result<()> {
+        self.remove_inactive(|view| {
+            ids.into_iter()
+                .filter(|id| {
+                    view.job(*id)
+                        .is_some_and(|job| matches!(job.state, State::Succeeded { .. }))
+                })
+                .collect()
         })
     }
 
@@ -839,11 +1017,25 @@ impl Store {
     }
 
     pub fn finish(&self, id: Uuid, state: State) -> Result<()> {
+        self.finish_with_digest(id, state, None)
+    }
+
+    pub fn finish_with_digest(
+        &self,
+        id: Uuid,
+        state: State,
+        digest: Option<[u8; 32]>,
+    ) -> Result<()> {
         self.change_job(id, |job| {
+            job.conflict.edit_digest = digest;
             let State::Active(attempt) = &job.state else {
                 anyhow::bail!("Cannot finish a transfer that is not active");
             };
-            let resumed = job.resume.take().is_some();
+            let resumed = job.resume.is_some();
+            // A preflight conflict leaves the verified partial untouched.
+            if attempt.publishing || !matches!(state, State::Conflict { .. }) {
+                job.resume = None;
+            }
             if resumed
                 && matches!(state, State::Cancelled)
                 && let Some(partial) = &attempt.partial
@@ -856,6 +1048,12 @@ impl Store {
                 target,
             } = state
             {
+                // A conditional comparison expired while waiting or streaming.
+                // Ask again instead of automatically overwriting the changed destination.
+                if matches!(job.policy, DestinationPolicy::IfUnchanged { .. }) {
+                    job.policy = DestinationPolicy::KeepExisting;
+                    job.conflict.action = ConflictAction::Ask;
+                }
                 // A batch decision can arrive while a sibling is streaming.
                 if let Err(error) = job.apply_rule(replace, source, target) {
                     job.state =
@@ -886,125 +1084,11 @@ impl Store {
         })
     }
 
-    pub fn resolve_conflict(
-        &self,
-        id: Uuid,
-        action: ConflictAction,
-        name: &str,
-        apply_batch: bool,
-    ) -> Result<()> {
-        self.edit(|jobs| {
-            let job = jobs
-                .iter_mut()
-                .find(|job| job.id == id)
-                .context("The transfer is no longer available")?;
-            let State::Conflict {
-                replace,
-                source,
-                target,
-            } = job.state
-            else {
-                anyhow::bail!("This transfer has no destination conflict");
-            };
-            ensure!(
-                action != ConflictAction::Ask,
-                "Choose an action for this conflict"
-            );
-            ensure!(
-                replace || action.overwrites(source, target) != Some(true),
-                "The server cannot safely replace this destination"
-            );
-            let batch = job.conflict.batch.filter(|_| apply_batch);
-
-            if action == ConflictAction::Rename && !name.is_empty() {
-                job.paths.rename_destination(name)?;
-                job.conflict.rename_base = None;
-                job.conflict.rename_index = 0;
-                job.conflict.action = ConflictAction::Ask;
-                job.policy = DestinationPolicy::KeepExisting;
-                job.state = State::Waiting;
-            } else {
-                job.conflict.action = action;
-                job.apply_rule(replace, source, target)?;
-            }
-
-            if let Some(batch) = batch {
-                for sibling in jobs.iter_mut().filter(|sibling| {
-                    sibling.id != id
-                        && sibling.conflict.batch == Some(batch)
-                        && sibling.accepts_batch_action()
-                }) {
-                    sibling.conflict.action = action;
-                    if let State::Conflict {
-                        replace,
-                        source,
-                        target,
-                    } = sibling.state
-                        && let Err(error) = sibling.apply_rule(replace, source, target)
-                    {
-                        sibling.state =
-                            State::Failed(format!("Could not rename the destination · {error:#}"));
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-
-    /// Applies `action` to every queued transfer in the chosen directions that has not
-    /// finished: conflicts now, waiting transfers when they meet one.
-    pub fn apply_conflict_action(
-        &self,
-        action: ConflictAction,
-        uploads: bool,
-        downloads: bool,
-    ) -> Result<()> {
-        ensure!(
-            action != ConflictAction::Ask,
-            "Choose an action for this conflict"
-        );
-        self.edit(|jobs| {
-            for job in jobs.iter_mut().filter(|job| {
-                job.conflict.batch.is_some()
-                    && match job.paths {
-                        TransferPaths::Upload { .. } => uploads,
-                        TransferPaths::Download { .. } => downloads,
-                    }
-            }) {
-                match job.state {
-                    State::Waiting => {
-                        job.conflict.action = action;
-                        job.policy = DestinationPolicy::KeepExisting;
-                    }
-                    State::Conflict {
-                        replace,
-                        source,
-                        target,
-                    } => {
-                        job.conflict.action = action;
-                        if let Err(error) = job.apply_rule(replace, source, target) {
-                            job.state = State::Failed(format!(
-                                "Could not rename the destination · {error:#}"
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })
-    }
-
     /// Mark the folder job `id` as scanned and queue `tree` after it. This is journalled
     /// like a change to one job, so many folders do not each rewrite a long queue.
     pub fn expand(&self, id: Uuid, tree: TreePlan) -> Result<()> {
-        let mut snapshot = self.writable()?;
-        let jobs = &snapshot.file.jobs;
-        let index = jobs
-            .iter()
-            .position(|job| job.id == id)
-            .context("The folder job is unavailable")?;
-        let folder = &jobs[index];
+        let _writer = self.writer.lock().expect("queue writer poisoned");
+        let folder = self.job(id).context("The folder job is unavailable")?;
         ensure!(
             matches!(folder.kind, JobKind::Folder) && matches!(folder.state, State::Active(_)),
             "Only an active folder job can be expanded"
@@ -1034,13 +1118,11 @@ impl Store {
         expanded.state = State::Expanded {
             skipped: tree.skipped,
         };
-        let snapshot = &mut *snapshot;
-        let entry = EntryRef::Expand(&expanded, &children);
-        let (folder, members) = (expanded.clone(), children.clone());
-        self.journal(snapshot, entry, move |file| {
-            file.jobs[index] = folder;
-            file.jobs.splice(index + 1..index + 1, members);
-        })
+
+        self.journal(
+            self.writable()?,
+            Entry::Expand(Box::new(expanded), children),
+        )
     }
 }
 
@@ -1050,112 +1132,17 @@ impl Drop for Store {
     fn drop(&mut self) {
         let snapshot = self.snapshot.get_mut().expect("queue lock poisoned");
         if snapshot.journal_entries > 0 && !snapshot.write_failed {
-            let mut file = snapshot.file.clone();
+            let mut file = (*snapshot.file).clone();
             file.generation = file.generation.wrapping_add(1);
             let _ = persist(&self.directory, &file);
         }
     }
 }
 
-fn append(journal: &mut File, entry: &EntryRef<'_>) -> Result<()> {
-    let mut line = serde_json::to_vec(entry).context("Writing the transfer queue journal")?;
-    line.push(b'\n');
-    journal
-        .write_all(&line)
-        .context("Writing the transfer queue journal")?;
-    journal
-        .sync_data()
-        .context("Flushing the transfer queue journal")
-}
-
-/// Apply the journal that continues `file`. Returns whether it held any change. A last
-/// line without its newline was cut off by a crash before the change was confirmed.
-fn replay(file: &mut QueueFile, mut journal: File) -> Result<bool> {
-    let mut text = Vec::new();
-    journal.read_to_end(&mut text)?;
-    let mut lines = text.split(|byte| *byte == b'\n').collect::<Vec<_>>();
-    // The part after the last newline: empty, or an entry the crash cut off.
-    lines.pop();
-    let mut lines = lines.into_iter();
-    match lines
-        .next()
-        .map(serde_json::from_slice::<Entry>)
-        .transpose()?
-    {
-        Some(Entry::Generation(generation)) if generation == file.generation => {}
-        // A journal from before the snapshot, or one cut off before its first line.
-        _ => return Ok(false),
-    }
-    let mut changed = false;
-    for line in lines {
-        match serde_json::from_slice::<Entry>(line)? {
-            Entry::Generation(_) => anyhow::bail!("Unexpected journal generation"),
-            Entry::Put(job) => {
-                let slot = file
-                    .jobs
-                    .iter_mut()
-                    .find(|existing| existing.id == job.id)
-                    .context("A journal entry changes a job the queue does not have")?;
-                *slot = *job;
-            }
-            Entry::Expand(folder, members) => {
-                let index = file
-                    .jobs
-                    .iter()
-                    .position(|existing| existing.id == folder.id)
-                    .context("A journal entry expands a job the queue does not have")?;
-                file.jobs[index] = *folder;
-                file.jobs.splice(index + 1..index + 1, members);
-            }
-            Entry::Remove(ids) => {
-                let ids: HashSet<Uuid> = ids.into_iter().collect();
-                file.jobs.retain(|job| !ids.contains(&job.id));
-            }
-        }
-        changed = true;
-    }
-    Ok(changed)
-}
-
-/// Write `file` as queue.json and start an empty journal for its generation, returning
-/// the journal open for appending. A crash between the two leaves a journal of an older
-/// generation, which the next start ignores.
-fn persist(directory: &Path, file: &QueueFile) -> Result<File> {
-    let mut pending =
-        tempfile::NamedTempFile::new_in(directory).context("Creating the queue snapshot")?;
-    // Unbuffered, serde_json makes a write call for every token: over a second for 10,000 jobs.
-    let mut writer = BufWriter::new(&mut pending);
-    serde_json::to_writer(&mut writer, file).context("Writing the transfer queue")?;
-    writer.flush().context("Writing the transfer queue")?;
-    drop(writer);
-    pending
-        .as_file()
-        .sync_all()
-        .context("Flushing the transfer queue")?;
-    pending
-        .persist(directory.join("queue.json"))
-        .map_err(|error| error.error)
-        .context("Replacing the transfer queue snapshot")?;
-    let mut journal =
-        tempfile::NamedTempFile::new_in(directory).context("Creating the queue journal")?;
-    append(
-        journal.as_file_mut(),
-        &EntryRef::Generation(file.generation),
-    )?;
-    // Still open for writing, just past the first line.
-    let journal = journal
-        .persist(directory.join("queue.journal"))
-        .map_err(|error| error.error)
-        .context("Replacing the transfer queue journal")?;
-    File::open(directory)?
-        .sync_all()
-        .context("Flushing the queue directory")?;
-    Ok(journal)
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
+    use std::io::Write;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     use fileclaw_sftp::browser::RemotePath;
@@ -1186,6 +1173,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_edit_recovery_keeps_partial_and_leaves_regular_jobs_alone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_owned())?;
+        let mut edit = job(State::Waiting);
+        let TransferPaths::Upload { local, .. } = &mut edit.paths else {
+            unreachable!()
+        };
+        *local = directory
+            .path()
+            .join("fileclaw-edit-abc")
+            .join(Uuid::new_v4().to_string())
+            .join("a");
+        edit.resume = Some(Recovery {
+            partial: b"old.part".to_vec(),
+            offset: 10,
+            prefix: [4; 32],
+            source: [5; 32],
+            size: 12,
+            identity: None,
+        });
+        store.edit(|jobs| {
+            jobs.extend([edit, job(State::Waiting)]);
+            Ok(())
+        })?;
+        drop(store);
+        let jobs = Store::open(directory.path().to_owned())?.jobs();
+        assert_eq!(jobs[0].state.partial(), Some(b"old.part".as_slice()));
+        assert!(jobs[0].resume.is_none() && !jobs[0].state.restartable());
+        assert!(matches!(jobs[1].state, State::Waiting));
+        Ok(())
+    }
+
+    #[test]
+    fn resumed_replacement_needs_new_consent_without_losing_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        let checkpoint = Recovery {
+            partial: b"/remote/.fileclaw-attempt.part".to_vec(),
+            offset: 10,
+            prefix: [4; 32],
+            source: [5; 32],
+            size: 12,
+            identity: None,
+        };
+        let mut row = job(State::Interrupted {
+            partial: Some(checkpoint.partial.clone()),
+            checkpoint: Some(checkpoint.clone()),
+            reason: None,
+        });
+        row.policy = DestinationPolicy::Replace;
+        row.conflict.action = ConflictAction::Overwrite;
+        row.resume_from_checkpoint().unwrap();
+        let id = row.id;
+        row.state = State::Active(Attempt::from_checkpoint(row.resume.clone()));
+        store
+            .edit(|jobs| {
+                jobs.push(row);
+                Ok(())
+            })
+            .unwrap();
+        store
+            .finish(
+                id,
+                State::Conflict {
+                    replace: true,
+                    source: FileStamp::default(),
+                    target: FileStamp::default(),
+                },
+            )
+            .unwrap();
+        store
+            .resolve_conflict(id, ConflictAction::Overwrite, "", false)
+            .unwrap();
+        let row = &store.jobs()[0];
+        assert!(
+            row.resume.as_ref() == Some(&checkpoint)
+                && row.policy == DestinationPolicy::Replace
+                && matches!(row.state, State::Waiting)
+        );
+    }
     #[test]
     fn reopens_waiting_and_finished_jobs_and_distinguishes_the_crash_windows() {
         let directory = tempfile::tempdir().unwrap();
@@ -1461,12 +1529,148 @@ mod tests {
         }
         let jobs = store.jobs();
         assert!(matches!(jobs[0].state, State::Waiting));
-        assert!(jobs[0].policy == DestinationPolicy::Replace);
+        assert!(
+            jobs[0].policy
+                == DestinationPolicy::IfUnchanged {
+                    source: stamp(1, 200),
+                    target: stamp(1, 100)
+                }
+        );
+        // Even if the source is still newer, a second change needs a fresh decision.
+        store
+            .change_job(ids[0], |job| {
+                job.state = State::Active(Attempt::default());
+                Ok(())
+            })
+            .unwrap();
+        store
+            .finish(
+                ids[0],
+                State::Conflict {
+                    source: stamp(1, 200),
+                    target: stamp(1, 150),
+                    replace: true,
+                },
+            )
+            .unwrap();
+        assert!(matches!(store.jobs()[0].state, State::Conflict { .. }));
         assert!(matches!(jobs[1].state, State::Skipped));
         assert!(
             matches!(jobs[2].state, State::Conflict { .. }),
             "unknown times ask"
         );
+    }
+
+    #[test]
+    fn readers_keep_the_acknowledged_snapshot_during_bulk_edits() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_owned())?;
+        store.edit(|jobs| {
+            jobs.push(job(State::Waiting));
+            assert!(store.snapshot.try_lock().unwrap().file.jobs.is_empty());
+            Ok(())
+        })?;
+        assert_eq!(store.jobs().len(), 1);
+        store.with_jobs(|rows| -> Result<()> {
+            assert!(store.snapshot.try_lock().is_ok());
+            store.change_job(rows[0].id, |job| {
+                job.state = State::Cancelled;
+                Ok(())
+            })?;
+            assert!(matches!(rows[0].state, State::Waiting));
+            assert!(matches!(store.jobs()[0].state, State::Cancelled));
+            Ok(())
+        })?;
+        store.remove_inactive(|jobs| {
+            assert!(store.snapshot.try_lock().is_ok());
+            HashSet::from([jobs.rows()[0].id])
+        })?;
+        assert!(store.jobs().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn always_preserves_selected_policy_and_commits_once() -> Result<()> {
+        for action in [
+            ConflictAction::Overwrite,
+            ConflictAction::OverwriteIfNewer,
+            ConflictAction::OverwriteIfSizeDiffers,
+            ConflictAction::Rename,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let store = Store::open(directory.path().to_owned())?;
+            let source = stamp(6, 200);
+            let target = stamp(3, 100);
+            let mut selected = job(State::Conflict {
+                replace: true,
+                source,
+                target,
+            });
+            selected.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Ask);
+            let id = selected.id;
+            let mut other = job(State::Waiting);
+            other.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Ask);
+            store.edit(|jobs| {
+                jobs.extend([selected, other]);
+                Ok(())
+            })?;
+            let before = store.snapshot.lock().unwrap().file.generation;
+            store.resolve_always(id, action, "", false, true)?;
+            assert_eq!(store.snapshot.lock().unwrap().file.generation, before + 1);
+            drop(store);
+            let store = Store::open(directory.path().to_owned())?;
+            let row = store.job(id).unwrap();
+            assert!(matches!(row.state, State::Waiting));
+            match action {
+                ConflictAction::Overwrite => assert!(row.policy == DestinationPolicy::Replace),
+                ConflictAction::Rename => assert_eq!(row.conflict.rename_index, 1),
+                _ => assert!(row.policy == DestinationPolicy::IfUnchanged { source, target }),
+            }
+            assert!(store.jobs()[1].conflict.action == action);
+            let defaults = store.conflict_defaults();
+            assert!(defaults.uploads == action && defaults.downloads == ConflictAction::Ask);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_always_write_keeps_previous_queue_and_defaults() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("queue");
+        let store = Store::open(path.clone())?;
+        let mut selected = job(State::Conflict {
+            replace: true,
+            source: stamp(1, 1),
+            target: stamp(2, 2),
+        });
+        selected.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Ask);
+        let id = selected.id;
+        let mut other = job(State::Waiting);
+        other.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Ask);
+        store.edit(|jobs| {
+            jobs.extend([selected, other]);
+            Ok(())
+        })?;
+        let saved = directory.path().join("saved");
+        fs::rename(&path, &saved)?;
+        fs::write(&path, b"block snapshot creation")?;
+        assert!(
+            store
+                .resolve_always(id, ConflictAction::Overwrite, "", false, false)
+                .is_err()
+        );
+        let unchanged = |store: &Store| {
+            assert!(matches!(
+                store.job(id).unwrap().state,
+                State::Conflict { .. }
+            ));
+            assert!(store.jobs()[1].conflict.action == ConflictAction::Ask);
+            assert!(store.conflict_defaults().uploads == ConflictAction::Ask);
+        };
+        unchanged(&store);
+        drop(store);
+        unchanged(&Store::open(saved)?);
+        Ok(())
     }
 
     #[test]
@@ -1498,7 +1702,7 @@ mod tests {
             })
             .unwrap();
         store
-            .apply_conflict_action(ConflictAction::OverwriteIfNewer, true, false)
+            .resolve_always(jobs[0].id, ConflictAction::OverwriteIfNewer, "", true, true)
             .unwrap();
         let jobs = store.jobs();
         // The source is older, so the upload conflict is skipped.
@@ -1511,7 +1715,7 @@ mod tests {
         assert!(jobs[2].conflict.action == ConflictAction::Ask);
         assert!(
             store
-                .apply_conflict_action(ConflictAction::Ask, true, true)
+                .resolve_always(jobs[2].id, ConflictAction::Ask, "", true, true)
                 .is_err()
         );
     }
@@ -1654,6 +1858,182 @@ mod tests {
             - 1
     }
 
+    #[test]
+    fn indexed_folder_selection_keeps_running_members_and_unrelated_jobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().into())?;
+        let mut folder = job(State::Expanded { skipped: 0 });
+        folder.kind = JobKind::Folder;
+        let parent = folder.id;
+        let member = |state| Job {
+            kind: JobKind::Member {
+                folder: parent,
+                root: folder.paths.clone(),
+                directory: false,
+            },
+            ..job(state)
+        };
+        let waiting = member(State::Waiting);
+        let running = member(State::Active(Attempt::default()));
+        let (first, active) = (waiting.id, running.id);
+        store.edit(|jobs| {
+            jobs.extend([folder, waiting, running]);
+            jobs.extend((0..2048).map(|_| job(State::Succeeded { bytes: 42 })));
+            Ok(())
+        })?;
+        store.remove_inactive(|view| {
+            let mut ids = HashSet::from([parent]);
+            view.include_members(&mut ids);
+            assert_eq!(ids, HashSet::from([parent, first, active]));
+            assert!(std::ptr::eq(view.job(active).unwrap(), &view.rows()[2]));
+            ids
+        })?;
+        assert!(store.job(first).is_none());
+        assert!(store.job(active).is_some() && store.job(parent).is_some());
+        store.finish(active, State::Succeeded { bytes: 42 })?;
+        store.remove_successful(HashSet::from([active]))?;
+        assert!(store.job(parent).is_none());
+        store.with_jobs(|jobs| assert_eq!(jobs.len(), 2048));
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_removal_writes_one_record_per_burst_and_rechecks_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().into())?;
+        store.edit(|jobs| {
+            jobs.extend((0..4096).map(|_| job(State::Succeeded { bytes: 1 })));
+            Ok(())
+        })?;
+        let ids = store.with_jobs(|jobs| jobs.iter().map(|j| j.id).collect::<HashSet<_>>());
+        let again = *ids.iter().next().unwrap();
+        store.change_job(again, |j| {
+            j.state = State::Waiting;
+            Ok(())
+        })?;
+        let before = journal_lines(dir.path());
+        store.remove_successful(ids)?;
+        assert_eq!(journal_lines(dir.path()), before + 1);
+        store.with_index(|view| {
+            assert_eq!(view.rows().len(), 1);
+            assert!(matches!(view.job(again).unwrap().state, State::Waiting));
+        });
+        let copy = crash_copy(dir.path());
+        assert_eq!(Store::open(copy.path().into())?.jobs()[0].id, again);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_journal_replays_without_rewriting_large_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().into())?;
+        store.edit(|jobs| {
+            jobs.extend((0..2048).map(|_| job(State::Waiting)));
+            Ok(())
+        })?;
+        drop(store);
+        let store = Store::open(dir.path().into())?;
+        let snapshot = fs::read(dir.path().join("queue.json"))?;
+        let index = store.snapshot.lock().unwrap().index.clone();
+        store.set_settings(
+            Limits {
+                transfers: 5,
+                ..Default::default()
+            },
+            ConflictDefaults {
+                uploads: ConflictAction::Skip,
+                ..Default::default()
+            },
+        )?;
+        store.set_options(TransferOptions {
+            preallocate: true,
+            ..Default::default()
+        })?;
+        assert_eq!(fs::read(dir.path().join("queue.json"))?, snapshot);
+        assert!(Arc::ptr_eq(&index, &store.snapshot.lock().unwrap().index));
+        assert_eq!(journal_lines(dir.path()), 3);
+        let copy = crash_copy(dir.path());
+        let reopened = Store::open(copy.path().into())?;
+        assert!(reopened.options().preallocate);
+        assert_eq!(reopened.limits().transfers, 5);
+        assert!(reopened.conflict_defaults().uploads == ConflictAction::Skip);
+        reopened.with_jobs(|jobs| assert_eq!(jobs.len(), 2048));
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_sites_and_unrequested_edits_are_never_scanned() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().into())?;
+        let mut other = job(State::Waiting);
+        let mut value = serde_json::to_value(&other.site)?;
+        value["endpoint"]["host"] = "offline".into();
+        other.site = serde_json::from_value(value)?;
+        let online = job(State::Waiting);
+        let id = online.id;
+        let site = online.site.clone();
+        let offline = other.site.clone();
+        let other_id = other.id;
+        store.edit(|jobs| {
+            jobs.extend([other, online]);
+            Ok(())
+        })?;
+        let mut visited = Vec::new();
+        store.first_waiting([&site].into_iter(), None, |j| {
+            visited.push(j.id);
+            Some(())
+        });
+        assert_eq!(visited, [id]);
+        assert_eq!(
+            store.first_waiting([&site, &offline].into_iter(), None, |j| Some(j.id)),
+            Some(other_id)
+        );
+        visited.clear();
+        store.first_waiting(
+            [&site, &offline].into_iter(),
+            Some(&HashSet::from([id])),
+            |j| {
+                visited.push(j.id);
+                Some(())
+            },
+        );
+        assert_eq!(visited, [id]);
+        Ok(())
+    }
+
+    #[test]
+    fn waiting_index_tracks_priority_state_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let a = job(State::Waiting);
+        let b = job(State::Waiting);
+        let (first, second) = (a.id, b.id);
+        store
+            .edit(|jobs| {
+                jobs.extend([a, b]);
+                Ok(())
+            })
+            .unwrap();
+        let site = store.job(first).unwrap().site;
+        let next = || store.first_waiting(std::iter::once(&site), None, |j| Some(j.id));
+        assert_eq!(next(), Some(first));
+        store
+            .change_job(second, |j| {
+                j.priority = Priority::Highest;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(next(), Some(second));
+        store
+            .change_job(second, |j| {
+                j.state = State::Cancelled;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(next(), Some(first));
+        store.remove_inactive(|_| HashSet::from([first])).unwrap();
+        assert!(next().is_none() && store.job(first).is_none() && store.job(second).is_some());
+    }
     #[test]
     fn single_job_changes_are_journaled_and_replayed_after_a_crash() {
         let directory = tempfile::tempdir().unwrap();

@@ -19,6 +19,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+mod authentication;
 mod collation;
 mod desktop;
 mod desktop_services;
@@ -30,6 +31,7 @@ mod file_list;
 mod file_list_model;
 mod local;
 mod local_filesystem;
+mod navigation;
 mod qt;
 mod remote_tree;
 mod secret_store;
@@ -86,6 +88,7 @@ mod ffi {
         #[qproperty(QString, listing)]
         #[qproperty(QVariant, tree_rows, cxx_name = "treeRows")]
         #[qproperty(QString, revision)]
+        #[qproperty(QVariant, progress_rows, cxx_name = "progressRows")]
         #[qproperty(QVariant, transfer_rows, cxx_name = "transferRows")]
         /// `transferRows` split by category, so a view converts only the rows of the tab
         /// it shows. One list each: QML reads lists nested in a map slowly.
@@ -104,7 +107,10 @@ mod ffi {
         #[qproperty(i32, upload_speed_limit, cxx_name = "uploadSpeedLimit")]
         #[qproperty(i32, burst_tolerance, cxx_name = "burstTolerance")]
         #[qproperty(QString, invalid_replacement, cxx_name = "invalidReplacement")]
+        #[qproperty(bool, verify_downloads, cxx_name = "verifyDownloads")]
         #[qproperty(bool, preallocate)]
+        #[qproperty(bool, queue_saving, cxx_name = "queueSaving")]
+        #[qproperty(bool, transfers_working, cxx_name = "transfersWorking")]
         #[qproperty(bool, transfers_running, cxx_name = "transfersRunning")]
         #[qproperty(bool, processing)]
         #[qproperty(QStringList, edited_names, cxx_name = "editedNames")]
@@ -169,7 +175,29 @@ mod ffi {
             port: i32,
             user: &QString,
             password: &QString,
+            fingerprint: &QString,
         ) -> QString;
+        #[qinvokable]
+        fn proxy_error(
+            self: &ConnectionBrowser,
+            kind: i32,
+            host: &QString,
+            port: i32,
+            user: &QString,
+            password: &QString,
+        ) -> QString;
+        #[qinvokable]
+        fn valid_replacement(self: &ConnectionBrowser, text: &QString) -> bool;
+        #[qinvokable]
+        fn max_transfers(self: &ConnectionBrowser) -> i32;
+        #[qinvokable]
+        fn max_speed_kib(self: &ConnectionBrowser) -> i32;
+        #[qinvokable]
+        fn conflict_keys(self: &ConnectionBrowser) -> QStringList;
+        #[qinvokable]
+        fn windows_reserved(self: &ConnectionBrowser) -> QString;
+        #[qinvokable]
+        fn proxy_password_host(self: &ConnectionBrowser) -> QString;
         #[qinvokable]
         fn set_key_preferences(self: Pin<&mut ConnectionBrowser>, files: &QStringList, agent: bool);
         #[qinvokable]
@@ -224,7 +252,7 @@ mod ffi {
         #[qinvokable]
         fn delete_site(self: Pin<&mut ConnectionBrowser>, id: &QString) -> bool;
         #[qinvokable]
-        fn clear_recent_sites(self: Pin<&mut ConnectionBrowser>);
+        fn clear_recent_sites(self: Pin<&mut ConnectionBrowser>) -> bool;
         /// Removes all sites, folders and bookmarks; returns the site count, or -1 on error.
         #[qinvokable]
         fn clear_sites(self: Pin<&mut ConnectionBrowser>) -> i32;
@@ -251,6 +279,14 @@ mod ffi {
             reconnect: bool,
             manager: bool,
         ) -> QVariant;
+        #[qsignal]
+        #[cxx_name = "destinationChanged"]
+        fn destination_changed(
+            self: Pin<&mut ConnectionBrowser>,
+            remote: bool,
+            serial: i32,
+            folder: &QString,
+        );
         #[qsignal]
         #[cxx_name = "transferCompleted"]
         fn transfer_completed(
@@ -281,6 +317,8 @@ mod ffi {
         ) -> QVariant;
         #[qinvokable]
         fn edited_file_changed(self: Pin<&mut ConnectionBrowser>, path: &QString);
+        #[qinvokable]
+        fn unuploaded_edit_names(self: &ConnectionBrowser) -> QStringList;
         #[qinvokable]
         fn edit_prompt(self: &ConnectionBrowser) -> QVariant;
         #[qinvokable]
@@ -401,7 +439,7 @@ mod ffi {
             burst: i32,
             replacement: &QString,
             preallocate: bool,
-        );
+        ) -> bool;
         /// Show each transfer's speed over the last two seconds instead of its average.
         #[qinvokable]
         fn set_momentary_speed(self: Pin<&mut ConnectionBrowser>, momentary: bool);
@@ -431,6 +469,12 @@ mod ffi {
         fn requeue_transfers(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
         #[qinvokable]
         fn set_auto_remove_successful(self: Pin<&mut ConnectionBrowser>, enabled: bool);
+        #[qsignal]
+        #[cxx_name = "queueCleared"]
+        fn queue_cleared(self: Pin<&mut ConnectionBrowser>, kept: i32);
+        #[qsignal]
+        #[cxx_name = "workSubmitted"]
+        fn work_submitted(self: Pin<&mut ConnectionBrowser>);
         #[qsignal]
         #[cxx_name = "queueFinished"]
         fn queue_finished(self: Pin<&mut ConnectionBrowser>);
@@ -476,6 +520,8 @@ mod ffi {
         fn resolve_link(self: Pin<&mut LocalBrowser>, id: &QString, preview: bool);
 
         #[qinvokable]
+        fn shows_directory(self: &LocalBrowser, folder: &QString) -> bool;
+        #[qinvokable]
         fn navigate(self: Pin<&mut LocalBrowser>, path: &QString);
         #[qinvokable]
         fn enter_directory(self: Pin<&mut LocalBrowser>, entry_id: &QString);
@@ -505,11 +551,12 @@ use fileclaw_core::sites::ConnectionOptions;
 mod remembered {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    use zeroize::Zeroizing;
 
     use fileclaw_sftp::browser::Endpoint;
 
-    fn passwords() -> &'static Mutex<HashMap<String, String>> {
-        static PASSWORDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    fn passwords() -> &'static Mutex<HashMap<String, Zeroizing<String>>> {
+        static PASSWORDS: OnceLock<Mutex<HashMap<String, Zeroizing<String>>>> = OnceLock::new();
         PASSWORDS.get_or_init(Default::default)
     }
 
@@ -517,15 +564,18 @@ mod remembered {
         format!("{}\n{}\n{fingerprint}", endpoint.user(), endpoint.address())
     }
 
-    pub fn get(endpoint: &Endpoint, fingerprint: &str) -> Option<String> {
+    pub fn get(endpoint: &Endpoint, fingerprint: &str) -> Option<super::Secret> {
         passwords()
             .lock()
             .ok()?
             .get(&key(endpoint, fingerprint))
-            .cloned()
+            .map(|value| super::Secret {
+                value: value.as_str().to_owned(),
+                from_wallet: true,
+            })
     }
 
-    pub fn store(key: String, password: String) {
+    pub fn store(key: String, password: Zeroizing<String>) {
         if let Ok(mut passwords) = passwords().lock() {
             passwords.insert(key, password);
         }
@@ -593,7 +643,7 @@ pub struct ConnectionBrowserRust {
     /// The verified host key of the server asking for a password, for remembering it.
     secret_fingerprint: Option<String>,
     /// A password to remember once this connection logs in: its key and value.
-    pending_remember: Option<(String, String)>,
+    pending_remember: Option<(u64, String, zeroize::Zeroizing<String>)>,
     /// The server rejected the remembered password it was sent.
     remembered_rejected: bool,
     current_path: RemotePath,
@@ -606,6 +656,7 @@ pub struct ConnectionBrowserRust {
     /// Enter links to folders under their own name, not at their target.
     keep_link_paths: bool,
     transfers: transfers::Queue,
+    progress_rows: QVariant,
     transfer_rows: QVariant,
     queued_transfers: QVariant,
     failed_transfers: QVariant,
@@ -623,6 +674,9 @@ pub struct ConnectionBrowserRust {
     burst_tolerance: i32,
     invalid_replacement: QString,
     preallocate: bool,
+    verify_downloads: bool,
+    queue_saving: bool,
+    transfers_working: bool,
     transfers_running: bool,
     processing: bool,
     edited_names: QStringList,
@@ -641,6 +695,37 @@ impl ConnectionBrowserRust {
     }
 }
 
+impl ConnectionBrowserRust {
+    fn take_remembered(
+        &mut self,
+        request: u64,
+        success: bool,
+    ) -> Option<(u64, String, zeroize::Zeroizing<String>)> {
+        self.pending_remember
+            .take()
+            .filter(|(owner, ..)| *owner == request && success)
+    }
+}
+#[test]
+fn failed_or_superseded_request_cannot_remember_password() {
+    let mut state = ConnectionBrowserRust::default();
+    for (request, success) in [(2, true), (1, false)] {
+        state.pending_remember = Some((1, "scope".into(), zeroize::Zeroizing::new("test".into())));
+        assert!(state.take_remembered(request, success).is_none());
+        assert!(state.take_remembered(1, true).is_none());
+    }
+}
+fn proxy_kind(kind: i32) -> anyhow::Result<Option<ProxyKind>> {
+    match kind {
+        -1 => Err(anyhow::anyhow!("The proxy password is still loading")),
+        0 => Ok(None),
+        1 => Ok(Some(ProxyKind::Http)),
+        2 => Ok(Some(ProxyKind::Socks4)),
+        3 => Ok(Some(ProxyKind::Socks5)),
+        4 => Ok(Some(ProxyKind::Ssh)),
+        _ => Err(anyhow::anyhow!("Unknown proxy type")),
+    }
+}
 impl Default for ConnectionBrowserRust {
     fn default() -> Self {
         let entries = Snapshot::default();
@@ -701,6 +786,7 @@ impl Default for ConnectionBrowserRust {
             show_hidden: false,
             keep_link_paths: false,
             transfers: transfers::Queue::default(),
+            progress_rows: Default::default(),
             transfer_rows: QVariant::default(),
             queued_transfers: QVariant::default(),
             failed_transfers: QVariant::default(),
@@ -717,7 +803,10 @@ impl Default for ConnectionBrowserRust {
             upload_speed_limit: 100,
             burst_tolerance: 0,
             invalid_replacement: QString::from("_"),
+            verify_downloads: false,
             preallocate: false,
+            queue_saving: false,
+            transfers_working: false,
             transfers_running: false,
             processing: false,
             edited_names: QStringList::default(),
@@ -796,14 +885,17 @@ impl ffi::ConnectionBrowser {
             wallet_id: None,
         };
         // Keep the one-shot password out of reconnect options and recent sites.
-        let password = (!use_key && !password.is_empty()).then(|| password.to_string());
+        let password = (!use_key && !password.is_empty()).then(|| Secret {
+            value: password.to_string(),
+            from_wallet: false,
+        });
         self.begin_connection(options, password);
     }
 
     fn begin_connection(
         mut self: Pin<&mut Self>,
         options: ConnectionOptions,
-        password: Option<String>,
+        password: Option<Secret>,
     ) {
         self.as_mut().rust_mut().last_connection = Some(options.clone());
         self.as_mut().set_can_reconnect(true);
@@ -813,16 +905,18 @@ impl ffi::ConnectionBrowser {
     fn forget_reconnect(mut self: Pin<&mut Self>) {
         // Passwords remembered until the app closes go too, for every tab.
         remembered::clear();
-        // A live or starting connection still needs its options; forget it once it ends.
-        if *self.connected() || *self.busy() {
-            return;
+        self.as_mut().rust_mut().pending_remember = None;
+        self.as_mut().set_last_saved_site(QString::default());
+        if !*self.connected() && !*self.busy() {
+            self.as_mut().rust_mut().last_connection = None;
         }
-        self.as_mut().rust_mut().last_connection = None;
         self.set_can_reconnect(false);
     }
 
     fn reconnect(self: Pin<&mut Self>) {
-        if let Some(options) = self.rust().last_connection.clone() {
+        if *self.can_reconnect()
+            && let Some(options) = self.rust().last_connection.clone()
+        {
             self.start_connection(options, None);
         }
     }
@@ -830,7 +924,7 @@ impl ffi::ConnectionBrowser {
     fn start_connection(
         mut self: Pin<&mut Self>,
         options: ConnectionOptions,
-        mut password: Option<String>,
+        mut password: Option<Secret>,
     ) {
         if *self.mutating() {
             return;
@@ -842,6 +936,10 @@ impl ffi::ConnectionBrowser {
                 return;
             }
         };
+        let history = options
+            .remember_recent
+            .then(|| self.recent_generation())
+            .flatten();
         self.as_mut().disconnect_session();
         self.as_mut().set_busy(true);
         let via = match self.rust().dial_options.proxy() {
@@ -881,23 +979,22 @@ impl ffi::ConnectionBrowser {
                     result = &mut connection => break result,
                     Some(prompt) = prompt_rx.recv() => {
                         // Only the verified session can request its first password.
-                        let prompt = match prompt {
-                            Prompt::Secret { is_passphrase: false, retry: false, answer, .. }
-                                if password.is_some() => {
-                                let _ = answer.send(password.take().map(|value| Secret { value, from_wallet: false }));
+                        let cached = match &prompt {
+                            Prompt::Secret { is_passphrase: false, retry: false, verified_fingerprint: Some(fingerprint), .. }
+                                if password.is_none() && options.wallet_id.is_none() => remembered::get(&options.endpoint, fingerprint),
+                            _ => None,
+                        };
+                        let prompt = match (prompt, cached) {
+                            (Prompt::Secret { is_passphrase: false, retry: false, answer, .. }, _) if password.is_some() => {
+                                let _ = answer.send(password.take());
                                 continue;
                             }
-                            // A password remembered until the app closes. Sent as if it came from
-                            // the password storage, so a rejection asks again instead of failing.
-                            Prompt::Secret { is_passphrase: false, retry: false, verified_fingerprint: Some(fingerprint), answer, .. }
-                                if options.wallet_id.is_none()
-                                    && remembered::get(&options.endpoint, &fingerprint).is_some() => {
-                                let value = remembered::get(&options.endpoint, &fingerprint).unwrap_or_default();
-                                used_remembered = Some(fingerprint);
-                                let _ = answer.send(Some(Secret { value, from_wallet: true }));
+                            (Prompt::Secret { verified_fingerprint, answer, .. }, Some(secret)) => {
+                                used_remembered = verified_fingerprint;
+                                let _ = answer.send(Some(secret));
                                 continue;
                             }
-                            other => other,
+                            (other, _) => other,
                         };
                         let rejected = matches!(prompt, Prompt::Secret { retry: true, .. })
                             && used_remembered.take().is_some_and(|fingerprint| {
@@ -917,8 +1014,7 @@ impl ffi::ConnectionBrowser {
                 if object.rust().request != request {
                     return;
                 }
-                if let Some((key, value)) = object.as_mut().rust_mut().pending_remember.take()
-                    && result.is_ok()
+                if let Some((_, key, value)) = object.as_mut().rust_mut().take_remembered(request, result.is_ok())
                 {
                     remembered::store(key, value);
                 }
@@ -935,7 +1031,7 @@ impl ffi::ConnectionBrowser {
                         object.as_mut().rust_mut().active_site_limit = options.site_limit;
 
                         object.as_mut().report("Connected");
-                        if let Some(id) = options.profile_id {
+                        if *object.can_reconnect() && let Some(id) = options.profile_id {
                             object
                                 .as_mut()
                                 .set_last_saved_site(QString::from(id.to_string()));
@@ -943,8 +1039,8 @@ impl ffi::ConnectionBrowser {
                             object.as_mut().set_last_saved_site(QString::default());
                         }
                         object.as_mut().set_connected(true);
-                        if options.remember_recent {
-                            object.as_mut().remember_quickconnect(&options);
+                        if let Some(generation) = history {
+                            object.as_mut().remember_quickconnect(&options, generation);
                         }
                         if !options.local_start.is_empty() {
                             object
@@ -959,168 +1055,6 @@ impl ffi::ConnectionBrowser {
             });
         });
         self.rust_mut().task = Some(task);
-    }
-
-    fn show_prompt(mut self: Pin<&mut Self>, prompt: Prompt) {
-        match prompt {
-            Prompt::HostKey {
-                address,
-                algorithm,
-                fingerprint,
-                saved_fingerprint,
-                proxy,
-                answer,
-            } => {
-                self.as_mut().rust_mut().host_answer = Some(answer);
-                self.as_mut().report(match (proxy, saved_fingerprint.is_some()) {
-                    (false, true) => "Host key changed · Authentication blocked pending verification",
-                    (false, false) => "Waiting for host verification",
-                    (true, true) => "SSH proxy host key changed · Authentication blocked pending verification",
-                    (true, false) => "Waiting for SSH proxy host verification",
-                });
-                self.as_mut().set_host_prompt_proxy(proxy);
-                self.as_mut().set_saved_host_fingerprint(QString::from(
-                    saved_fingerprint.unwrap_or_default(),
-                ));
-                self.set_host_prompt(QString::from(format!(
-                    "{address}\n{algorithm}\n{fingerprint}"
-                )));
-            }
-            Prompt::Secret {
-                is_passphrase: _,
-                key_name,
-                verified_fingerprint,
-                retry,
-                answer,
-            } => {
-                let ticket = uuid::Uuid::new_v4().to_string();
-                let wallet = self.rust().last_connection.as_ref().and_then(|options| {
-                    let id = QString::from(options.wallet_id?.to_string());
-                    let fingerprint = verified_fingerprint.as_ref()?;
-                    if !self.wallet_reference_active(&id) {
-                        return None;
-                    }
-                    let scope = serde_json::to_string(&(&options.endpoint, fingerprint)).ok()?;
-                    Some((id, QString::from(scope)))
-                });
-                let (wallet_id, wallet_scope) = wallet.unwrap_or_default();
-                self.as_mut().set_wallet_id(wallet_id);
-                self.as_mut().set_wallet_scope(wallet_scope);
-                self.as_mut().set_wallet_retry(retry);
-                self.as_mut().set_secret_ticket(QString::from(ticket));
-                self.as_mut().rust_mut().secret_answer = Some(answer);
-                self.as_mut().report("Waiting for credentials");
-                // What the dialog shows: the server, and the key file for a passphrase.
-                let mut details = QMap::<QMapPair_QString_QVariant>::default();
-                if let Some(options) = self.rust().last_connection.as_ref() {
-                    let endpoint = &options.endpoint;
-                    for (key, value) in [
-                        ("host", endpoint.host().to_owned()),
-                        ("user", endpoint.user().to_owned()),
-                        (
-                            "siteId",
-                            options
-                                .profile_id
-                                .map(|id| id.to_string())
-                                .unwrap_or_default(),
-                        ),
-                    ] {
-                        details.insert(QString::from(key), QVariant::from(&QString::from(value)));
-                    }
-                    details.insert(
-                        QString::from("port"),
-                        QVariant::from(&i32::from(endpoint.port())),
-                    );
-                }
-                let rejected = std::mem::take(&mut self.as_mut().rust_mut().remembered_rejected);
-                details.insert(
-                    QString::from("rememberedRejected"),
-                    QVariant::from(&rejected),
-                );
-                // Only server passwords outside the password storage can be remembered.
-                let rememberable = key_name.is_none()
-                    && verified_fingerprint.is_some()
-                    && self
-                        .rust()
-                        .last_connection
-                        .as_ref()
-                        .is_some_and(|options| options.wallet_id.is_none());
-                details.insert(QString::from("canRemember"), QVariant::from(&rememberable));
-                self.as_mut().rust_mut().secret_fingerprint = if rememberable {
-                    verified_fingerprint.clone()
-                } else {
-                    None
-                };
-                details.insert(
-                    QString::from("keyName"),
-                    QVariant::from(&QString::from(key_name.clone().unwrap_or_default())),
-                );
-                self.as_mut().set_secret_details(QVariant::from(&details));
-                self.set_secret_prompt(QString::from(match key_name {
-                    Some(name) => format!("Passphrase for {name}"),
-                    None => "SFTP password".to_owned(),
-                }));
-            }
-            Prompt::Authenticating => self.report("Authenticating"),
-        }
-    }
-
-    fn accept_host(self: Pin<&mut Self>, trust: bool, save: bool) {
-        let decision = match (trust, save) {
-            (false, _) => TrustDecision::Reject,
-            (true, false) => TrustDecision::Once,
-            (true, true) => TrustDecision::Save,
-        };
-        self.answer_host(decision);
-    }
-
-    fn replace_host(self: Pin<&mut Self>) {
-        self.answer_host(TrustDecision::Replace);
-    }
-
-    fn answer_host(mut self: Pin<&mut Self>, decision: TrustDecision) {
-        let answer = self.as_mut().rust_mut().host_answer.take();
-        self.as_mut().set_host_prompt(QString::default());
-        self.set_saved_host_fingerprint(QString::default());
-        if let Some(answer) = answer {
-            let _ = answer.send(decision);
-        }
-    }
-
-    fn submit_secret(mut self: Pin<&mut Self>, secret: &QString, remember: bool) {
-        let fingerprint = self.as_mut().rust_mut().secret_fingerprint.take();
-        let pending = match (remember, fingerprint, self.rust().last_connection.as_ref()) {
-            (true, Some(fingerprint), Some(options)) => Some((
-                remembered::key(&options.endpoint, &fingerprint),
-                secret.to_string(),
-            )),
-            _ => None,
-        };
-        self.as_mut().rust_mut().pending_remember = pending;
-        self.answer_secret(secret, false);
-    }
-
-    fn submit_wallet_secret(self: Pin<&mut Self>, ticket: &QString, secret: &QString) -> bool {
-        if self.secret_ticket() != ticket
-            || self.rust().secret_answer.is_none()
-            || *self.wallet_retry()
-            || !self.wallet_reference_active(self.wallet_id())
-        {
-            return false;
-        }
-        self.answer_secret(secret, true);
-        true
-    }
-
-    fn answer_secret(mut self: Pin<&mut Self>, secret: &QString, from_wallet: bool) {
-        let answer = self.as_mut().rust_mut().secret_answer.take();
-        if let Some(answer) = answer {
-            let _ = answer.send(Some(Secret {
-                value: secret.to_string(),
-                from_wallet,
-            }));
-        }
-        self.set_secret_prompt(QString::default());
     }
 
     fn cancel(mut self: Pin<&mut Self>) {
@@ -1143,6 +1077,9 @@ impl ffi::ConnectionBrowser {
         self.as_mut().rust_mut().active_site_limit = None;
         self.as_mut().abort_request();
         // The global queue retains the session until its workers finish cancellation.
+        if !*self.can_reconnect() {
+            self.as_mut().rust_mut().last_connection = None;
+        }
         self.as_mut().rust_mut().session = None;
         self.as_mut().rust_mut().current_path = RemotePath::from(".");
         self.as_mut().rust_mut().entries.replace(Vec::new());
@@ -1163,6 +1100,7 @@ impl ffi::ConnectionBrowser {
             self.as_mut().authentication_finished(&ticket, false);
         }
         let mut state = self.as_mut().rust_mut();
+        state.pending_remember = None;
         state.request += 1;
         if let Some(task) = state.task.take() {
             task.abort();
@@ -1172,6 +1110,9 @@ impl ffi::ConnectionBrowser {
 
     fn finish_request(mut self: Pin<&mut Self>) {
         let mut state = self.as_mut().rust_mut();
+        state.pending_remember = None;
+        state.secret_fingerprint = None;
+        state.remembered_rejected = false;
         state.task = None;
         state.host_answer = None;
         state.secret_answer = None;
@@ -1332,7 +1273,13 @@ impl ffi::ConnectionBrowser {
             let Ok(mut lines) = pending.lock() else {
                 return;
             };
-            lines.push((label, text));
+            if lines.len() >= 1000 {
+                return;
+            }
+            lines.push((
+                label,
+                text.chars().filter(|c| !c.is_control()).take(640).collect(),
+            ));
             if lines.len() > 1 {
                 return;
             }
@@ -1343,7 +1290,6 @@ impl ffi::ConnectionBrowser {
                     .map(|mut lines| std::mem::take(&mut *lines))
                     .unwrap_or_default();
                 for (label, text) in lines {
-                    let text: String = text.chars().filter(|c| !c.is_control()).take(640).collect();
                     object.as_mut().push_message(Some(label), text);
                 }
                 object.publish_log();
@@ -1370,6 +1316,73 @@ impl ffi::ConnectionBrowser {
         }
     }
 
+    fn proxy_error(
+        &self,
+        kind: i32,
+        host: &QString,
+        port: i32,
+        user: &QString,
+        password: &QString,
+    ) -> QString {
+        let result = proxy_kind(kind).and_then(|kind| {
+            kind.map(|kind| {
+                Proxy::new(
+                    kind,
+                    &host.to_string(),
+                    port,
+                    &user.to_string(),
+                    &zeroize::Zeroizing::new(password.to_string()),
+                )
+            })
+            .transpose()
+        });
+        result
+            .err()
+            .map(|error| QString::from(format!("{error:#}")))
+            .unwrap_or_default()
+    }
+    fn valid_replacement(&self, text: &QString) -> bool {
+        let text = text.to_string();
+        let mut chars = text.chars();
+        chars
+            .next()
+            .is_some_and(fileclaw_sftp::local_names::valid_replacement)
+            && chars.next().is_none()
+    }
+    fn max_transfers(&self) -> i32 {
+        fileclaw_core::store::Limits::MAX
+    }
+    fn max_speed_kib(&self) -> i32 {
+        fileclaw_core::store::MAX_SPEED_KIB as i32
+    }
+    fn conflict_keys(&self) -> QStringList {
+        use fileclaw_core::store::ConflictAction::*;
+        let mut keys = QStringList::default();
+        for action in [
+            Ask,
+            Overwrite,
+            OverwriteIfNewer,
+            OverwriteIfSizeDiffers,
+            OverwriteIfSizeDiffersOrNewer,
+            Rename,
+            Skip,
+        ] {
+            keys.append(QString::from(action.key()));
+        }
+        keys
+    }
+    fn windows_reserved(&self) -> QString {
+        QString::from(fileclaw_sftp::local_names::WINDOWS_RESERVED)
+    }
+    fn proxy_password_host(&self) -> QString {
+        self.rust()
+            .dial_options
+            .proxy()
+            .and_then(Proxy::password_host)
+            .map(QString::from)
+            .unwrap_or_default()
+    }
+
     fn set_proxy(
         mut self: Pin<&mut Self>,
         kind: i32,
@@ -1377,25 +1390,22 @@ impl ffi::ConnectionBrowser {
         port: i32,
         user: &QString,
         password: &QString,
+        fingerprint: &QString,
     ) -> QString {
-        let kind = match kind {
-            -1 => Err(anyhow::anyhow!("The proxy password is still loading")),
-            0 => Ok(None),
-            1 => Ok(Some(ProxyKind::Http)),
-            2 => Ok(Some(ProxyKind::Socks4)),
-            3 => Ok(Some(ProxyKind::Socks5)),
-            4 => Ok(Some(ProxyKind::Ssh)),
-            _ => Err(anyhow::anyhow!("Unknown proxy type")),
-        };
+        let kind = proxy_kind(kind);
         let proxy = kind.and_then(|kind| {
             kind.map(|kind| {
-                Proxy::new(
+                let proxy = Proxy::new(
                     kind,
                     &host.to_string(),
                     port,
                     &user.to_string(),
                     &password.to_string(),
-                )
+                )?;
+                if kind == ProxyKind::Ssh && !fingerprint.is_empty() {
+                    proxy.bind_password(&fingerprint.to_string())?;
+                }
+                Ok(proxy)
             })
             .transpose()
         });
@@ -1465,332 +1475,4 @@ impl ffi::ConnectionBrowser {
         self.as_mut().set_message_log(QString::from(log.join("\n")));
         self.set_diagnostic_log(QString::from(diagnostic.join("\n")));
     }
-
-    fn navigate(self: Pin<&mut Self>, path: &QString) {
-        let path = path.to_string();
-        let current = &self.rust().current_path;
-        let target = if path == current.to_string_lossy() {
-            current.clone()
-        } else if path.starts_with('/') {
-            RemotePath::from(path)
-        } else {
-            current.join(path)
-        };
-        self.load(target);
-    }
-
-    fn resolve_link(mut self: Pin<&mut Self>, id: &QString, preview: bool) {
-        if *self.busy() {
-            return;
-        }
-        let Some(session) = self.rust().session.clone() else {
-            return;
-        };
-        let Ok(entry) = self.rust().entries.entry(id) else {
-            return;
-        };
-        if entry.kind != EntryKind::Link {
-            return;
-        }
-        let path = self.rust().current_path.join(&entry.name);
-        let id = id.to_string();
-        let Ok(runtime) = runtime() else {
-            self.report("Error · Cannot start symbolic link lookup");
-            return;
-        };
-        if !preview {
-            self.as_mut().abort_request();
-            self.as_mut().set_busy(true);
-            self.as_mut().report(format!("Resolving link · {path}"));
-        }
-        let request = self.rust().request;
-        let qt_thread = self.qt_thread();
-        let task = runtime.spawn(async move {
-            let result = session.resolve_link(path.clone()).await;
-            let _ = qt_thread.queue(move |mut object| {
-                if object.rust().request != request {
-                    return;
-                }
-                if !preview {
-                    object.as_mut().finish_request();
-                }
-                let id = QString::from(id);
-                if object.rust().request != request || object.rust().entries.entry(&id).is_err() {
-                    return;
-                }
-                match result {
-                    Ok(target) => {
-                        object
-                            .as_mut()
-                            .report(format!("Symbolic link · {path} → {}", target.path));
-                        if preview {
-                            return;
-                        }
-                        let folder = target.kind == EntryKind::Directory;
-                        object.as_mut().rust_mut().active_link = Some((id.clone(), target));
-                        object.as_mut().link_resolved(&id, folder);
-                        object.rust_mut().active_link = None;
-                    }
-                    Err(error) => object.report(format!("Error · Cannot follow {path}: {error:#}")),
-                }
-            });
-        });
-        if !preview {
-            self.rust_mut().task = Some(task);
-        }
-    }
-
-    fn enter_directory(self: Pin<&mut Self>, entry_id: &QString) {
-        let Ok((path, EntryKind::Directory, _)) = self.rust().remote_source(entry_id) else {
-            return;
-        };
-        // Enter a link to a folder under its own name, so the
-        // path and history stay where the user went and ".." comes back here.
-        let path = match self.rust().entries.entry(entry_id) {
-            Ok(entry) if entry.kind == EntryKind::Link && self.rust().keep_link_paths => {
-                self.rust().current_path.join(&entry.name)
-            }
-            _ => path,
-        };
-        self.load(path);
-    }
-
-    fn toggle_tree_folder(mut self: Pin<&mut Self>, node_id: &QString) {
-        if *self.mutating() {
-            return;
-        }
-        let Some(path) = self.rust().tree.path_for(node_id) else {
-            return;
-        };
-        let Some(session) = self.rust().session.clone() else {
-            return;
-        };
-        let Ok(runtime) = runtime() else { return };
-        let fetch = self.as_mut().rust_mut().tree.toggle(&path);
-        self.as_mut().publish_tree();
-        let Some(fetch) = fetch else { return };
-        let show_hidden = self.rust().show_hidden;
-        let keep_links = self.rust().keep_link_paths;
-        let tree_reads = self.rust().tree_reads.clone();
-        let qt_thread = self.qt_thread();
-        runtime.spawn(async move {
-            let Ok(_permit) = tree_reads.acquire_owned().await else { return };
-            let result = session.directory(path.clone(), keep_links).await.and_then(|(actual, entries)| {
-                anyhow::ensure!(actual == path, "The remote folder resolved to a different path. Refresh the parent directory.");
-                Ok(entries.into_iter().filter(|entry| {
-                    (entry.kind.is_dir() || (keep_links && entry.details.link_to_directory))
-                        && visible_name(&entry.name, show_hidden)
-                }).map(|entry| path.join(entry.name)).collect())
-            });
-            let _ = qt_thread.queue(move |mut object| {
-                let (children, error) = match result {
-                    Ok(children) => (Some(children), None),
-                    Err(error) => (None, Some(error)),
-                };
-                if object.as_mut().rust_mut().tree.complete_fetch(&path, fetch, children) {
-                    object.as_mut().publish_tree();
-                    if let Some(error) = error {
-                        object.report(format!("Error · Expanding {path}: {error:#}"));
-                    }
-                }
-            });
-        });
-    }
-
-    fn open_tree_folder(self: Pin<&mut Self>, node_id: &QString) {
-        if let Some(path) = self.rust().tree.path_for(node_id) {
-            self.load(path);
-        }
-    }
-
-    fn create_directory(self: Pin<&mut Self>, revision: &QString, name: &QString) {
-        let change = self.rust().entries.create_directory(revision, name);
-        self.change(change);
-    }
-
-    fn rename_entry(self: Pin<&mut Self>, entry_id: &QString, name: &QString) {
-        let change = self.rust().entries.rename(entry_id, name);
-        self.change(change);
-    }
-
-    fn delete_entries(self: Pin<&mut Self>, entry_ids: &QStringList) {
-        let change = self.rust().entries.delete(entry_ids);
-        self.change(change);
-    }
-
-    fn change(mut self: Pin<&mut Self>, change: anyhow::Result<FileChange<RemotePath>>) {
-        if *self.busy() {
-            return;
-        }
-        let Some(session) = self.rust().session.clone() else {
-            return;
-        };
-        let Ok(runtime) = runtime() else { return };
-        let change = match change {
-            Ok(change) => change,
-            Err(error) => {
-                self.report(format!("Error · {error:#}"));
-                return;
-            }
-        };
-        let path = self.rust().current_path.clone();
-        let keep_links = self.rust().keep_link_paths;
-        let qt_thread = self.qt_thread();
-        self.as_mut().set_mutating(true);
-        self.as_mut().set_busy(true);
-        self.as_mut()
-            .set_status(QString::from("Updating remote directory…"));
-        let task = runtime.spawn(async move {
-            let result = session.change(&path, &change).await;
-            let message = match &result {
-                Ok(()) => change.success_message(),
-                Err(error) => format!("Error · {error:#}"),
-            };
-            let listing = session.directory(path, keep_links).await;
-            let _ = qt_thread.queue(move |mut object| {
-                object.as_mut().set_mutating(false);
-                let changed = result.is_ok() && listing.is_ok();
-                object.as_mut().apply_listing(listing, Some(message));
-                if changed && let Some(id) = object.rust().entries.changed_id(&change) {
-                    object.connection_entry_changed(&id);
-                }
-            });
-        });
-        self.rust_mut().task = Some(task);
-    }
-
-    fn refresh(self: Pin<&mut Self>) {
-        let path = self.rust().current_path.clone();
-        self.load(path);
-    }
-
-    fn set_show_hidden(mut self: Pin<&mut Self>, show: bool) {
-        if *self.mutating() {
-            return;
-        }
-        self.as_mut().rust_mut().show_hidden = show;
-        self.as_mut().rust_mut().tree.clear();
-        self.as_mut().publish_tree();
-        if *self.connected() {
-            self.refresh();
-        }
-    }
-
-    fn load(mut self: Pin<&mut Self>, target: RemotePath) {
-        if *self.mutating() {
-            return;
-        }
-        let Some(session) = self.rust().session.clone() else {
-            return;
-        };
-        let Ok(runtime) = runtime() else { return };
-        self.as_mut().abort_request();
-        self.as_mut().set_busy(true);
-        self.as_mut()
-            .set_status(QString::from("Reading remote directory…"));
-        let request = self.rust().request;
-        let keep_links = self.rust().keep_link_paths;
-        let qt_thread = self.qt_thread();
-        let task = runtime.spawn(async move {
-            let result = session.directory(target, keep_links).await;
-            let _ = qt_thread.queue(move |object| {
-                if object.rust().request == request {
-                    object.apply_listing(result, None);
-                }
-            });
-        });
-        self.rust_mut().task = Some(task);
-    }
-
-    fn apply_listing(
-        mut self: Pin<&mut Self>,
-        listing: anyhow::Result<(RemotePath, Vec<RemoteEntry>)>,
-        message: Option<String>,
-    ) {
-        let (path, entries) = match listing {
-            Ok(listing) => listing,
-            Err(error) => {
-                if let Some(message) = message {
-                    self.as_mut().rust_mut().entries.replace(Vec::new());
-                    self.as_mut().publish_rows();
-                    self.as_mut().report(message);
-                }
-                self.as_mut().finish_request();
-                self.report(format!("Error · {error:#}"));
-                return;
-            }
-        };
-        let show_hidden = self.rust().show_hidden;
-        let keep_links = self.rust().keep_link_paths;
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| visible_name(&entry.name, show_hidden))
-            .map(|entry| {
-                let kind = if entry.kind.is_dir() {
-                    EntryKind::Directory
-                } else if entry.kind.is_symlink() {
-                    EntryKind::Link
-                } else if entry.kind.is_file() {
-                    EntryKind::File
-                } else {
-                    EntryKind::Other
-                };
-                let size = entry.size.filter(|_| kind == EntryKind::File);
-                Entry {
-                    name: entry.name,
-                    details: entry.details,
-                    kind,
-                    size,
-                }
-            })
-            .collect();
-        let count = entries.len();
-        let directories = entries
-            .iter()
-            // With link paths kept, links to folders too, so a folder entered through one has
-            // its place in the tree.
-            .filter(|entry| {
-                entry.kind == EntryKind::Directory
-                    || (keep_links
-                        && entry.kind == EntryKind::Link
-                        && entry.details.link_to_directory)
-            })
-            .map(|entry| path.join(&entry.name))
-            .collect();
-        self.as_mut()
-            .rust_mut()
-            .tree
-            .show_directory(&path, directories);
-        self.as_mut().rust_mut().entries.replace(entries);
-        self.as_mut().rust_mut().current_path = path.clone();
-        self.as_mut()
-            .set_remote_path(QString::from(path.to_string_lossy().as_ref()));
-        self.as_mut().publish_rows();
-        self.as_mut().publish_tree();
-        self.as_mut().finish_request();
-        self.report(message.unwrap_or_else(|| format!("Connected · {count} remote entries")));
-    }
-
-    fn publish_rows(mut self: Pin<&mut Self>) {
-        let listing = self
-            .as_mut()
-            .rust_mut()
-            .entries
-            .publish(|name| name.to_string_lossy().into_owned());
-        let revision = self.rust().entries.revision();
-        self.as_mut().set_revision(revision);
-        self.set_listing(listing);
-    }
-
-    fn publish_tree(mut self: Pin<&mut Self>) {
-        let mut state = self.as_mut().rust_mut();
-        let current = state.current_path.clone();
-        let rows = state.tree.rows(&current);
-        self.set_tree_rows(rows);
-    }
-}
-
-fn visible_name(name: &RemotePath, show_hidden: bool) -> bool {
-    let bytes = name.as_bytes();
-    is_basename(bytes) && (show_hidden || !bytes.starts_with(b"."))
 }

@@ -31,6 +31,32 @@ Item {
         tab.connect_to("127.0.0.1", user, port, "file://" + fixture + "/client_key", true, "", scratch + "/trust");
     }
 
+    TestCase {
+        name: "QuickconnectPrivacy"
+        ConnectionBrowser {
+            id: connecting
+            onHostPromptChanged: if (hostPrompt) accept_host(true, false)
+        }
+        ConnectionBrowser { id: clearing }
+        function test_clearDuringConnection() {
+            if (!root.ready) skip(root.skipReason);
+            const scratch = files.scratch();
+            const path = scratch + "/sites.json";
+            connecting.initialize_sites(path);
+            clearing.initialize_sites(path);
+            root.connect(connecting, scratch);
+            verify(connecting.busy);
+            verify(clearing.clear_recent_sites());
+            tryVerify(() => connecting.connected && !connecting.busy, 20000);
+            compare(JSON.parse(files.read(path)).recent.length, 0);
+            connecting.disconnect();
+            root.connect(connecting, scratch);
+            tryVerify(() => connecting.connected && !connecting.busy, 20000);
+            compare(JSON.parse(files.read(path)).recent.length, 1);
+            connecting.disconnect();
+        }
+    }
+
     // The entry ID of `name` in a listing, of the given kind if one is named.
     function entryId(model, name, kind) {
         for (let row = 0; row < model.count; ++row) {
@@ -131,6 +157,13 @@ Item {
         LocalBrowser { id: disk }
         FileListModel { id: diskModel; listing: disk.listing }
         FileEditor { id: editor }
+        // Drive pause acknowledgements just as the transfer pane does.
+        Timer {
+            interval: 100
+            repeat: true
+            running: editQueue.transfersRunning
+            onTriggered: editQueue.sample_transfer_progress()
+        }
         SignalSpy { id: completed; target: editQueue; signalName: "transferCompleted" }
         SignalSpy { id: modified; target: editor; signalName: "modified" }
         SignalSpy { id: remoteLinks; target: editTab; signalName: "linkResolved" }
@@ -157,16 +190,38 @@ Item {
             verify(files.makeExecutable(script));
             const settings = { editorMode: 0, useAssociations: false, associations: "txt \"" + script + "\" %f \"two words\"" };
 
+            // Opening an editor must leave unrelated uploads paused.
+            disk.navigate(scratch);
+            tryVerify(() => !disk.busy && disk.path.length > 0);
+            const paused = root.randomName("paused-upload");
+            verify(files.makeFile(scratch + "/" + paused, 512 * 1024));
+            editQueue.apply_transfer_settings(1, 1, 1, "ask", "ask");
+            verify(editQueue.apply_transfer_options(true, 64, 1, 0, "_", false));
+            editQueue.queue_selection(editTab, disk, [scratch + "/" + paused], true, true, true);
+            tryVerify(() => editQueue.transfersRunning && !editQueue.queueSaving
+                      && Number(editQueue.progressRows[editQueue.transferRows[0]?.id]?.bytes) > 0, 10000);
+            editQueue.process_queue(false);
+            tryVerify(() => !editQueue.transfersWorking && editQueue.transfersRunning, 10000);
+
             // Edit → download into a folder of its own.
             const directory = editor.newDirectory();
             verify(directory && files.entries(directory).length === 0, "an empty edit folder is made");
             editQueue.set_auto_remove_successful(true);
             const reply = editQueue.edit_remote_file(editTab, root.entryId(editRemote, "edit me\there.txt"), directory);
+            verify(editQueue.queueSaving);
             verify(reply.edit && reply.job && reply.local, "the download is queued");
             compare(reply.local, directory + "/edit me\there.txt", "the copy keeps spaces and a tab in the remote name");
             tryVerify(() => completed.count === 1 && completed.signalArguments[0][2] === reply.job, 20000, "the download finishes");
+            verify(!editQueue.processing);
+            tryVerify(() => !editQueue.queueSaving && editQueue.queuedTransfers.length === 1
+                      && !editQueue.transferRows.some(row => row.id === reply.job), 10000);
+            verify(!files.exists(root.fixture + "/remote/" + paused));
+            tryVerify(() => !editQueue.queueSaving);
+            verify(!editQueue.transfersWorking && editQueue.transfersRunning);
             compare(readyPaths, [reply.local], "the editor receives the complete path");
             compare(files.read(reply.local), "first line\n");
+
+            compare(editQueue.unuploaded_edit_names().length, 0, "reading a copy needs no quit warning");
 
             // Open with the association and watch, as Main.qml does after the download.
             editor.watch(reply.local);
@@ -176,6 +231,8 @@ Item {
             compare(modified.count, 1, "the change is reported once");
             compare(modified.signalArguments[0][0], reply.local);
             compare(files.read(reply.local), "first line\nedited in \"two words\"\n", "the program got the file and the quoted argument");
+
+            compare(editQueue.unuploaded_edit_names()[0], "edit me\there.txt", "warn even before the change is reported");
 
             // Yes on "File has changed" with Finish editing ticked.
             editQueue.edited_file_changed(reply.local);
@@ -188,15 +245,66 @@ Item {
             compare(files.read(remoteFile), files.read(reply.local), "the server has the edited file");
             verify(uploadedNames.length === 1 && discardedPaths.length === 1 && discardedPaths[0] === reply.local
                    && editQueue.editedNames.length === 0, "only a published upload finishes the edit");
+            tryVerify(() => !editQueue.queueSaving && !editQueue.transfersWorking && editQueue.transfersRunning);
+            verify(!files.exists(root.fixture + "/remote/" + paused));
+            editQueue.stop_and_remove_all();
+            tryVerify(() => !editQueue.queueSaving && !editQueue.transfersRunning && !editQueue.transferRows.length, 10000);
+            verify(editQueue.apply_transfer_options(false, 64, 1, 0, "_", false));
             editor.discard(discardedPaths[0]);
             verify(!files.exists(directory), "finishing removes the copy and its folder");
             compare(editQueue.upload_edited_file(reply.edit, false), "", "a finished edit cannot be uploaded again");
 
+            // Same-size remote changes still need explicit conflict resolution.
+            const next = editQueue.edit_remote_file(editTab, root.entryId(editRemote, "edit me\there.txt"), editor.newDirectory());
+            tryVerify(() => readyPaths.length === 2, 10000);
+            const external = "x".repeat(files.read(remoteFile).length);
+            verify(files.write(remoteFile, external));
+            verify(files.write(next.local, "my revision"));
+            editQueue.edited_file_changed(next.local);
+            verify(editQueue.upload_edited_file(next.edit, true));
+            tryVerify(() => editQueue.transferRows[0]?.canResolve, 10000);
+            compare(files.read(remoteFile), external);
+            compare(files.read(next.local), "my revision");
+            editQueue.resolve_transfer(editQueue.transferRows[0].id, "skip", "", false);
+            tryVerify(() => !editQueue.queueSaving);
+            // Keep editing after a rename. Both the digest and destination must follow it.
+            const copy = root.randomName("renamed-");
+            const renamed = root.fixture + "/remote/" + copy;
+            verify(files.remove(next.local));
+            const retry = editQueue.upload_edited_file(next.edit, false);
+            verify(retry);
+            tryVerify(() => editQueue.transferRows.some(row => row.id === retry && row.canRetry), 10000);
+            verify(files.write(next.local, "my revision"));
+            verify(!editQueue.processing);
+            editQueue.retry_transfer(retry);
+            tryVerify(() => editQueue.transferRows.some(row => row.id === retry && row.canResolve), 10000);
+            editQueue.resolve_transfer(retry, "rename", copy, false);
+            tryVerify(() => !editQueue.queueSaving && uploadedNames.includes(copy), 10000);
+            compare(files.read(renamed), "my revision");
+            const revision = "z".repeat(8192);
+            verify(editQueue.apply_transfer_options(true, 64, 4, 0, "_", false));
+            verify(files.write(next.local, revision));
+            editQueue.edited_file_changed(next.local);
+            compare(editQueue.edit_prompt().name, copy);
+            const last = editQueue.upload_edited_file(next.edit, true);
+            verify(last);
+            tryVerify(() => editQueue.progressRows[last]?.status === "Transferring" && !editQueue.processing, 10000);
+            tryVerify(() => !editQueue.queueSaving && discardedPaths.includes(next.local), 10000);
+            compare(files.read(renamed), revision);
+            compare(files.read(remoteFile), external);
+            editor.discard(next.local);
+            verify(files.remove(renamed));
             root.checkLinks(this, disk, diskModel, root.fixture + "/local", id => disk.file_path(id) !== "", localLinks);
             root.checkLinks(this, editTab, editRemote, root.fixture + "/remote",
                             id => { const r = editQueue.edit_remote_file(editTab, id, scratch); return r !== undefined && r !== null; },
                             remoteLinks);
+            verify(editTab.canReconnect);
+            editTab.forget_reconnect();
+            verify(!editTab.canReconnect);
             editTab.disconnect();
+            verify(!editTab.canReconnect);
+            editTab.reconnect();
+            verify(!editTab.busy);
             files.remove(remoteFile);
         }
     }
@@ -261,6 +369,8 @@ Item {
             onHostPromptChanged: if (hostPrompt) accept_host(true, false)
         }
         LocalBrowser { id: queueLocal }
+        SignalSpy { id: conflicts; target: queue; signalName: "transferConflict" }
+        SignalSpy { id: destinations; target: queue; signalName: "destinationChanged" }
         SignalSpy { id: finished; target: queue; signalName: "queueFinished" }
         // The queue pane, reading the rows the bridge publishes for each tab.
         TransferQueue {
@@ -286,26 +396,40 @@ Item {
             tryVerify(() => queue.queueReady && !queueTab.busy && queueTab.connected, 20000, "connected");
             queueTab.navigate(remote);
             tryVerify(() => queueTab.remotePath === remote, 20000, "isolated remote directory");
-            queue.attach_session(queueTab, 1);
             const one = scratch + "/one", two = scratch + "/two", three = scratch + "/three";
             verify(files.makeFile(one, 512 * 1024) && files.makeFile(two, 512 * 1024));
             queueLocal.navigate(scratch);
             tryVerify(() => !queueLocal.busy, 20000, "local directory ready");
 
             queue.queue_selection(queueTab, queueLocal, [one, two], true, true, false);
-            tryVerify(() => ids("queued").length === 2, 20000, "queued two files");
+            verify(queue.queueSaving);
+            tryVerify(() => !queue.queueSaving && ids("queued").length === 2, 20000, "queued two files");
             compare(queueView.waiting, 2);
+            verify(queue.transferRows.every(row => row.status === "Waiting for the original site"));
+            queue.attach_session(queueTab, 1);
+            queue.attach_session(queueTab, 2);
+            verify(queue.transferRows.every(row => row.status === "Queued"),
+                   "a repeated site updates every cached row");
             queue.set_transfer_conflict_action([ids("queued")[0]], "skip");
-            compare(queue.transferRows[0].conflictAction, "skip");
+            tryVerify(() => !queue.queueSaving && queue.transferRows[0].conflictAction === "skip");
             compare(queue.transferRows[1].conflictAction, "ask");
             queue.set_transfer_priorities(ids("queued"), "high");
-            verify(queue.transferRows.every(row => row.priority === "high"));
+            tryVerify(() => !queue.queueSaving && queue.transferRows.every(row => row.priority === "high"));
             queue.cancel_transfer(ids("queued")[0]);
+            tryVerify(() => !queue.queueSaving && ids("failed").length === 1);
             queue.requeue_transfers(ids("failed"));
             tryVerify(() => ids("queued").length === 2, 20000, "reset a cancelled job");
             verify(queue.transferRows.every(row => row.conflictAction === "ask"));
+            // Dispatch must wake after the last write fails validation.
+            queue.set_transfer_priorities(ids("queued"), "high");
+            queue.retry_transfer("00000000-0000-0000-0000-000000000001");
+            verify(queue.queueSaving);
             queue.process_queue(true);
+            tryVerify(() => !queue.queueSaving && queue.transferError.includes("no longer available"));
             tryVerify(() => ids("successful").length === 2 && finished.count === 1, 20000, "one completion per batch");
+            compare(destinations.count, 4);
+            compare(destinations.signalArguments.map(args => args[1]).sort(), [1, 1, 2, 2]);
+            verify(destinations.signalArguments.every(args => args[0] && args[2] === remote));
             compare(queueView.waiting, 0);
             compare(queueView.rowsIn("successful").map(row => row.id).sort(), ids("successful").sort());
             queue.process_queue(false);
@@ -316,7 +440,8 @@ Item {
             queue.process_queue(true);
             tryVerify(() => queue.transferRows.length === 0 && finished.count === 2, 20000, "automatically removed successful rows");
 
-            queue.apply_transfer_options(true, 1, 1, 0, "_", false);
+            verify(queue.apply_transfer_options(true, 1, 1, 0, "_", false));
+            tryVerify(() => !queue.queueSaving && queue.speedLimits);
             verify(files.copy(one, three));
             queue.queue_selection(queueTab, queueLocal, [three], true, true, true);
             tryVerify(() => queue.transfersRunning, 20000, "started a throttled upload");
@@ -333,8 +458,19 @@ Item {
             queue.process_queue(true);
             queue.queue_selection(queueTab, queueLocal, [four], true, true, true);
             tryVerify(() => queue.transfersRunning, 20000, "started another throttled upload");
-            tryVerify(() => Number(queue.transferRows[0]?.elapsed) >= 2, 20000, "elapsed time ticks");
-            tryVerify(() => Number(queue.transferRows[0]?.bytes) > 0, 20000, "bytes reported");
+            tryVerify(() => Number(queueView.current(queue.transferRows[0])?.elapsed) >= 2, 20000, "elapsed time ticks");
+            tryVerify(() => Number(queueView.current(queue.transferRows[0])?.bytes) > 0, 20000, "bytes reported");
+            queueView.sortColumn = 5;
+            const stableRows = queueView.layoutRows;
+            const activeRow = stableRows[0];
+            tryVerify(() => Number(queueView.current(activeRow).bytes) > 0, 10000);
+            verify(queueView.layoutRows === stableRows);
+            queueView.sortColumn = -1;
+            verify(queue.transfersWorking);
+            queue.process_queue(false);
+            tryVerify(() => !queue.transfersWorking && queue.transfersRunning, 10000, "paused workers allow sleep");
+            queue.process_queue(true);
+            tryVerify(() => queue.transfersWorking, 10000, "resume inhibits sleep");
             // Starting at once keeps normal priority, and a running transfer's can be changed.
             compare(queue.transferRows[0].priority, "normal");
             verify(queue.transferRows[0].canPrioritize);
@@ -344,18 +480,37 @@ Item {
             tryVerify(() => !queue.transfersRunning && queue.transferRows.length === 0, 20000,
                       "removed a running transfer");
 
+            conflicts.clear();
             // A real conflict carries both sides' size and time, and "if different size" skips
             // a file of the same size.
-            queue.apply_transfer_options(false, 0, 0, 0, "_", false);
+            verify(!queue.apply_transfer_options(false, 0, 0, 0, "_", false));
+            tryVerify(() => !queue.queueSaving && queue.speedLimits);
+            verify(queue.apply_transfer_options(false, 1, 1, 0, "_", false));
+            tryVerify(() => !queue.queueSaving && !queue.speedLimits);
             queue.queue_selection(queueTab, queueLocal, [one], true, true, true);
             tryVerify(() => queue.transferRows[0]?.canResolve, 20000, "a destination conflict");
             const conflicted = queue.transferRows[0];
+            tryCompare(conflicts, "count", 1);
+            const prompt = conflicts.signalArguments[0];
+            compare(prompt[0], conflicted.id);
+            compare(prompt[1], conflicted.destination);
+            compare(prompt[2], true);
+            compare(prompt[4], conflicted.source);
             compare(conflicted.sourceSize, String(512 * 1024));
             compare(conflicted.targetSize, String(512 * 1024));
             verify(Number(conflicted.sourceModified) > 0 && Number(conflicted.targetModified) > 0);
+            const beforeSkip = finished.count;
             queue.resolve_transfer_always(conflicted.id, "size", "", true, false);
+            // The final conflict is resolved while an unrelated settings write remains.
+            queue.apply_transfer_settings(2, 1, 1, "ask", "ask");
+            verify(queue.queueSaving);
+            tryVerify(() => !queue.queueSaving && queue.transferLimit === 2);
             tryVerify(() => queue.transferRows[0]?.status === "Skipped", 20000, "skipped the same size");
-            queue.remove_transfers([queue.transferRows[0].id]);
+            compare(finished.count, beforeSkip + 1);
+            compare(queue.clear_queue(), 0);
+            verify(queue.queueSaving);
+            tryVerify(() => !queue.queueSaving && !queue.transferRows.length);
+            compare(finished.count, beforeSkip + 1);
             queueTab.disconnect();
             files.remove(remote);
         }
@@ -399,12 +554,12 @@ Item {
             compare(row.ownerNames, files.ownerNames(download), "rows have the owner and group names");
             compare(row.owner, files.ownerIds(download), "rows have the numeric IDs");
 
-            // Library messages at Debug; the agent client and raw packet traces never appear.
+            // Session-specific SFTP messages at Debug; the agent client and raw packet traces never appear.
             debugTab.set_debug_options(4, false);
             const before = count("\n");
             debugTab.create_directory(debugTab.revision, "made by debug test");
             tryVerify(() => has("^Command:  mkdir \".*/made by debug test\"$"), 20000, "folder commands are logged");
-            tryVerify(() => has("^Debug:    russh"), 20000, "Debug shows the SSH library's messages");
+            tryVerify(() => has("^Debug:    SFTP READDIR · [0-9]+ entries in [0-9]+ µs"), 20000, "Debug shows this session’s directory read");
             verify(!has("^Debug:.*agent") && !has("packet_length|writing, seqn|read_exact|buf.len"), "no agent or packet-buffer records");
             verify(count("\n") > before, "the log grows");
             tryVerify(() => !debugTab.mutating && !debugTab.busy, 20000, "the folder change finishes");

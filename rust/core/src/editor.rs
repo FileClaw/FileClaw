@@ -9,8 +9,8 @@
 
 use crate::command;
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 /// What the desktop knows. The app asks KDE Frameworks; tests answer
 /// themselves.
@@ -184,30 +184,37 @@ pub fn program_exists(program: &str) -> bool {
     })
 }
 
-/// When a file last changed and how big it is; equal stamps mean no change.
+/// Shared by the watcher and the upload completion check. Atomic saves can
+/// preserve size and mtime while replacing the file behind the same path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    modified: Option<SystemTime>,
+pub(crate) struct LocalVersion {
+    device: u64,
+    inode: u64,
     size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some(Stamp {
-        modified: metadata.modified().ok(),
-        size: metadata.len(),
+pub(crate) fn local_version(path: &Path) -> Option<LocalVersion> {
+    let m = path.symlink_metadata().ok()?;
+    m.is_file().then(|| LocalVersion {
+        device: m.dev(),
+        inode: m.ino(),
+        size: m.len(),
+        modified: (m.mtime(), m.mtime_nsec()),
+        changed: (m.ctime(), m.ctime_nsec()),
     })
 }
 
 /// Opened copies, checked for changes.
 #[derive(Default)]
 pub struct Watcher {
-    files: HashMap<PathBuf, Option<Stamp>>,
+    files: HashMap<PathBuf, Option<LocalVersion>>,
 }
 
 impl Watcher {
     pub fn watch(&mut self, path: &Path) {
-        self.files.insert(path.to_owned(), stamp(path));
+        self.files.insert(path.to_owned(), local_version(path));
     }
 
     pub fn unwatch(&mut self, path: &Path) {
@@ -223,7 +230,9 @@ impl Watcher {
         let mut changed = Vec::new();
         for (path, seen) in &mut self.files {
             // Editors that save by replacing the file leave it missing for a moment.
-            let Some(now) = stamp(path) else { continue };
+            let Some(now) = local_version(path) else {
+                continue;
+            };
             if *seen != Some(now) {
                 *seen = Some(now);
                 changed.push(path.clone());
@@ -368,6 +377,32 @@ mod tests {
         assert!(program_exists("/bin/sh"));
         assert!(!program_exists("fileclaw-no-such-program"));
         assert!(!program_exists("/etc/hostname"));
+    }
+
+    #[test]
+    fn watcher_detects_same_size_saves_with_preserved_mtime() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("edit");
+        std::fs::write(&path, "one")?;
+        let original = path.metadata()?.modified()?;
+        let mut watcher = Watcher::default();
+        watcher.watch(&path);
+        let replacement = dir.path().join("pending");
+        std::fs::write(&replacement, "two")?;
+        std::fs::File::open(&replacement)?.set_modified(original)?;
+        std::fs::rename(replacement, &path)?;
+        assert_eq!(watcher.changed(), std::slice::from_ref(&path));
+        assert!(watcher.changed().is_empty());
+
+        // Allow a distinct ctime for the in-place write on the test filesystem.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for text in ["abc", "def", "ghi"] {
+            std::fs::write(&path, text)?;
+            std::fs::File::open(&path)?.set_modified(original)?;
+        }
+        assert_eq!(watcher.changed(), [path]);
+        assert!(watcher.changed().is_empty());
+        Ok(())
     }
 
     #[test]

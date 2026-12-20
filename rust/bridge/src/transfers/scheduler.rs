@@ -1,0 +1,345 @@
+//! Dispatch, worker lifecycle and completion notifications.
+use super::*;
+impl ffi::ConnectionBrowser {
+    pub(crate) fn dispatch_transfer(self: Pin<&mut Self>) {
+        self.dispatch(true);
+    }
+
+    /// Start every eligible job, then publish the rows. With `publish_now` false and
+    /// transfers still running, the next progress sample publishes them instead.
+    fn dispatch(mut self: Pin<&mut Self>, publish_now: bool) {
+        if (*self.processing() || !self.rust().transfers.requested_edits.is_empty())
+            && *self.queue_ready()
+            && !self.as_mut().start_eligible()
+        {
+            return;
+        }
+        if publish_now || self.rust().transfers.active.is_empty() {
+            if !self.as_mut().flush_successes() {
+                self.publish_transfers();
+            }
+        } else {
+            self.rust_mut().transfers.rows_stale = true;
+        }
+    }
+
+    pub(super) fn flush_successes(mut self: Pin<&mut Self>) -> bool {
+        if self.rust().transfers.successful_removals.is_empty() || !*self.queue_ready() {
+            return false;
+        }
+        let ids = std::mem::take(&mut self.as_mut().rust_mut().transfers.successful_removals);
+        self.persist_reserved(
+            move |store| store.remove_successful(ids),
+            |object, result| object.after_job_edit(result),
+        );
+        true
+    }
+
+    /// False after a storage error, which publishes the rows itself.
+    fn start_eligible(mut self: Pin<&mut Self>) -> bool {
+        if self.rust().transfers.pending_writes > 0 {
+            return true;
+        }
+        let Ok(store) = self.rust().transfers.store().cloned() else {
+            return true;
+        };
+        let Ok(runtime) = runtime() else { return true };
+        let mut sessions = HashMap::new();
+        for (serial, (session, cap)) in &self.rust().transfers.sessions {
+            let entry = sessions
+                .entry(session.identity().clone())
+                .or_insert_with(|| (*serial, session.clone(), *cap));
+            entry.2 = shared_limit(entry.2, *cap);
+            if *serial < entry.0 {
+                entry.0 = *serial;
+                entry.1 = session.clone();
+            }
+        }
+        if sessions.is_empty() {
+            return true;
+        }
+        loop {
+            let queue = &self.rust().transfers;
+            let limits = store.limits();
+            // Only one interactive edit may borrow capacity from paused workers.
+            if queue.active.values().any(|a| a.interactive)
+                || (!*self.processing() && queue.active.values().any(|a| !a.control.is_paused()))
+                || (*self.processing() && queue.active.len() >= limits.transfers as usize)
+            {
+                break;
+            }
+            let active = queue
+                .active
+                .values()
+                .map(|worker| (&worker.paths, worker.session.identity()))
+                .collect::<Vec<_>>();
+            let active_ids = queue.active.keys().copied().collect();
+            let only = (!*self.processing()).then_some(&queue.requested_edits);
+            let eligible_sites = sessions.iter().filter_map(|(site, (_, _, limit))| {
+                if only.is_none()
+                    && limit.is_some_and(|cap| {
+                        active.iter().filter(|(_, s)| *s == site).count() >= cap as usize
+                    })
+                {
+                    None
+                } else {
+                    Some(site)
+                }
+            });
+            let candidate = store.first_waiting(eligible_sites, only, |job| {
+                let (_, session, limit) = sessions.get(&job.site)?;
+                next_eligible(
+                    std::slice::from_ref(job),
+                    &job.site,
+                    *limit,
+                    limits,
+                    &active,
+                    &active_ids,
+                    only,
+                )?;
+                Some((job.clone(), session.clone()))
+            });
+            let Some((job, session)) = candidate else {
+                break;
+            };
+            if let Err(error) =
+                self.as_mut()
+                    .start_transfer(runtime, job, session.clone(), store.clone())
+            {
+                self.storage_error(error);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn start_transfer(
+        mut self: Pin<&mut Self>,
+        runtime: &tokio::runtime::Runtime,
+        job: Job,
+        session: Arc<BrowserSession>,
+        store: Arc<Store>,
+    ) -> Result<()> {
+        let id = job.id;
+        // Reserve the slot immediately, but never start network work before the
+        // journal confirms this attempt. Later bulk edits use the same FIFO.
+        let (confirm, committed) = tokio::sync::oneshot::channel();
+        let startup_store = store.clone();
+        self.as_mut().rust_mut().transfers.writer.submit(move || {
+            let result = startup_store.change_job(id, |row| {
+                ensure!(
+                    matches!(row.state, State::Waiting),
+                    "Transfer is no longer waiting"
+                );
+                row.state = State::Active(Attempt::from_checkpoint(row.resume.clone()));
+                Ok(())
+            });
+            let _ = confirm.send(result);
+        })?;
+
+        if job.conflict.batch.is_some() {
+            self.as_mut().rust_mut().transfers.completion_pending = true;
+        }
+        let journal = store.clone();
+        let options = store.options();
+        let download = matches!(job.paths, TransferPaths::Download { .. });
+        let throttle = if download {
+            self.rust().transfers.download_throttle.clone()
+        } else {
+            self.rust().transfers.upload_throttle.clone()
+        };
+        let mut control = TransferControl::with_journal(move |event| journal.record(id, event))
+            .with_throttle(throttle)
+            .with_download_verification(
+                download
+                    && (*self.verify_downloads()
+                        || job.conflict.batch.is_none()
+                        || job.resume.is_some()),
+            )
+            .with_preallocation(options.preallocate)
+            .with_replacement(options.replacement);
+        if job.conflict.batch.is_none() {
+            control.track_edit();
+        }
+        if let Some(checkpoint) = job.resume.clone() {
+            control = control.resume_from(checkpoint);
+        }
+        let (completed, completion) = watch::channel(false);
+        let attempt = Uuid::new_v4();
+        let interactive = !*self.processing();
+        self.as_mut().rust_mut().transfers.active.insert(
+            id,
+            Active {
+                interactive,
+                attempt,
+                paths: job.paths.clone(),
+                folder: job.kind.parent(),
+                control: control.clone(),
+                cancelling: false,
+                session: session.clone(),
+                completion,
+                bytes: 0,
+                progress: control.progress(),
+                sampled_at: Instant::now(),
+                started: Instant::now(),
+                speed: Speed::new(Instant::now()),
+                publishing: false,
+                paused: false,
+            },
+        );
+
+        let qt_thread = self.qt_thread();
+        runtime.spawn(async move {
+            if let Err(error) = committed.await.context("Queue writer stopped").and_then(|result| result) {
+                completed.send_replace(true);
+                let _ = qt_thread.queue(move |mut object| {
+                    object.as_mut().rust_mut().transfers.active.remove(&id);
+                    object.storage_error(error);
+                });
+                return;
+            }
+            let request = match &job.kind {
+                JobKind::File => TransferRequest::File,
+                JobKind::Folder => TransferRequest::ScanTree,
+                JobKind::Member { root, directory, .. } => TransferRequest::TreeMember { root, directory: *directory },
+            };
+            let result = session.transfer(&job.paths, request, job.policy, &control).await;
+            let cancelled = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
+                Some(TransferIssue::Cancelled)));
+            let published = matches!(result, Ok(TransferResult::Published(_)));
+            let conflict = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
+                Some(TransferIssue::DestinationExists | TransferIssue::ReplacementUnavailable)));
+            // Both sides' size and time, for conditional overwrites and the prompt.
+            let stamps = if conflict { Some(session.stamps(&job.paths).await) } else { None };
+
+            let saved = tokio::task::spawn_blocking(move || match result {
+                Ok(TransferResult::Expanded(tree)) => store.expand(id, tree),
+                Ok(TransferResult::Published(bytes)) => store.finish_with_digest(id, State::Succeeded { bytes }, control.edit_digest()),
+                Err(error) => {
+                    let mut state = transfer_failure(error);
+                    if let (State::Conflict { source, target, .. }, Some(stamps)) = (&mut state, stamps) {
+                        (*source, *target) = stamps;
+                    }
+                    store.finish(id, state)
+                }
+            }).await.context("Recording the transfer outcome").and_then(|result| result);
+            completed.send_replace(true);
+            let direction = match &job.paths {
+                TransferPaths::Upload { .. } => "upload",
+                TransferPaths::Download { .. } => "download",
+            };
+            let _ = qt_thread.queue(move |mut object| {
+                if object.rust().transfers.active.get(&id).is_none_or(|a| a.attempt != attempt) { return; }
+                let retired = object.as_mut().rust_mut().transfers.active.remove(&id);
+                if retired.is_some_and(|worker| worker.interactive) && *object.processing() {
+                    object.rust().transfers.resume_workers();
+                }
+                if let Err(error) = saved {
+                    object.storage_error(error.context("Could not save the transfer outcome. Review the destination after reopening"));
+                    return;
+                }
+                // Consume successful edits before automatic queue removal, even if the tab closed.
+                if published {
+                    if job.conflict.batch.is_none()
+                        && (object.rust().transfers.auto_remove_successful
+                            || object.rust().transfers.remove_after_stop.contains(&id))
+                        && let Ok(store) = object.rust().transfers.store()
+                    {
+                        let store=store.clone();
+                        store.with_index(|jobs|object.as_mut().sync_edits(jobs));
+                    }
+                    object.as_mut().notify_destination(&job.paths, session.identity());
+                    let serial = object.rust().transfers.sessions.iter()
+                        .find(|(_, (registered, _))| Arc::ptr_eq(registered, &session))
+                        .map(|(serial, _)| *serial);
+                    if let Some(serial) = serial {
+                        object.as_mut().transfer_completed(&QString::from(direction), serial, &QString::from(id.to_string()));
+                    }
+                }
+                let stopping = object.as_mut().rust_mut().transfers.remove_after_stop.remove(&id);
+                let auto_remove = object.rust().transfers.auto_remove_successful;
+                if stopping {
+                    object.persist_reserved(move |store| {
+                        store.remove_inactive(|view| {
+                            let mut ids = HashSet::from([id]);
+                            view.include_members(&mut ids);
+                            ids.retain(|candidate| view.job(*candidate).is_some_and(|row| {
+                                matches!(row.state, State::Waiting)
+                                    || *candidate == id && matches!(row.state, State::Succeeded { .. } | State::Cancelled)
+                            }));
+                            ids
+                        })
+                    }, |object, result| object.after_job_edit(result));
+                    return;
+                }
+                if published && auto_remove {
+                    object.as_mut().rust_mut().transfers.successful_removals.insert(id);
+                }
+                if conflict {
+                    object.as_mut().dispatch(true);
+                    object.as_mut().prompt_conflict(id);
+                } else {
+                    object.as_mut().dispatch(false);
+                }
+                if !cancelled && job.conflict.batch.is_some() {
+                    object.check_queue_finished();
+                }
+            });
+        });
+        Ok(())
+    }
+
+    fn notify_destination(mut self: Pin<&mut Self>, paths: &TransferPaths, site: &SiteIdentity) {
+        match paths {
+            TransferPaths::Upload { remote, .. } => {
+                let folder = std::path::Path::new(std::ffi::OsStr::from_bytes(remote.as_bytes()))
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("/"));
+                let folder = QString::from(folder.to_string_lossy().into_owned());
+                let tabs = self
+                    .rust()
+                    .transfers
+                    .sessions
+                    .iter()
+                    .filter_map(|(id, (tab, _))| (tab.identity() == site).then_some(*id))
+                    .collect::<Vec<_>>();
+                for serial in tabs {
+                    self.as_mut().destination_changed(true, serial, &folder);
+                }
+            }
+            TransferPaths::Download { local, .. } => {
+                if let Some(folder) = local.parent() {
+                    self.as_mut().destination_changed(
+                        false,
+                        0,
+                        &QString::from(folder.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+        }
+    }
+    pub(super) fn check_queue_finished(mut self: Pin<&mut Self>) {
+        let pending = self.rust().transfers.pending_writes != 0;
+        self.as_mut().rust_mut().transfers.completion_deferred = pending;
+        let queue = &self.rust().transfers;
+        if !pending
+            && queue.completion_pending
+            && *self.processing()
+            && *self.queue_ready()
+            && queue.active.is_empty()
+            && queue.store().is_ok_and(|store| {
+                store.with_jobs(|jobs| {
+                    jobs.iter().all(|job| {
+                        !matches!(
+                            job.state,
+                            State::Waiting | State::Active(_) | State::Conflict { .. }
+                        )
+                    })
+                })
+            })
+        {
+            self.as_mut().rust_mut().transfers.completion_pending = false;
+            self.queue_finished();
+        }
+    }
+}

@@ -22,7 +22,7 @@ pub struct KeyInfo {
     pub comment: String,
 }
 
-fn read_key(path: &Path) -> Result<String> {
+fn read_key(path: &Path) -> Result<zeroize::Zeroizing<String>> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::File::options()
         .read(true)
@@ -30,7 +30,7 @@ fn read_key(path: &Path) -> Result<String> {
         .open(path)
         .context("Cannot open private key file")?;
     ensure!(file.metadata()?.is_file(), "Choose a regular key file");
-    let mut text = String::new();
+    let mut text = zeroize::Zeroizing::new(String::new());
     file.take(1024 * 1024 + 1)
         .read_to_string(&mut text)
         .context("Cannot read private key file")?;
@@ -38,10 +38,18 @@ fn read_key(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+#[test]
+fn private_key_input_is_zeroizing() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "test key input").unwrap();
+    let input: zeroize::Zeroizing<String> = read_key(file.path()).unwrap();
+    assert_eq!(input.as_str(), "test key input");
+}
+
 pub fn inspect_private_key(path: &Path) -> Result<KeyInfo> {
     let text = read_key(path)?;
     // OpenSSH keeps the public portion available even when the key is locked.
-    let key = match PrivateKey::from_openssh(&text) {
+    let key = match PrivateKey::from_openssh(text.as_bytes()) {
         Ok(key) => key,
         Err(_) => match decode_secret_key(&text, None) {
             Ok(key) => key,
@@ -122,10 +130,8 @@ pub(super) async fn authenticate_file(
     let key = match decode_secret_key(&text, None) {
         Ok(key) => key,
         Err(russh::keys::Error::KeyIsEncrypted) => {
-            let secret = request_secret(prompts, Some(name), None, false)
-                .await?
-                .value;
-            tokio::task::spawn_blocking(move || decode_secret_key(&text, Some(&secret)))
+            let secret = request_secret(prompts, Some(name), None, false).await?;
+            tokio::task::spawn_blocking(move || decode_secret_key(&text, Some(&secret.value)))
                 .await?
                 .map_err(|_| anyhow::anyhow!("Could not unlock the selected key file"))?
         }

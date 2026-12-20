@@ -69,6 +69,7 @@ Item {
             // "..", folders in natural order, then files in natural order.
             compare(name(0), "..");
             compare(name(1), "d0");
+            tryVerify(() => model.entry(1).items === "0", 10000, "visible folder counts arrive independently");
             compare(name(10), "d9");
             compare(name(11), "f0.txt");
             compare(name(12), "f1.txt");
@@ -93,13 +94,13 @@ Item {
             files.openSearch();
             const search = findChild(files, "quickSearchField");
             search.text = "f12?.txt";
-            compare(model.count, 11);
+            verify(model.sorting); tryCompare(model, "count", 11);
             compare(name(1), "f120.txt");
             compare(name(10), "f129.txt");
             compare(model.summary([]).files, 10);
             compare(model.listingCount(), fileCount + folderCount + 1);
             files.closeSearch();
-            compare(model.count, fileCount + folderCount + 2);
+            tryCompare(model, "count", fileCount + folderCount + 2);
 
             // Reversing sorts the same rows again without changing rowsVersion.
             const same = model.rowsVersion;

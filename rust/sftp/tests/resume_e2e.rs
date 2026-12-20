@@ -34,6 +34,7 @@ fn identity(path: &Path) -> Result<SourceIdentity> {
     Ok(SourceIdentity {
         size: metadata.len(),
         modified: Some(metadata.mtime()),
+        local: None,
     })
 }
 
@@ -152,6 +153,54 @@ async fn uploads_resume_while_the_source_is_unchanged() -> Result<()> {
         &source,
         &SftpString::from(destination.to_string_lossy().as_ref()),
         DestinationPolicy::KeepExisting,
+        &control,
+    )
+    .await;
+    let uploaded = std::fs::read(&destination);
+    let _ = std::fs::remove_file(&destination);
+    let _ = std::fs::remove_file(&partial);
+    result?;
+    ensure!(uploaded? == content(), "The resumed upload differs");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs tools/sftp-fixture.sh"]
+async fn resumed_upload_preserves_destination_until_approved() -> Result<()> {
+    let fixture = Fixture::from_env()?;
+    let ssh = fixture.connect().await?;
+    let sftp = open_sftp(&ssh).await?;
+    let work = tempfile::tempdir()?;
+    let source = work.path().join("source.bin");
+    std::fs::write(&source, content())?;
+    let remote_directory = fixture.directory.join("remote");
+    let destination = remote_directory.join(format!("replace-resume-{}.bin", std::process::id()));
+    let partial = remote_directory.join(partial_name());
+    std::fs::write(&partial, &content()[..OFFSET])?;
+
+    let control = journal().resume_from(recovery(&partial, Some(identity(&source)?)));
+    std::fs::write(&destination, b"existing")?;
+    let conflict = upload_file(
+        &sftp,
+        &source,
+        &SftpString::from(destination.to_string_lossy().as_ref()),
+        DestinationPolicy::KeepExisting,
+        &control,
+    )
+    .await
+    .unwrap_err();
+    ensure!(matches!(
+        conflict.downcast_ref(),
+        Some(fileclaw_sftp::transfer::TransferIssue::DestinationExists)
+    ));
+    ensure!(std::fs::read(&destination)? == b"existing");
+    ensure!(std::fs::read(&partial)? == content()[..OFFSET]);
+    let control = journal().resume_from(recovery(&partial, Some(identity(&source)?)));
+    let result = upload_file(
+        &sftp,
+        &source,
+        &SftpString::from(destination.to_string_lossy().as_ref()),
+        DestinationPolicy::Replace,
         &control,
     )
     .await;

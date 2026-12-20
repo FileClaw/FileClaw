@@ -12,6 +12,9 @@ impl ffi::ConnectionBrowser {
         let Some(tab) = (unsafe { tab.as_ref() }) else {
             return QVariant::default();
         };
+        if !self.as_mut().accepts_write() {
+            return QVariant::default();
+        }
         let result = (|| -> Result<_> {
             ensure!(*self.queue_ready(), "The transfer queue is not ready");
             ensure!(
@@ -25,9 +28,7 @@ impl ffi::ConnectionBrowser {
                 entry.kind == EntryKind::File,
                 "Only regular files can be viewed or edited"
             );
-            let store = self.rust().transfers.store()?.clone();
-            self.as_mut().rust_mut().transfers.edits.download(
-                &store,
+            self.as_mut().rust_mut().transfers.edits.prepare_download(
                 session.identity().clone(),
                 state.current_path.join(&entry.name),
                 &PathBuf::from(directory.to_string()),
@@ -39,12 +40,12 @@ impl ffi::ConnectionBrowser {
                 let mut row = QMap::<QMapPair_QString_QVariant>::default();
                 for (key, value) in [
                     ("edit", edit.to_string()),
-                    ("job", job.to_string()),
+                    ("job", job.id.to_string()),
                     ("local", local.to_string_lossy().into_owned()),
                 ] {
                     row.insert(QString::from(key), QVariant::from(&QString::from(value)));
                 }
-                self.start_edit_job();
+                self.start_edit_job(job);
                 QVariant::from(&row)
             }
             Err(error) => {
@@ -97,20 +98,23 @@ impl ffi::ConnectionBrowser {
         edit: &QString,
         finish: bool,
     ) -> QString {
+        if !self.as_mut().accepts_write() {
+            return QString::default();
+        }
         let result = (|| -> Result<_> {
             ensure!(*self.queue_ready(), "The transfer queue is not ready");
             let id = Uuid::parse_str(&edit.to_string())?;
-            let store = self.rust().transfers.store()?.clone();
             self.as_mut()
                 .rust_mut()
                 .transfers
                 .edits
-                .upload(&store, id, finish)
+                .prepare_upload(id, finish)
         })();
         match result {
             Ok(job) => {
-                self.start_edit_job();
-                QString::from(job.to_string())
+                let id = job.id;
+                self.start_edit_job(job);
+                QString::from(id.to_string())
             }
             Err(error) => {
                 self.edit_error(error.context("Could not upload the file"));
@@ -130,6 +134,14 @@ impl ffi::ConnectionBrowser {
         }
     }
 
+    pub(crate) fn unuploaded_edit_names(&self) -> QStringList {
+        let mut names = QStringList::default();
+        for name in self.rust().transfers.edits.unuploaded_names() {
+            names.append(QString::from(name));
+        }
+        names
+    }
+
     fn publish_edit_names(self: Pin<&mut Self>) {
         let mut names = QStringList::default();
         for name in self.rust().transfers.edits.names() {
@@ -138,7 +150,19 @@ impl ffi::ConnectionBrowser {
         self.set_edited_names(names);
     }
 
-    pub(super) fn sync_edits(mut self: Pin<&mut Self>, jobs: &[Job]) {
+    pub(super) fn sync_edits(mut self: Pin<&mut Self>, jobs: IndexedJobs<'_>) {
+        self.as_mut()
+            .rust_mut()
+            .transfers
+            .requested_edits
+            .retain(|id| {
+                jobs.job(*id).is_some_and(|j| {
+                    matches!(
+                        j.state,
+                        State::Waiting | State::Active(_) | State::Conflict { .. }
+                    )
+                })
+            });
         if self.rust().transfers.edits.is_empty() {
             return;
         }
@@ -160,12 +184,21 @@ impl ffi::ConnectionBrowser {
         }
     }
 
-    fn start_edit_job(mut self: Pin<&mut Self>) {
+    fn start_edit_job(mut self: Pin<&mut Self>, job: Job) {
+        let id = job.id;
         self.as_mut().set_transfer_error(QString::default());
-        self.as_mut().set_processing(true);
-        for active in self.rust().transfers.active.values() {
-            active.control.resume();
-        }
-        self.dispatch_transfer();
+        self.as_mut().work_submitted();
+        let generation = self.rust().transfers.pause_generation;
+        self.persist_reserved(
+            move |store| fileclaw_core::edits::enqueue_edit(store, job),
+            move |mut object, result| {
+                let mut state = object.as_mut().rust_mut();
+                state.transfers.edits.acknowledged(id, result.is_ok());
+                if result.is_ok() {
+                    state.transfers.request_edit(id, generation);
+                }
+                object.after_job_edit(result);
+            },
+        );
     }
 }

@@ -137,7 +137,8 @@ async fn reports_a_rejected_login() -> Result<()> {
     let error = proxy
         .connect("127.0.0.1", variable("SFTP_FIXTURE_PORT")?.parse()?)
         .await
-        .expect_err("The proxy accepted a wrong password");
+        .err()
+        .context("The proxy accepted a wrong password")?;
     ensure!(
         error
             .to_string()

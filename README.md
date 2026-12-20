@@ -43,6 +43,23 @@ rest of your Plasma desktop and works with SFTP only.
 - **At home on Plasma:** drag and drop with your file manager, your desktop's
   look and screen-reader support.
 
+## Proxy authentication
+
+FileClaw saves proxy passwords separately for each proxy type, host, port and
+user. If you previously saved a proxy password in the shared wallet entry,
+enter it again in Settings. Switching proxies retains old credentials. To delete
+them, select **Remove saved passwords for previous proxies** under Settings →
+Passwords and apply. This also removes the shared entry. Disable the proxy
+first to remove all saved proxy passwords. SSH jump
+host passwords are saved after a successful connection and tied to the
+verified jump host key.
+
+When a user name is set, remote HTTP CONNECT and SOCKS5 proxies must accept
+TLS with a certificate trusted by the bundled public roots. FileClaw stops
+if the TLS handshake fails. Numeric loopback addresses such as
+`127.0.0.1` and `::1` use the local proxy protocol without TLS.
+An SSH jump host is another option for a remote proxy.
+
 ## Download
 
 Download the AppImage from the
@@ -71,13 +88,55 @@ To install it as a package instead, run `makepkg -si` in this folder.
 
 To build the AppImage, run `tools/appimage.sh`. It builds in an Ubuntu 26.04
 container with Docker or Podman and writes the AppImage to `build/appimage/`.
+The builder pins the container image, Rust toolchain and Ubuntu package snapshot.
+When refreshing the snapshot, update its date and corresponding Unix timestamp
+in the script together. The release includes the package versions and lockfile
+digest in `build-info.txt` alongside the AppImage. To check that the
+packaged application can render a window offscreen, run
+`bash tools/smoke-appimage.sh build/appimage/FileClaw-<version>-x86_64.AppImage`
+with the version you built.
 
 To run the tests:
 
 ```sh
 cargo test --workspace
 cargo run -p fileclaw-qml-tests
+python3 tests/test_release.py
 ```
+
+The release checks need PyYAML. For live SFTP and proxy tests, run
+`bash tools/integration.sh` as a regular user with OpenSSH client and server
+tools installed. It starts temporary loopback services with disposable keys.
+
+Run `bash tools/desktop-tests.sh` as a regular user with D-Bus, GNOME Keyring,
+dbus-python and PyGObject installed. It uses a temporary home and private
+session bus with a disposable keyring and a simulated power manager.
+
+## Transfer verification
+
+FileClaw checks local upload sources using file identity, size and high-resolution
+timestamps. Some SFTP servers only report modification times to the second.
+For ordinary downloads, enable **Verify downloads by reading the remote file
+again** in transfer settings to detect changes that preserve size and time.
+This uses a second download pass. FileClaw always performs this check when
+resuming a download or opening a remote file for editing.
+
+Before replacing an edited file, FileClaw compares the latest remote contents
+with the version originally opened. SFTP cannot combine this comparison and
+the final rename into a single atomic operation.
+
+## Large directories
+
+When browsing a remote directory, FileClaw stops reading if the listing exceeds
+100,000 entries or 64 MiB of filenames and text metadata. It reports an error
+instead of showing a partial listing. These limits exclude fixed per-entry
+storage and network buffers.
+
+## Large folder transfers
+
+FileClaw scans a folder before adding its contents to the queue. Each scan
+allows up to 100,000 entries, 128 levels of nesting and 64 MiB of path data.
+The path budget excludes object storage and network buffers. If a scan exceeds a limit, split the transfer into smaller subfolders.
 
 ## Support
 

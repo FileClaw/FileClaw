@@ -74,6 +74,12 @@ mod ffi {
         #[cxx_name = "saveValue"]
         fn save_value(self: Pin<&mut SecretStore>, key: &QString, value: &QString);
         #[qinvokable]
+        #[cxx_name = "removeOldProxies"]
+        fn remove_old_proxies(self: Pin<&mut SecretStore>, keep: &QString);
+        #[qsignal]
+        #[cxx_name = "oldProxiesRemoved"]
+        fn old_proxies_removed(self: Pin<&mut SecretStore>, success: bool);
+        #[qinvokable]
         #[cxx_name = "removeValue"]
         fn remove_value(self: Pin<&mut SecretStore>, key: &QString);
 
@@ -123,6 +129,43 @@ struct Pending {
 pub struct SecretStoreRust {
     worker: Option<mpsc::Sender<Job>>,
     pending: Option<Pending>,
+}
+
+// Wait for earlier writes in FIFO order, bounded in case a prompt is unanswered.
+fn drain(worker: &mpsc::Sender<Job>, timeout: std::time::Duration) -> bool {
+    let (done, wait) = mpsc::channel();
+    worker
+        .send(Box::new(move || {
+            let _ = done.send(());
+        }))
+        .is_ok()
+        && wait.recv_timeout(timeout).is_ok()
+}
+impl Drop for SecretStoreRust {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take()
+            && !drain(&worker, std::time::Duration::from_secs(2))
+        {
+            eprintln!("Password storage did not finish before shutdown");
+        }
+    }
+}
+#[test]
+fn shutdown_drains_fifo_and_bounds_stalled_worker() {
+    use std::time::Duration;
+    let (sender, receiver) = mpsc::channel::<Job>();
+    assert!(!drain(&sender, Duration::ZERO));
+    let (done, results) = mpsc::channel();
+    sender
+        .send(Box::new(move || done.send(1).unwrap()))
+        .unwrap();
+    let thread = std::thread::spawn(move || receiver.into_iter().for_each(|job| job()));
+    drop(SecretStoreRust {
+        worker: Some(sender),
+        pending: None,
+    });
+    assert_eq!(results.try_recv(), Ok(1));
+    thread.join().unwrap();
 }
 
 /// The window ID that parents prompts, read on the GUI thread.
@@ -292,6 +335,15 @@ impl ffi::SecretStore {
         self.run(move || {
             let saved = with_store("", false, |store| store.save(&key, VALUE_SCOPE, &value));
             let _ = thread.queue(move |object| object.value_saved(&text(&key), saved));
+        });
+    }
+
+    fn remove_old_proxies(self: Pin<&mut Self>, keep: &QString) {
+        let keep = keep.to_string();
+        let thread = self.qt_thread();
+        self.run(move || {
+            let success = with_store("", false, |store| store.remove_old_proxies(&keep));
+            let _ = thread.queue(move |object| object.old_proxies_removed(success));
         });
     }
 
