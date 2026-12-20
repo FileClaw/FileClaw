@@ -23,31 +23,52 @@ class ReleaseChecks(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"does not match", result.stdout)
 
-    def test_release_notes_use_actual_cli_output_and_propagate_failure(self):
-        with tempfile.TemporaryDirectory() as directory:
-            gh = pathlib.Path(directory, "gh")
-            gh.write_text("""#!/bin/sh
-[ "$1" = api ] || exit 11
-[ "$3" = POST ] || exit 12
-[ "$4" = repos/test/project/releases/generate-notes ] || exit 13
-[ "$6" = tag_name=v1.2.3 ] || exit 14
-echo '* Queue refresh by @somebody in https://github.com/test/project/pull/42'
-echo '* Update lib by @dependabot[bot] in https://github.com/test/project/pull/43'
-echo '## New Contributors'
-exit "$STATUS"
+    def notes_fixture(self, root):
+        (root / "tools").mkdir()
+        for filename in ("release-notes.sh", "release_notes.py"):
+            shutil.copy("tools/" + filename, root / "tools")
+        git = root / "git"
+        git.write_text("""#!/bin/sh
+case "$1" in
+    rev-parse) echo false ;;
+    tag) printf '%s\\n' v1.2.3 v1.2.2 v1.2.1 ;;
+    log)
+        [ "$6" = v1.2.2..v1.2.3 ] || exit 12
+        printf '%b' "$HISTORY"
+        exit "${STATUS:-0}" ;;
+    *) exit 11 ;;
+esac
 """)
-            gh.chmod(0o700)
-            env = dict(os.environ, PATH=directory + ":" + os.environ["PATH"],
-                       GH_REPO="test/project", STATUS="0")
-            command = ["bash", "tools/release-notes.sh", "v1.2.3"]
-            notes = subprocess.run(command, env=env, capture_output=True,
-                                   text=True, check=True).stdout
-            self.assertIn("Queue refresh ([#42](https://github.com/test/project/pull/42))", notes)
-            self.assertIn("## Dependency updates", notes)
-            self.assertNotIn("@somebody", notes)
-            self.assertNotIn("New Contributors", notes)
+        git.chmod(0o700)
+        return dict(os.environ, PATH=str(root) + ":" + os.environ["PATH"],
+                    GH_REPO="test/project", TAG="v1.2.3", HISTORY="Fix queue refresh")
+
+    def test_release_notes_include_direct_pushes_and_upgrade_advice(self):
+        checkout = workflow("release")["jobs"]["publish"]["steps"][0]
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            env = self.notes_fixture(root)
+            # Simulate NUL-separated git log records with multiple release notes.
+            env["HISTORY"] = (r"fix: keep the queue visible (#42)\0Bump FileClaw to 1.2.3\0"
+                              r"Refactor credentials\nRe-enter your proxy password after upgrading.\nSaved sites are unchanged.\0"
+                              r"Fix sorting in large folders\0ci: update workflow")
+            command = ["tools/release-notes.sh", env["TAG"]]
+            notes = subprocess.check_output(command, cwd=root, env=env, text=True)
+            self.assertIn("### Transfers", notes)
+            self.assertIn("Keep the queue visible ([#42](https://github.com/test/project/pull/42))", notes)
+            self.assertIn("Re-enter your proxy password", notes)
+            self.assertIn("Saved sites are unchanged.", notes)
+            self.assertIn("Fixed sorting in large folders", notes)
+            self.assertIn("compare/v1.2.2...v1.2.3", notes)
+            for hidden in ("Bump FileClaw", "Refactor credentials", "workflow"):
+                self.assertNotIn(hidden, notes)
+            env["HISTORY"] = "Bump FileClaw to 1.2.3"
+            self.assertIn("maintenance release", subprocess.check_output(command, cwd=root, env=env, text=True))
             env["STATUS"] = "23"
-            self.assertEqual(subprocess.run(command, env=env, capture_output=True).returncode, 23)
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
 
     def test_integration_stops_when_build_fails(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -62,16 +83,16 @@ exit "$STATUS"
         publish = workflow("release")["jobs"]["publish"]["steps"][-1]["run"]
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
-            (root / "tools").mkdir()
-            shutil.copy("tools/release-notes.sh", root / "tools")
+            env = self.notes_fixture(root)
+            notes = root / "tools/release-notes/v1.2.3.md"
+            notes.parent.mkdir()
+            notes.write_text("**View/Edit** now closes quietly.")
             dist = root / "dist"
             dist.mkdir()
             # Simulate both invocations without contacting a release service.
             gh = root / "gh"
             gh.write_text('#!/bin/sh\nif [ "$1" = release ]; then echo "$@" >published; fi\n')
             gh.chmod(0o700)
-            env = dict(os.environ, PATH=directory + ":" + os.environ["PATH"],
-                       GH_REPO="test/project", TAG="v1.2.3")
             def attempt():
                 return subprocess.run(["bash", "-eo", "pipefail", "-c", publish],
                                       cwd=root, env=env, capture_output=True)
@@ -85,6 +106,9 @@ exit "$STATUS"
             image.write_bytes(b"test")
             self.assertEqual(attempt().returncode, 0)
             arguments = (dist / "published").read_text().split()
+            self.assertIn("--prerelease", arguments)
+            self.assertIn("--notes-file", arguments)
+            self.assertIn("**View/Edit** now closes quietly.", (root / "notes.md").read_text())
             for item in (image.name, "build-info.txt"):
                 self.assertIn("./" + item if item == image.name else item, arguments)
                 self.assertIn(item, (dist / "SHA256SUMS").read_text())
