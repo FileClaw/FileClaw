@@ -46,8 +46,13 @@ const KEX_ORDER: &[russh::kex::Name] = &[
 ];
 
 fn ssh_algorithms() -> russh::Preferred {
+    // russh also accepts host keys signed as `ssh-rsa`, which uses SHA-1.
+    let sha1_rsa = russh::keys::Algorithm::Rsa { hash: None };
+    let mut host_keys = russh::Preferred::DEFAULT.key.into_owned();
+    host_keys.retain(|algorithm| *algorithm != sha1_rsa);
     russh::Preferred {
         kex: KEX_ORDER.into(),
+        key: host_keys.into(),
         ..russh::Preferred::DEFAULT
     }
 }
@@ -492,4 +497,22 @@ mod pipeline_tests {
         }
         Ok(())
     }
+}
+
+#[test]
+fn sha1_signatures_are_never_offered() {
+    let algorithms = ssh_algorithms();
+    let host_keys: Vec<_> = algorithms.key.iter().map(|key| key.to_string()).collect();
+    assert!(!host_keys.contains(&"ssh-rsa".to_owned()));
+    for expected in [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+    ] {
+        assert!(host_keys.contains(&expected.to_owned()), "{expected}");
+    }
+    let kex = algorithms.kex.iter().map(|name| name.as_ref());
+    let mac = algorithms.mac.iter().map(|name| name.as_ref());
+    assert!(!kex.chain(mac).any(|name| name.contains("sha1")));
 }
