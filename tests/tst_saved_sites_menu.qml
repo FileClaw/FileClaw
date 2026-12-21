@@ -26,7 +26,7 @@ Item {
             folderRow("empty", "Empty", "work"),
             folderRow("hollow", "Hollow", "empty"),
             siteRow("shield", "Nvidia Shield", ""),
-            siteRow("bare", "  ", "", {user: "mm", host: "unraid", port: "2222"}),
+            siteRow("bare", "  ", "", {user: "alex", host: "nas", port: "2222"}),
         ]
     }
     SignalSpy { id: chosen; target: menu; signalName: "chosen" }
@@ -50,7 +50,7 @@ Item {
             compare(tree(menu), [
                 ["Work", [["Lab & Test", null], ["Deep", [["Inner", null]]]]],
                 ["Nvidia Shield", null],
-                ["mm@unraid:2222", null],
+                ["alex@nas:2222", null],
             ]);
         }
 

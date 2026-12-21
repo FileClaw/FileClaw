@@ -224,18 +224,18 @@ Item {
 
         function test_dragOutOfFolder() {
             const box = folder("New folder");
-            const shield = site("Nvidia Shield", box);
-            const unraid = site("unraid");
+            const media = site("Media box", box);
+            const nas = site("nas");
             const tree = manager.treeView;
             // Onto My Sites, whose ID is empty.
-            drag(shield, tree.rowItem(""), 0.5, 0.5);
-            compare(row(shield).parent, "");
-            compare(names(""), ["New folder", "unraid", "Nvidia Shield"]);
-            verify(browser.move_site(shield, box, 0).length);
+            drag(media, tree.rowItem(""), 0.5, 0.5);
+            compare(row(media).parent, "");
+            compare(names(""), ["New folder", "nas", "Media box"]);
+            verify(browser.move_site(media, box, 0).length);
             // Hovering over the top row, near the list's edge, leaves rows that fit in place.
             const list = tree.contentItem;
             const top = list.contentY;
-            const source = tree.rowItem(shield);
+            const source = tree.rowItem(media);
             const from = source.mapToItem(root, source.width / 2, source.height / 2);
             const to = tree.rowItem("").mapToItem(root, 20, 2);
             mousePress(root, from.x, from.y);
@@ -244,17 +244,17 @@ Item {
             compare(list.contentY, top);
             compare(tree.dropPosition, "first");
             mouseRelease(root, to.x, to.y);
-            compare(names(""), ["Nvidia Shield", "New folder", "unraid"]);
-            verify(browser.move_site(shield, box, 0).length);
+            compare(names(""), ["Media box", "New folder", "nas"]);
+            verify(browser.move_site(media, box, 0).length);
             // Onto the blank space below the rows.
-            drag(shield, tree.rowItem(unraid), 0.5, 4);
-            compare(row(shield).parent, "");
-            compare(names(""), ["New folder", "unraid", "Nvidia Shield"]);
-            verify(browser.move_site(shield, box, 0).length);
+            drag(media, tree.rowItem(nas), 0.5, 4);
+            compare(row(media).parent, "");
+            compare(names(""), ["New folder", "nas", "Media box"]);
+            verify(browser.move_site(media, box, 0).length);
             // Onto the lower half of a top-level site: after it.
-            drag(shield, tree.rowItem(unraid), 0.5, 0.9);
-            compare(row(shield).parent, "");
-            compare(names(""), ["New folder", "unraid", "Nvidia Shield"]);
+            drag(media, tree.rowItem(nas), 0.5, 0.9);
+            compare(row(media).parent, "");
+            compare(names(""), ["New folder", "nas", "Media box"]);
             compare(tree.dropPosition, "");
         }
 
