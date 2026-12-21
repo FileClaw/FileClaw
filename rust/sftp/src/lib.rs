@@ -26,11 +26,38 @@ use transfer::{DestinationPolicy, TransferControl, download_file, upload_file};
 
 const HOST: &str = "127.0.0.1";
 
+// Mirror OpenSSH's client order: post-quantum hybrid first, then curve25519,
+// NIST ECDH and finite-field DH for older servers. SHA-1 methods stay off.
+const KEX_ORDER: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::ECDH_SHA2_NISTP256,
+    russh::kex::ECDH_SHA2_NISTP384,
+    russh::kex::ECDH_SHA2_NISTP521,
+    russh::kex::DH_GEX_SHA256,
+    russh::kex::DH_G16_SHA512,
+    russh::kex::DH_G18_SHA512,
+    russh::kex::DH_G14_SHA256,
+    russh::kex::DH_G15_SHA512,
+    russh::kex::DH_G17_SHA512,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
+
+fn ssh_algorithms() -> russh::Preferred {
+    russh::Preferred {
+        kex: KEX_ORDER.into(),
+        ..russh::Preferred::DEFAULT
+    }
+}
+
 // Keep enough receive credit for a full read pipeline (~4 MiB) while
 // the peer waits for the half-window replenishment to arrive.
 fn transfer_transport() -> client::Config {
     client::Config {
         window_size: 8 * 1024 * 1024,
+        preferred: ssh_algorithms(),
         ..Default::default()
     }
 }
@@ -138,7 +165,10 @@ impl Fixture {
         let key = russh::keys::load_secret_key(self.directory.join("client_key"), None)
             .context("Loading the fixture client key")?;
         let result = ssh
-            .authenticate_publickey(&self.user, PrivateKeyWithHashAlg::new(Arc::new(key), None))
+            .authenticate_publickey(
+                &self.user,
+                PrivateKeyWithHashAlg::new(Arc::new(key), Some(russh::keys::HashAlg::Sha256)),
+            )
             .await
             .context("Authenticating with the fixture client key")?;
         ensure!(result.success(), "The fixture rejected the client key");

@@ -40,7 +40,7 @@ ColumnLayout {
         width: Math.min(480, parent.width - 32)
         modal: true
         title: qsTr("Run command after queue completion")
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         onOpened: {
             command.text = queue.completionCommand;
             command.forceActiveFocus();
@@ -720,7 +720,7 @@ ColumnLayout {
         modal: true
         title: qsTr("Default file exists action")
         width: Math.min(380, parent.width - 32)
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         property var ids: []
         readonly property var keys: queue.bridge.conflict_keys()
         function choose(rows) {
@@ -753,7 +753,7 @@ ColumnLayout {
         width: Math.min(510, parent.width - 32)
         modal: true
         title: qsTr("Restart interrupted transfer?")
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         property var ids: []
 
         onAccepted: queue.bridge.requeue_transfers(ids)
@@ -934,7 +934,7 @@ ColumnLayout {
             }
         }
 
-        footer: Controls.DialogButtonBox {
+        footer: DialogButtons {
             Controls.Button {
                 text: qsTr("Cancel")
                 icon.name: "dialog-cancel"

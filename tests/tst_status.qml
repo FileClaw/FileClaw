@@ -41,5 +41,15 @@ Item {
             tryCompare(tip, "visible", false);
             verify(!findChild(status, "statusDetails"));
         }
+        function test_blinksWhileBusy() {
+            const light = findChild(status, "statusLight");
+            status.busy = false;
+            compare(light.opacity, 1);
+            status.busy = true;
+            tryVerify(() => light.opacity < 0.6, 2000);
+            tryVerify(() => light.opacity > 0.9, 2000);
+            status.busy = false;
+            compare(light.opacity, 1);
+        }
     }
 }

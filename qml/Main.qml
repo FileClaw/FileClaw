@@ -852,7 +852,7 @@ Kirigami.ApplicationWindow {
         modal: true
         title: qsTr("Already connected")
         property var request: ({})
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         onAboutToShow: {
             inNewTab.checked = desktopSettings.alreadyConnected !== 2;
             inCurrentTab.checked = !inNewTab.checked;
@@ -1114,7 +1114,7 @@ Kirigami.ApplicationWindow {
         parent: Controls.Overlay.overlay
         title: shortcutsAction.text
         width: Math.min(420, window.width - 32)
-        standardButtons: Controls.Dialog.Close
+        footer: DialogButtons { standardButtons: Controls.Dialog.Close }
         contentItem: ColumnLayout {
             spacing: Kirigami.Units.largeSpacing
             Repeater {
@@ -1137,7 +1137,7 @@ Kirigami.ApplicationWindow {
         parent: Controls.Overlay.overlay
         title: qsTr("About %1").arg(Qt.application.name)
         width: Math.min(520, window.width - 32)
-        standardButtons: Controls.Dialog.Close
+        footer: DialogButtons { standardButtons: Controls.Dialog.Close }
         contentItem: ColumnLayout {
             spacing: Kirigami.Units.largeSpacing
             RowLayout {
@@ -1573,7 +1573,7 @@ Kirigami.ApplicationWindow {
         title: passphrase ? qsTr("Enter key passphrase") : qsTr("Enter password")
         modal: true
         closePolicy: Controls.Popup.NoAutoClose
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         property string walletMessage
         property bool offerSave
         onOpened: secretField.forceActiveFocus()
@@ -1773,21 +1773,12 @@ Kirigami.ApplicationWindow {
                     Controls.ToolButton {
                         icon.name: "arrow-down"
                         Accessible.name: qsTr("Connect to a saved site")
-                        enabled: window.actionsReady && !remoteBusy.shown && savedSites.count > 0
+                        enabled: window.actionsReady && !remoteBusy.shown && savedSites.hasSites
                         onClicked: savedSites.popup(0, height)
-                        Controls.Menu {
+                        SavedSitesMenu {
                             id: savedSites
-                            Instantiator {
-                                model: siteManager.entries.filter(row => !row.isFolder)
-                                onObjectAdded: (index, object) => savedSites.insertItem(index, object)
-                                onObjectRemoved: (index, object) => savedSites.removeItem(object)
-                                delegate: Controls.MenuItem {
-                                    required property var modelData
-                                    text: (modelData.name?.trim() || (modelData.user ? modelData.user + "@" : "")
-                                           + modelData.host + ":" + modelData.port).replace(/&/g, "&&")
-                                    onTriggered: window.connectSite(modelData.id)
-                                }
-                            }
+                            rows: siteManager.entries
+                            onChosen: id => window.connectSite(id)
                         }
                     }
                     Controls.ToolSeparator {}
@@ -2108,6 +2099,7 @@ Kirigami.ApplicationWindow {
                                         local.resolve_link(id, false);
                                     }
                                     onCreateDirectory: (revision, name) => local.create_directory(revision, name)
+                                    onCreateFile: (revision, name) => local.create_file(revision, name)
                                     onRenameEntry: (entryId, name) => local.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => local.delete_entries(entryIds)
                                     onRefreshRequested: refreshAction.trigger()
@@ -2268,6 +2260,7 @@ Kirigami.ApplicationWindow {
                                         browser.resolve_link(id, false);
                                     }
                                     onCreateDirectory: (revision, name) => browser.create_directory(revision, name)
+                                    onCreateFile: (revision, name) => browser.create_file(revision, name)
                                     onRenameEntry: (entryId, name) => browser.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => browser.delete_entries(entryIds)
                                     onRefreshRequested: refreshAction.trigger()

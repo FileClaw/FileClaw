@@ -80,6 +80,10 @@ Item {
             const ok = dialog.footer.standardButton(Controls.DialogButtonBox.Ok);
             const apply = dialog.footer.standardButton(Controls.DialogButtonBox.Apply);
             verify(ok.enabled);
+            // Cancel, Apply, OK from left to right, as every dialog keeps Cancel first.
+            const cancel = findChild(dialog.footer, "cancelButton");
+            const x = item => item.mapToItem(null, 0, 0).x;
+            verify(x(cancel) < x(apply) && x(apply) < x(ok), [x(cancel), x(apply), x(ok)].join(" "));
 
             host.text = "other.example.org";
             compare(password.text, "");
@@ -115,7 +119,7 @@ Item {
             compare(edited.signalArguments[0][0], "changed");
 
             // HTTP Basic credentials cannot carry a colon in the user name.
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             prefs.proxyType = 1;
             prefs.proxyUser = "a:b";
             dialog.showPage("proxy");
@@ -135,7 +139,7 @@ Item {
             dialog.showPage("proxy");
             tryCompare(dialog, "opened", true);
             verify(!password.enabled);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
 
             // An SSH proxy (jump host) needs a user name and a valid host; the password is optional.
@@ -208,7 +212,7 @@ Item {
             verify(reconnect.enabled);
             siteManager.checked = true;
             verify(!reconnect.enabled);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
             verify(!prefs.startupSiteManager);
         }
@@ -304,7 +308,7 @@ Item {
             compare(activation.currentIndex, 2);
             prefs.fileActivation = 0; prefs.editorMode = 1; prefs.customEditor = ""; prefs.useAssociations = true;
             prefs.watchEdits = true; prefs.associations = "";
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
         }
 
@@ -329,7 +333,7 @@ Item {
             tryCompare(dialog, "opened", true);
             compare(level.currentIndex, 3);
             verify(menu.checked && raw.checked);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
             prefs.debugMenu = false; prefs.debugLevel = 0; prefs.rawListing = false;
         }
@@ -348,7 +352,7 @@ Item {
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare(prefs.language, "en_US");
             verify(!restart().visible);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
             dialog.showPage("language");
             tryCompare(dialog, "opened", true);
@@ -390,7 +394,7 @@ Item {
             verify(help.visible);
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare([prefs.dateMode, prefs.timeMode, prefs.timeCustom], [1, 2, "%H.%M"]);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
             prefs.dateMode = 0; prefs.timeMode = 0;
         }
@@ -425,7 +429,7 @@ Item {
             compare(examples()[5], n("63.77 TB"));
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare([prefs.sizeFormat, prefs.sizeDecimals, prefs.thousandsSeparator], [3, 2, true]);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
         }
 
@@ -458,7 +462,7 @@ Item {
             compare(proxyCleanup.count, 1);
             dialog.forgetPasswords.disconnect(record);
             prefs.savePasswords = true;
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
         }
 
@@ -505,12 +509,12 @@ Item {
             compare(shown().length, dialog.pages.length);
             verify(dialog.opened);
             search.text = "language";
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
             dialog.showPage("connection");
             tryCompare(dialog, "opened", true);
             compare(search.text, "");
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
         }
 
@@ -541,7 +545,7 @@ Item {
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare(queue.lastSettings[2], 0);
             compare(queue.lastOptions, [false, 1000, 100, 2, "-", false]);
-            dialog.footer.standardButton(Controls.DialogButtonBox.Cancel).clicked();
+            findChild(dialog.footer, "cancelButton").clicked();
             tryCompare(dialog, "visible", false);
         }
     }

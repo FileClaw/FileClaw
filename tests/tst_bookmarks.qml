@@ -26,6 +26,8 @@ Item {
             {id: "4", site: "b", name: "Work", localPath: "", remotePath: "/beta"}
         ]
         function navigate(target) { remotePath = target; }
+        property var deleted: []
+        function delete_bookmark(id) { deleted = deleted.concat(id); return id; }
         function save_bookmark(id, site, name, local, remote) {
             saved = [site, name, local, remote];
             return "5";
@@ -83,6 +85,22 @@ Item {
             tryCompare(manager, "opened", true);
             compare(manager.selected.id, "3");
             verify(!manager.canVisit(manager.selected));
+            manager.close();
+        }
+        // Delete… asks first, with Delete focused: Enter deletes, Escape keeps it.
+        function test_deleteWithEnter() {
+            manager.manage("", "2");
+            tryCompare(manager, "opened", true);
+            const dialog = Array.from(manager.contentData).find(item => item.objectName === "deleteConfirm");
+            verify(dialog);
+            for (const key of [Qt.Key_Escape, Qt.Key_Return]) {
+                dialog.entry = manager.selected;
+                dialog.open();
+                tryCompare(dialog, "opened", true);
+                keyClick(key);
+                tryCompare(dialog, "visible", false);
+            }
+            compare(server.deleted, ["2"]);
             manager.close();
         }
     }

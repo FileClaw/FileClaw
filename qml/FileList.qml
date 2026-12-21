@@ -122,6 +122,7 @@ ColumnLayout {
     signal previewLink(string entryId)
     signal openLink(string entryId, int fileAction, int folderAction)
     signal createDirectory(string revision, string name)
+    signal createFile(string revision, string name)
     signal renameEntry(string entryId, string name)
     signal deleteEntries(var entryIds)
     // Refresh, as F5 does.
@@ -257,6 +258,7 @@ ColumnLayout {
         onOrdered: {
             linkPreview.stop();
             renameDelay.stop();
+            fileList.typedPrefix = "";
             fileList.anchorRow = -1;
             selection.clear();
             ++fileList.orderVersion;
@@ -300,10 +302,20 @@ ColumnLayout {
     }
 
     function startNewFolder() {
-        const base = qsTr("New folder");
+        startNewEntry(false);
+    }
+
+    function startNewFile() {
+        startNewEntry(true);
+    }
+
+    // Asks for the name of a new folder or empty file in the listed directory.
+    function startNewEntry(file) {
+        const base = file ? qsTr("New file") : qsTr("New folder");
         let name = base;
         for (let i = 2; listModel.hasName(name); ++i) name = base + " (" + i + ")";
         renameDelay.stop();
+        folderDialog.file = file;
         folderDialog.revision = revision;
         folderDialog.initialName = name;
         folderDialog.open();
@@ -390,6 +402,33 @@ ColumnLayout {
         table.forceActiveFocus();
     }
 
+    // Type to jump, as in FileZilla: a character selects the next entry whose name starts with
+    // it, wrapping around, so pressing "h" again and again visits every "h" entry. Characters
+    // typed within a second of each other build a prefix such as "hel"; one repeated character
+    // keeps cycling.
+    property string typedPrefix: ""
+    Timer {
+        id: typeAheadReset
+        interval: 1000
+        onTriggered: fileList.typedPrefix = ""
+    }
+    function typeAhead(text) {
+        if (!canEdit || !listModel.count) return;
+        const prefix = typeAheadReset.running ? typedPrefix + text : text;
+        typedPrefix = prefix;
+        typeAheadReset.restart();
+        const current = table.currentRow;
+        const lower = text.toLowerCase();
+        const repeated = prefix.toLowerCase().split("").every(c => c === lower);
+        // A new or repeated character moves past the current entry; a longer prefix may still match it.
+        const row = repeated ? listModel.rowWithPrefix(text, current + 1)
+                             : listModel.rowWithPrefix(prefix, Math.max(current, 0));
+        if (row < 0) return;
+        selectRow(row, Qt.NoModifier);
+        table.forceLayout();
+        table.positionViewAtCell(Qt.point(header.order.indexOf(0), row), TableView.Contain);
+    }
+
     function showDeleteDialog() {
         deleteDialog.entryIds = selected.map(row => row.entryId);
         deleteDialog.entryNames = selected.slice(0, 5).map(row => row.name).join("\n");
@@ -403,6 +442,12 @@ ColumnLayout {
         text: qsTr("New folder")
         enabled: fileList.canEdit
         onTriggered: fileList.startNewFolder()
+    }
+    Controls.Action {
+        id: newFileAction
+        text: qsTr("New file")
+        enabled: fileList.canEdit
+        onTriggered: fileList.startNewFile()
     }
     Controls.Action {
         id: renameAction
@@ -468,6 +513,7 @@ ColumnLayout {
             FileMenuItem { action: editAction }
             Controls.MenuSeparator {}
             FileMenuItem { action: newFolderAction }
+            FileMenuItem { action: newFileAction }
             FileMenuItem { action: renameAction }
             FileMenuItem { action: deleteAction }
             Controls.MenuSeparator {}
@@ -624,22 +670,27 @@ ColumnLayout {
                 anchors.bottom: parent.bottom
             }
             anchors.bottomMargin: horizontalBar.visible ? horizontalBar.implicitHeight : 0
+            // Handlers inside the view report positions in its scrolled content, so map the
+            // scene position to the view instead.
+            function onEmptySpace(point) {
+                const pos = table.mapFromItem(null, point.scenePosition);
+                return table.cellAtPosition(pos.x + table.contentX, pos.y + table.contentY, true).y < 0 ? pos : null;
+            }
             TapHandler {
                 acceptedButtons: Qt.LeftButton
                 onPressedChanged: if (pressed) fileList.commitEdit()
                 onTapped: point => {
-                    const pos = point.position;
-                    if (table.cellAtPosition(pos.x + table.contentX, pos.y + table.contentY, true).y < 0)
-                        fileList.clearRowSelection();
+                    if (table.onEmptySpace(point)) fileList.clearRowSelection();
                 }
             }
             TapHandler {
                 acceptedButtons: Qt.RightButton
                 onPressedChanged: if (pressed) fileList.commitEdit()
                 onTapped: point => {
-                    if (!fileList.canEdit || table.cellAtPosition(point.position.x + table.contentX, point.position.y + table.contentY, true).y >= 0) return;
+                    const pos = fileList.canEdit ? table.onEmptySpace(point) : null;
+                    if (!pos) return;
                     selection.clear();
-                    fileList.contextMenu().popup(table, point.position.x, point.position.y);
+                    fileList.contextMenu().popup(table, pos.x, pos.y);
                 }
             }
             Keys.onReturnPressed: fileList.openRow(currentRow, 0, 0)
@@ -663,6 +714,10 @@ ColumnLayout {
                 } else if (fileList.canEdit && (event.key === Qt.Key_Menu ||
                            (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier)))) {
                     fileList.contextMenu().popup(table, 0, 0);
+                    event.accepted = true;
+                } else if (event.text.length === 1 && event.text > " " && event.text !== "\x7f"
+                           && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))) {
+                    fileList.typeAhead(event.text);
                     event.accepted = true;
                 }
             }
@@ -867,7 +922,9 @@ ColumnLayout {
         width: Math.min(420, parent.width - 32)
         modal: true
         focus: true
-        title: qsTr("Create directory")
+        title: file ? qsTr("Create new file") : qsTr("Create directory")
+        // An empty file instead of a directory.
+        property bool file: false
         property string revision
         property string initialName
         readonly property string name: folderName.text
@@ -882,20 +939,21 @@ ColumnLayout {
         onClosed: fileList.focusList()
         function accept() {
             if (!valid || !fileList.canEdit) return;
-            fileList.createDirectory(revision, name);
+            if (file) fileList.createFile(revision, name);
+            else fileList.createDirectory(revision, name);
             close();
         }
 
         contentItem: ColumnLayout {
             Controls.Label {
                 Layout.fillWidth: true
-                text: qsTr("Name of the new directory:")
+                text: folderDialog.file ? qsTr("Name of the new file:") : qsTr("Name of the new directory:")
             }
             Controls.TextField {
                 id: folderName
                 objectName: "folderName"
                 Layout.fillWidth: true
-                Accessible.name: qsTr("New folder name")
+                Accessible.name: folderDialog.file ? qsTr("New file name") : qsTr("New folder name")
                 onAccepted: folderDialog.accept()
             }
             Controls.Label {

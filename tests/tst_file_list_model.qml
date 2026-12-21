@@ -35,6 +35,7 @@ Item {
     DesktopServices { id: services }
     LocalBrowser { id: typedLocal }
     LocalBrowser { id: plainLocal }
+    LocalBrowser { id: creator; property string changed; onEntryChanged: id => changed = id }
     FileList {
         id: typed
         width: 300; height: 200; visible: false
@@ -56,6 +57,26 @@ Item {
         when: windowShown
 
         function name(row) { return files.model.entry(row).name; }
+
+        // File list → New file, through the real local browser.
+        function test_newFileIsEmptyAndNeverReplaces() {
+            const scratch = testFiles.scratch();
+            verify(testFiles.write(scratch + "/kept.txt", "keep me"));
+            creator.navigate(scratch);
+            tryVerify(() => !creator.busy && creator.revision.length > 0, 10000);
+            creator.create_file(creator.revision, "notes.txt");
+            tryVerify(() => !creator.busy && creator.changed.length > 0, 10000, "the new file is reported");
+            verify(testFiles.exists(scratch + "/notes.txt"));
+            compare(testFiles.read(scratch + "/notes.txt"), "");
+            verify(creator.status.includes("File created"), creator.status);
+            // An existing name is an error and the file keeps its contents.
+            creator.create_file(creator.revision, "kept.txt");
+            tryVerify(() => !creator.busy && creator.status.startsWith("Error"), 10000, creator.status);
+            compare(testFiles.read(scratch + "/kept.txt"), "keep me");
+            creator.create_file(creator.revision, "../outside.txt");
+            tryVerify(() => !creator.busy && creator.status.startsWith("Error"), 10000);
+            verify(!testFiles.exists(scratch + "/../outside.txt"));
+        }
 
         function test_listingSortsAndReveals() {
             const model = files.model;

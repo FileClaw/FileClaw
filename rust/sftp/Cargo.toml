@@ -15,7 +15,7 @@ anyhow.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 log = "0.4"
 rustix = { version = "1", features = ["fs"] }
-russh = { version = "=0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm", "key-encryption"] }
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption"] }
 russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "=0.11.3"

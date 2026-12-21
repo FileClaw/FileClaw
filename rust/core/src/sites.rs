@@ -179,6 +179,10 @@ pub struct Book {
     pub recent_generation: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wallet_cleanup: Vec<Uuid>,
+    // Set once the user arranges entries by hand: each folder then lists its entries in
+    // the order they appear in `entries`. Older files sort folders first, then by name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ordered: bool,
 }
 
 impl Default for Book {
@@ -190,8 +194,13 @@ impl Default for Book {
             recent: Vec::new(),
             recent_generation: 0,
             wallet_cleanup: Vec::new(),
+            ordered: false,
         }
     }
+}
+
+fn alphabetical(entry: &Entry) -> (bool, String) {
+    (entry.connection.is_some(), entry.name.to_lowercase())
 }
 
 impl Book {
@@ -346,36 +355,132 @@ impl Book {
         Ok(saved_id)
     }
 
+    /// Checks that `id` may live in `parent`: an existing folder that is neither the entry
+    /// itself nor one of its subfolders, holding no other entry of the same name.
+    fn check_placement(&self, id: Uuid, parent: Option<Uuid>, name: &str) -> Result<()> {
+        let mut folder = parent;
+        while let Some(current) = folder {
+            ensure!(
+                current != id,
+                "A folder cannot be moved into itself or one of its subfolders"
+            );
+            let entry = self.entry(current)?;
+            ensure!(entry.connection.is_none(), "Choose an existing folder");
+            folder = entry.parent;
+        }
+        ensure!(
+            !self
+                .entries
+                .iter()
+                .any(|old| old.id != id && old.parent == parent && old.name == name),
+            "An entry with this name already exists in the folder"
+        );
+        Ok(())
+    }
+
+    /// The entries directly inside `parent`, in the order the Site Manager shows them.
+    pub fn children(&self, parent: Option<Uuid>) -> Vec<&Entry> {
+        let mut children = self
+            .entries
+            .iter()
+            .filter(|entry| entry.parent == parent)
+            .collect::<Vec<_>>();
+        if !self.ordered {
+            children.sort_by_cached_key(|entry| alphabetical(entry));
+        }
+        children
+    }
+
+    /// Fixes the shown order in `entries`, so that later moves keep it.
+    fn keep_order(&mut self) {
+        if !self.ordered {
+            self.entries.sort_by_cached_key(alphabetical);
+            self.ordered = true;
+        }
+    }
+
+    /// Moves an entry into `parent` at `index` among that folder's other entries, or to
+    /// the end when `index` is past them.
+    pub fn move_entry(&mut self, id: Uuid, parent: Option<Uuid>, index: usize) -> Result<()> {
+        let name = self.entry(id)?.name.clone();
+        self.check_placement(id, parent, &name)?;
+        self.keep_order();
+        let from = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id)
+            .context("The saved entry no longer exists")?;
+        let mut entry = self.entries.remove(from);
+        entry.parent = parent;
+        let siblings = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, other)| other.parent == parent)
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        let to = match siblings.get(index) {
+            Some(position) => *position,
+            None => siblings.last().map_or(self.entries.len(), |last| last + 1),
+        };
+        self.entries.insert(to, entry);
+        Ok(())
+    }
+
+    /// Sorts the entries directly inside `parent`: folders first, then by name.
+    pub fn sort_folder(&mut self, parent: Option<Uuid>) -> Result<()> {
+        if let Some(folder) = parent {
+            ensure!(
+                self.entry(folder)?.connection.is_none(),
+                "Choose an existing folder"
+            );
+        }
+        self.keep_order();
+        let positions = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.parent == parent)
+            .map(|(position, _)| position)
+            .collect::<Vec<_>>();
+        let mut sorted = positions
+            .iter()
+            .map(|position| self.entries[*position].clone())
+            .collect::<Vec<_>>();
+        sorted.sort_by_cached_key(alphabetical);
+        for (position, entry) in positions.into_iter().zip(sorted) {
+            self.entries[position] = entry;
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self, entry: Entry) -> Result<Uuid> {
         ensure!(
             !entry.name.is_empty() && !entry.name.chars().any(char::is_control),
             "Enter a site or folder name"
         );
-        let mut parent = entry.parent;
-        while let Some(id) = parent {
-            ensure!(id != entry.id, "A folder cannot contain itself");
-            let folder = self.entry(id)?;
-            ensure!(folder.connection.is_none(), "Choose an existing folder");
-            parent = folder.parent;
-        }
-        ensure!(
-            !self.entries.iter().any(|old| old.id != entry.id
-                && old.parent == entry.parent
-                && old.name == entry.name),
-            "An entry with this name already exists in the folder"
-        );
+        self.check_placement(entry.id, entry.parent, &entry.name)?;
         let id = entry.id;
-        if let Some(old) = self.entries.iter_mut().find(|old| old.id == id) {
+        let ordered = self.ordered;
+        if let Some(position) = self.entries.iter().position(|old| old.id == id) {
+            let old = &mut self.entries[position];
             ensure!(
                 old.connection.is_some() == entry.connection.is_some(),
                 "The entry type changed"
             );
             let previous = old.connection.as_ref().and_then(|site| site.wallet);
             let current = entry.connection.as_ref().and_then(|site| site.wallet);
+            let moved = old.parent != entry.parent;
             if let Some(previous) = previous.filter(|id| Some(*id) != current) {
                 self.wallet_cleanup.push(previous);
             }
-            *old = entry;
+            if ordered && moved {
+                // Another folder chosen in the form: the entry goes to the end of it.
+                self.entries.remove(position);
+                self.entries.push(entry);
+            } else {
+                *old = entry;
+            }
         } else {
             self.entries.push(entry);
         }
@@ -439,10 +544,29 @@ impl Book {
             }
             item.parent = Some(parent);
             remapped.insert(child.id, item.id);
-            copies.push(item);
+            copies.push((child.id, item));
         }
+        // Copies keep the arranged order of the originals.
+        let positions = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.id, position))
+            .collect::<HashMap<_, _>>();
+        copies.sort_by_key(|(original, _)| positions.get(original).copied());
+        let copies = copies.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+        let parent = copy.parent;
         let copied_id = self.save(copy)?;
         self.entries.extend(copies);
+        if self.ordered {
+            // The copy follows its original.
+            let index = self
+                .children(parent)
+                .iter()
+                .position(|entry| entry.id == id)
+                .map_or(usize::MAX, |index| index + 1);
+            self.move_entry(copied_id, parent, index)?;
+        }
         Ok(copied_id)
     }
 
@@ -459,6 +583,7 @@ impl Book {
             }
         }
         self.bookmarks.clear();
+        self.ordered = false;
         count
     }
 
@@ -794,6 +919,174 @@ mod tests {
         assert_eq!(saved.wallet_cleanup, [wallet]);
         // Quickconnect history is a separate category.
         assert_eq!(saved.recent.len(), 1);
+        Ok(())
+    }
+
+    fn folder(name: &str, parent: Option<Uuid>) -> Entry {
+        Entry {
+            id: Uuid::new_v4(),
+            parent,
+            name: name.into(),
+            comments: String::new(),
+            connection: None,
+        }
+    }
+
+    fn site(name: &str, parent: Option<Uuid>) -> Entry {
+        Entry {
+            connection: Some(Connection {
+                endpoint: Endpoint::parse("test.invalid", "user", "").unwrap(),
+                key: None,
+                wallet: None,
+                local: String::new(),
+                remote: String::new(),
+                limit: 0,
+                upload_workers: 1,
+                parallel: Default::default(),
+            }),
+            ..folder(name, parent)
+        }
+    }
+
+    fn names(book: &Book, parent: Option<Uuid>) -> Vec<String> {
+        book.children(parent)
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn older_files_sort_folders_first_until_arranged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sites.json");
+        let (work, zed) = (Uuid::new_v4(), Uuid::new_v4());
+        // A file written before manual order: no "ordered" field, entries in creation order.
+        std::fs::write(
+            &path,
+            serde_json::json!({"version": 1, "entries": [
+                {"id": zed, "parent": null, "name": "zed", "connection": site("x", None).connection},
+                {"id": Uuid::new_v4(), "parent": null, "name": "Alpha", "connection": site("x", None).connection},
+                {"id": work, "parent": null, "name": "Work", "connection": null},
+                {"id": Uuid::new_v4(), "parent": work, "name": "Inner", "connection": site("x", None).connection},
+            ]})
+            .to_string(),
+        )?;
+        let book = Book::read(&path)?;
+        assert_eq!(names(&book, None), ["Work", "Alpha", "zed"]);
+        // Unrelated edits keep the file in the old format.
+        update(&path, |book| book.save(site("Beta", None)))?;
+        assert!(!std::fs::read_to_string(&path)?.contains("ordered"));
+        assert_eq!(
+            names(&Book::read(&path)?, None),
+            ["Work", "Alpha", "Beta", "zed"]
+        );
+        // The first move keeps what was shown and changes only the moved entry.
+        update(&path, |book| book.move_entry(zed, None, 0))?;
+        let book = Book::read(&path)?;
+        assert_eq!(names(&book, None), ["zed", "Work", "Alpha", "Beta"]);
+        assert_eq!(names(&book, Some(work)), ["Inner"]);
+        Ok(())
+    }
+
+    #[test]
+    fn moves_reorder_and_nest_entries_and_persist() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sites.json");
+        let (_, (a, b, c, top, middle, bottom)) = update(&path, |book| {
+            let a = book.save(site("A", None))?;
+            let b = book.save(site("B", None))?;
+            let c = book.save(site("C", None))?;
+            let top = book.save(folder("Top", None))?;
+            let middle = book.save(folder("Middle", Some(top)))?;
+            let bottom = book.save(folder("Bottom", Some(middle)))?;
+            Ok((a, b, c, top, middle, bottom))
+        })?;
+        update(&path, |book| {
+            // Down by one: past the next entry.
+            book.move_entry(a, None, 2)?;
+            assert_eq!(names(book, None), ["Top", "B", "A", "C"]);
+            // Past the end means last.
+            book.move_entry(top, None, usize::MAX)?;
+            assert_eq!(names(book, None), ["B", "A", "C", "Top"]);
+            // Into a folder three levels deep, then before the folder there.
+            book.move_entry(c, Some(bottom), 5)?;
+            book.move_entry(b, Some(middle), 0)?;
+            assert_eq!(names(book, Some(middle)), ["B", "Bottom"]);
+            assert_eq!(book.entry(c)?.parent, Some(bottom));
+            // Never into itself, a subfolder or a site.
+            assert!(book.move_entry(top, Some(top), 0).is_err());
+            assert!(book.move_entry(top, Some(bottom), 0).is_err());
+            assert!(book.move_entry(middle, Some(bottom), 0).is_err());
+            assert!(book.move_entry(c, Some(a), 0).is_err());
+            assert!(book.move_entry(c, Some(Uuid::new_v4()), 0).is_err());
+            // A name taken in the target folder changes nothing.
+            book.save(site("C", None))?;
+            let before = book
+                .entries
+                .iter()
+                .map(|e| (e.id, e.parent))
+                .collect::<Vec<_>>();
+            assert!(book.move_entry(c, None, 0).is_err());
+            assert_eq!(
+                book.entries
+                    .iter()
+                    .map(|e| (e.id, e.parent))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            // A folder carries its contents.
+            book.move_entry(middle, None, 0)?;
+            assert_eq!(book.entry(bottom)?.parent, Some(middle));
+            assert_eq!(book.entry(c)?.parent, Some(bottom));
+            Ok(())
+        })?;
+        let saved = Book::read(&path)?;
+        assert_eq!(names(&saved, None), ["Middle", "A", "Top", "C"]);
+        assert_eq!(names(&saved, Some(middle)), ["B", "Bottom"]);
+        assert!(saved.children(Some(top)).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn arranged_order_survives_edits_copies_and_sorting() -> Result<()> {
+        let mut book = Book::default();
+        let box_ = book.save(folder("Box", None))?;
+        let (x, y) = (
+            book.save(site("x", Some(box_)))?,
+            book.save(site("y", Some(box_)))?,
+        );
+        let z = book.save(site("z", None))?;
+        book.move_entry(y, Some(box_), 0)?;
+        assert_eq!(names(&book, Some(box_)), ["y", "x"]);
+        // New entries go last; renaming keeps the place.
+        book.save(site("a", Some(box_)))?;
+        let mut renamed = book.entry(y)?.clone();
+        renamed.name = "renamed".into();
+        book.save(renamed)?;
+        assert_eq!(names(&book, Some(box_)), ["renamed", "x", "a"]);
+        // Another folder chosen in the form: last there.
+        let mut entry = book.entry(z)?.clone();
+        entry.parent = Some(box_);
+        book.save(entry)?;
+        assert_eq!(names(&book, Some(box_)), ["renamed", "x", "a", "z"]);
+        // A copy follows its original; a copied folder keeps its order.
+        book.duplicate(x)?;
+        assert_eq!(
+            names(&book, Some(box_)),
+            ["renamed", "x", "x (1)", "a", "z"]
+        );
+        let copy = book.duplicate(box_)?;
+        assert_eq!(names(&book, None), ["Box", "Box (1)"]);
+        assert_eq!(names(&book, Some(copy)), names(&book, Some(box_)));
+        book.sort_folder(Some(box_))?;
+        assert_eq!(
+            names(&book, Some(box_)),
+            ["a", "renamed", "x", "x (1)", "z"]
+        );
+        assert!(book.sort_folder(Some(x)).is_err());
+        // Clearing everything starts over with alphabetical order.
+        book.clear();
+        assert!(!book.ordered);
         Ok(())
     }
 

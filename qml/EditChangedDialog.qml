@@ -15,8 +15,26 @@ Controls.Dialog {
     title: qsTr("File has changed")
     signal decided(bool upload, bool finish)
     // Dismissal leaves the edit pending. Only explicit decisions reach the backend.
-    footer: Controls.DialogButtonBox {
-        standardButtons: Controls.Dialog.Cancel
+    // All three are actions so they keep this order: Cancel, No, Upload. Upload must
+    // stay open when the queue refuses it, so it cannot be the dialog's accept button.
+    footer: DialogButtons {
+        Controls.Button {
+            objectName: "cancelEdit"
+            text: qsTr("Cancel")
+            icon.name: "dialog-cancel"
+            Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+            onClicked: editChangedDialog.close()
+        }
+        Controls.Button {
+            objectName: "declineUpload"
+            text: finishBox.checked ? qsTr("Discard local copy") : qsTr("No")
+            Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+            onClicked: {
+                editChangedDialog.owner.decline_edit(editChangedDialog.entry.edit, finishBox.checked);
+                editChangedDialog.close();
+                editChangedDialog.decided(false, finishBox.checked);
+            }
+        }
         Controls.Button {
             objectName: "confirmUpload"
             text: qsTr("Upload")
@@ -31,16 +49,6 @@ Controls.Dialog {
                 }
                 dialog.close();
                 dialog.decided(true, finishBox.checked);
-            }
-        }
-        Controls.Button {
-            objectName: "declineUpload"
-            text: finishBox.checked ? qsTr("Discard local copy") : qsTr("No")
-            Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
-            onClicked: {
-                editChangedDialog.owner.decline_edit(editChangedDialog.entry.edit, finishBox.checked);
-                editChangedDialog.close();
-                editChangedDialog.decided(false, finishBox.checked);
             }
         }
     }

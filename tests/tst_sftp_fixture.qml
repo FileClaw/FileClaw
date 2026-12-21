@@ -563,6 +563,11 @@ Item {
             verify(!has("^Debug:.*agent") && !has("packet_length|writing, seqn|read_exact|buf.len"), "no agent or packet-buffer records");
             verify(count("\n") > before, "the log grows");
             tryVerify(() => !debugTab.mutating && !debugTab.busy, 20000, "the folder change finishes");
+            debugTab.create_file(debugTab.revision, "made by debug test.txt");
+            tryVerify(() => has("^Command:  touch \".*/made by debug test.txt\"$"), 20000, "file commands are logged");
+            tryVerify(() => !debugTab.mutating && !debugTab.busy, 20000, "the file change finishes");
+            verify(files.exists(root.fixture + "/remote/made by debug test.txt"), "the empty file is on the server");
+            compare(files.read(root.fixture + "/remote/made by debug test.txt"), "");
 
             // Back to None: new commands are not logged, earlier lines stay until cleared.
             debugTab.set_debug_options(0, false);
@@ -575,6 +580,7 @@ Item {
             compare(debugTab.messageLog, "", "Clear message log empties it");
             debugTab.disconnect();
             files.remove(root.fixture + "/remote/made by debug test");
+            files.remove(root.fixture + "/remote/made by debug test.txt");
         }
     }
 }

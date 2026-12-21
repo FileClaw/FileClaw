@@ -353,6 +353,37 @@ mod tests {
     }
 
     #[test]
+    fn imported_folders_join_an_arranged_book_and_can_be_moved() -> Result<()> {
+        let mut book = Book::default();
+        let mine = book.save(Entry {
+            comments: String::new(),
+            id: Uuid::new_v4(),
+            name: "Mine".into(),
+            parent: None,
+            connection: None,
+        })?;
+        let lab = book.save(Entry {
+            comments: String::new(),
+            id: Uuid::new_v4(),
+            name: "Lab".into(),
+            parent: None,
+            connection: None,
+        })?;
+        book.move_entry(mine, None, 1)?;
+        let id = parse(EXPORT, &book)?.apply(&mut book, false)?.unwrap();
+        // The export's Lab folder merges into the existing one, which keeps its place.
+        let top = book.children(None).iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(top[..2], [lab, mine]);
+        let nested = book.entry(id)?.parent.unwrap();
+        assert_eq!(book.entry(nested)?.parent, Some(lab));
+        // Imported folders move like any other, contents included.
+        book.move_entry(nested, Some(mine), 0)?;
+        assert_eq!(book.entry(id)?.parent, Some(nested));
+        assert_eq!(book.entry(nested)?.parent, Some(mine));
+        Ok(())
+    }
+
+    #[test]
     fn reports_unsupported_values() -> Result<()> {
         let xml = EXPORT
             .replacen("<Protocol>1", "<Protocol>4", 1)

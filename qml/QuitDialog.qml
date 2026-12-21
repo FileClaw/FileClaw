@@ -10,7 +10,7 @@ Controls.Dialog {
     modal: true
     width: Math.min(540, parent.width - 32)
     title: running ? qsTr("Cancel active transfers and quit?") : qsTr("Changes haven’t been uploaded")
-    standardButtons: Controls.Dialog.Yes | Controls.Dialog.Cancel
+    footer: DialogButtons { standardButtons: Controls.Dialog.Yes | Controls.Dialog.Cancel }
     contentItem: Controls.Label {
         wrapMode: Text.Wrap
         textFormat: Text.PlainText

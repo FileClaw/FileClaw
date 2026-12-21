@@ -1330,9 +1330,18 @@ EditorDialog {
         }
     }
 
-    footer: Controls.DialogButtonBox {
+    // Cancel, Apply, OK. A standard Cancel would land between Apply and OK, so Cancel is
+    // an action of its own, which comes first.
+    footer: DialogButtons {
         id: buttons
-        standardButtons: Controls.DialogButtonBox.Ok | Controls.DialogButtonBox.Cancel | Controls.DialogButtonBox.Apply
+        standardButtons: Controls.DialogButtonBox.Ok | Controls.DialogButtonBox.Apply
+        Controls.Button {
+            objectName: "cancelButton"
+            text: qsTr("Cancel")
+            icon.name: "dialog-cancel"
+            Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+            onClicked: dialog.reject()
+        }
         onApplied: dialog.apply()
         padding: 12
         background: Kirigami.Separator { height: 1 }

@@ -95,11 +95,22 @@ EditorDialog {
 
     Controls.Dialog {
         id: confirm
+        objectName: "deleteConfirm"
         parent: Controls.Overlay.overlay
         anchors.centerIn: parent
         modal: true
         title: qsTr("Delete bookmark?")
-        standardButtons: Controls.Dialog.Yes | Controls.Dialog.No
+        footer: DialogButtons {
+            standardButtons: Controls.Dialog.Cancel
+            Controls.Button {
+                id: confirmButton
+                text: qsTr("Delete")
+                icon.name: "edit-delete"
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.AcceptRole
+            }
+        }
+        // Enter deletes, as in the file list; Escape or Tab to Cancel and Enter keeps it.
+        onOpened: confirmButton.forceActiveFocus()
         property var entry
         contentItem: Controls.Label { text: confirm.entry?.name || ""; textFormat: Text.PlainText }
         onAccepted: {

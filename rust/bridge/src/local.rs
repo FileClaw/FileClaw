@@ -222,6 +222,11 @@ impl ffi::LocalBrowser {
         QString::default()
     }
 
+    pub(super) fn create_file(self: Pin<&mut Self>, revision: &QString, name: &QString) {
+        let change = self.rust().entries.create_file(revision, name);
+        self.change(change);
+    }
+
     pub(super) fn rename_entry(self: Pin<&mut Self>, entry_id: &QString, name: &QString) {
         let change = self.rust().entries.rename(entry_id, name);
         self.change(change);

@@ -251,6 +251,15 @@ mod ffi {
             name: &QString,
         ) -> QString;
         #[qinvokable]
+        fn move_site(
+            self: Pin<&mut ConnectionBrowser>,
+            id: &QString,
+            parent: &QString,
+            index: i32,
+        ) -> QString;
+        #[qinvokable]
+        fn sort_site_folder(self: Pin<&mut ConnectionBrowser>, parent: &QString) -> bool;
+        #[qinvokable]
         fn duplicate_site(self: Pin<&mut ConnectionBrowser>, id: &QString) -> QString;
         #[qinvokable]
         fn delete_site(self: Pin<&mut ConnectionBrowser>, id: &QString) -> bool;
@@ -387,6 +396,8 @@ mod ffi {
         fn open_tree_folder(self: Pin<&mut ConnectionBrowser>, node_id: &QString);
         #[qinvokable]
         fn create_directory(self: Pin<&mut ConnectionBrowser>, revision: &QString, name: &QString);
+        #[qinvokable]
+        fn create_file(self: Pin<&mut ConnectionBrowser>, revision: &QString, name: &QString);
         #[qinvokable]
         fn rename_entry(self: Pin<&mut ConnectionBrowser>, entry_id: &QString, name: &QString);
         #[qinvokable]
@@ -534,6 +545,8 @@ mod ffi {
         fn set_show_hidden(self: Pin<&mut LocalBrowser>, show: bool);
         #[qinvokable]
         fn create_directory(self: Pin<&mut LocalBrowser>, revision: &QString, name: &QString);
+        #[qinvokable]
+        fn create_file(self: Pin<&mut LocalBrowser>, revision: &QString, name: &QString);
         #[qinvokable]
         fn rename_entry(self: Pin<&mut LocalBrowser>, entry_id: &QString, name: &QString);
         #[qinvokable]

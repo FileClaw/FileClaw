@@ -44,6 +44,7 @@ impl<Name: Clone> Snapshot<Name> {
     {
         let destination = match change {
             FileChange::CreateDirectory(name)
+            | FileChange::CreateFile(name)
             | FileChange::Rename {
                 destination: name, ..
             } => name,
@@ -69,6 +70,11 @@ impl<Name: Clone> Snapshot<Name> {
     pub fn create_directory(&self, revision: &QString, name: &QString) -> Result<FileChange<Name>> {
         self.require_revision(&revision.to_string())?;
         Ok(FileChange::CreateDirectory(name.to_string()))
+    }
+
+    pub fn create_file(&self, revision: &QString, name: &QString) -> Result<FileChange<Name>> {
+        self.require_revision(&revision.to_string())?;
+        Ok(FileChange::CreateFile(name.to_string()))
     }
 
     pub fn rename(&self, id: &QString, name: &QString) -> Result<FileChange<Name>> {

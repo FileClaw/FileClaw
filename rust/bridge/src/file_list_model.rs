@@ -139,6 +139,11 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "rowNamed"]
         fn row_named(self: &FileListModel, name: &QString) -> i32;
+        /// The first row at or after `from`, wrapping around, whose name starts with `prefix`
+        /// in any case, or -1. ".." is never found.
+        #[qinvokable]
+        #[cxx_name = "rowWithPrefix"]
+        fn row_with_prefix(self: &FileListModel, prefix: &QString, from: i32) -> i32;
         /// Whether the newest rows have an entry named `name`.
         #[qinvokable]
         #[cxx_name = "hasName"]
@@ -469,6 +474,25 @@ impl qobject::FileListModel {
             .map_or(-1, |position| (position + state.offset()) as i32)
     }
 
+    fn row_with_prefix(&self, prefix: &QString, from: i32) -> i32 {
+        let state = self.rust();
+        let prefix = folded(&prefix.to_string());
+        let len = state.order.len();
+        if prefix.is_empty() || len == 0 {
+            return -1;
+        }
+        let offset = state.offset();
+        let start = usize::try_from(from).map_or(0, |from| from.saturating_sub(offset));
+        let start = if start >= len { 0 } else { start };
+        (0..len)
+            .map(|step| (start + step) % len)
+            .find(|&position| {
+                let index = state.order[position] as usize;
+                starts_with_folded(&state.shown.sort_rows[index].name, &prefix)
+            })
+            .map_or(-1, |position| (position + offset) as i32)
+    }
+
     fn has_name(&self, name: &QString) -> bool {
         let name = name.to_string();
         self.rust()
@@ -797,6 +821,24 @@ fn parent_entry() -> QVariant {
         map.insert(QString::from(key), QVariant::from(&QString::from(value)));
     }
     QVariant::from(&map)
+}
+
+/// `text` in lower case, a character at a time, for case-insensitive prefix matching.
+fn folded(text: &str) -> Vec<char> {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn starts_with_folded(name: &str, prefix: &[char]) -> bool {
+    let mut name = name.chars().flat_map(char::to_lowercase);
+    prefix.iter().all(|&c| name.next() == Some(c))
+}
+
+#[test]
+fn prefix_matching_ignores_case() {
+    assert!(starts_with_folded("Hello.txt", &folded("hEL")));
+    assert!(starts_with_folded("Ärger", &folded("ä")));
+    assert!(!starts_with_folded("he", &folded("hel")));
+    assert!(!starts_with_folded("archive", &folded("h")));
 }
 
 fn should_release_off_thread(replaced: bool, len: usize) -> bool {

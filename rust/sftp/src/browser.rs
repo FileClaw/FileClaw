@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail, ensure};
 use russh::client;
 use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::FileAttributes;
 pub use russh_sftp::protocol::SftpString as RemotePath;
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -655,6 +655,7 @@ impl DialOptions {
         let config = client::Config {
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 3,
+            preferred: crate::ssh_algorithms(),
             ..Default::default()
         };
         let verifier = HostVerifier::new(&proxy_endpoint, trust_store, prompts, true);
@@ -1257,6 +1258,27 @@ impl BrowserSession {
                             .mkdir(directory.join(name), FileAttributes::empty())
                             .await
                             .context("Creating the remote folder")?;
+                    }
+                    FileChange::CreateFile(name) => {
+                        require_basename(name.as_bytes())?;
+                        self.trace.trace().log(Level::Info, "Command:", || {
+                            format!("touch \"{}\"", directory.join(name).to_string_lossy())
+                        });
+                        // Exclusive, so an existing file of that name is never emptied.
+                        let handle = self
+                            .sftp
+                            .open(
+                                directory.join(name),
+                                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                                FileAttributes::empty(),
+                            )
+                            .await
+                            .context("Creating the remote file")?
+                            .handle;
+                        self.sftp
+                            .close(handle)
+                            .await
+                            .context("Creating the remote file")?;
                     }
                     FileChange::Rename {
                         source,

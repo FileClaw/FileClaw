@@ -45,7 +45,7 @@ Item {
             switch (data.action) {
             case "escape": keyClick(Qt.Key_Escape); break;
             case "outside": mouseClick(root, 5, 5); break;
-            case "cancel": mouseClick(dialog.standardButton(Controls.Dialog.Cancel)); break;
+            case "cancel": mouseClick(findChild(dialog.footer, "cancelEdit")); break;
             case "yes": mouseClick(findChild(dialog.footer, "confirmUpload")); break;
             case "no": mouseClick(findChild(dialog.footer, "declineUpload")); break;
             }
@@ -56,6 +56,18 @@ Item {
             } else {
                 compare(decisions.count, 0);
             }
+        }
+        // Cancel on the left, Upload on the right, as in every dialog.
+        function test_buttonOrder() {
+            dialog.open();
+            tryCompare(dialog, "opened", true);
+            const x = item => item.mapToItem(null, 0, 0).x;
+            const cancel = findChild(dialog.footer, "cancelEdit");
+            const no = findChild(dialog.footer, "declineUpload");
+            const upload = findChild(dialog.footer, "confirmUpload");
+            verify(x(cancel) < x(no) && x(no) < x(upload));
+            dialog.close();
+            tryCompare(dialog, "visible", false);
         }
         function test_rejectedUploadStaysOpenUntilRetry() {
             decisions.clear();

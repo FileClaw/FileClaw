@@ -574,6 +574,45 @@ Item {
         SignalSpy { id: renamed; target: files; signalName: "renameEntry" }
         SignalSpy { id: opened; target: files; signalName: "openEntry" }
         SignalSpy { id: created; target: files; signalName: "createDirectory" }
+        SignalSpy { id: createdFile; target: files; signalName: "createFile" }
+        // Right-click → New file, just below New folder.
+        function test_newFile() {
+            const table = findChild(files, "columnHeader").view;
+            const menu = files.contextMenu();
+            files.rows = [{entryId: "f", name: "New file", bytes: "0", kind: "File",
+                           modified: "", permissions: "", owner: ""}];
+            for (const cancel of [true, false]) {
+                mouseClick(table, 80, 85, Qt.RightButton);
+                tryCompare(menu, "opened", true);
+                waitForRendering(menu.contentItem);
+                compare(menu.itemAt(4).text, "New folder");
+                compare(menu.itemAt(5).text, "New file");
+                mouseClick(menu.itemAt(5));
+                const dialog = findChild(files, "folderDialog");
+                tryCompare(dialog, "opened", true);
+                compare(dialog.title, "Create new file");
+                const editor = findChild(dialog.contentItem, "folderName");
+                tryVerify(() => editor.activeFocus);
+                compare(editor.selectedText, "New file (2)", "an unused name is offered");
+                editor.text = "New file";
+                verify(!findChild(dialog.contentItem, "createFolderButton").enabled, "existing names are refused");
+                editor.text = "notes.txt";
+                keyClick(cancel ? Qt.Key_Escape : Qt.Key_Return);
+                tryCompare(dialog, "visible", false);
+                compare(createdFile.count, cancel ? 0 : 1);
+            }
+            compare(Array.from(createdFile.signalArguments[0]), [files.revision, "notes.txt"]);
+            compare(created.count, 0, "no folder is made");
+            createdFile.clear();
+            // New folder afterwards is a folder again.
+            files.startNewFolder();
+            const dialog = findChild(files, "folderDialog");
+            tryCompare(dialog, "opened", true);
+            compare(dialog.title, "Create directory");
+            keyClick(Qt.Key_Escape);
+            tryCompare(dialog, "visible", false);
+            files.rows = [];
+        }
         function test_newFolder() {
             const table = findChild(files, "columnHeader").view;
             const menu = files.contextMenu();
@@ -690,7 +729,8 @@ Item {
             mouseClick(size, 30, 12, Qt.RightButton);
             tryCompare(menu, "opened", true);
             waitForRendering(menu.contentItem);
-            mouseClick(menu.itemAt(5));
+            const rename = Array.from({length: menu.count}, (_, i) => menu.itemAt(i)).find(item => item.text === "Rename");
+            mouseClick(rename);
             tryCompare(menu, "visible", false);
             tryVerify(() => findChild(table, "renameEditor")?.activeFocus);
             compare(findChild(table, "renameEditor").text, "Report.txt");

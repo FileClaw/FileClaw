@@ -18,7 +18,7 @@ Controls.Dialog {
     width: Math.min(420, parent ? parent.width - 32 : 420)
     modal: true
     title: qsTr("Clear private data")
-    standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+    footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
     readonly property bool anything: quickconnect.checked || reconnect.checked || sites.checked || queue.checked
 
     onAboutToShow: {

@@ -24,6 +24,115 @@ Controls.Control {
     property string emptyText: qsTr("No matches")
     readonly property bool filtering: filterIds !== null
     readonly property var visibleRows: filtering ? filteredRows() : foldedRows()
+    // With `movable`, rows below the top level can be dragged before, after or into
+    // rows marked `container`, and Alt+Up/Down asks to move the current row.
+    property bool movable: false
+    // `parent` is the container's ID; `index` counts its other rows, -1 for the end.
+    signal moveRequested(string key, string parent, int index)
+    signal shiftRequested(string key, int delta)
+    // Right click, the Menu key or Shift+F10; `item` and the point place the menu.
+    signal menuRequested(string key, Item item, real x, real y)
+    // The Delete key on a row below the top level.
+    signal deleteRequested(string key)
+    property string dragKey: ""
+    // Valid only while dropPosition is set.
+    property string dropTarget: ""
+    // "before", "after", "into" (last) or "first" (into, first)
+    property string dropPosition: ""
+
+    function rowIndex(key) {
+        return rows.findIndex(row => row.id === key);
+    }
+
+    // The container that holds the row at `index`, or null for a top-level row.
+    function parentOf(index) {
+        for (let i = index - 1; i >= 0; --i)
+            if (rows[i].depth < rows[index].depth) return rows[i].id;
+        return null;
+    }
+
+    function childrenOf(key) {
+        const index = rowIndex(key);
+        const result = [];
+        for (let i = index + 1; index >= 0 && i < rows.length && rows[i].depth > rows[index].depth; ++i)
+            if (rows[i].depth === rows[index].depth + 1) result.push(rows[i].id);
+        return result;
+    }
+
+    // True when `target` is `key` or lies anywhere inside it.
+    function contains(key, target) {
+        const index = rowIndex(key);
+        if (index < 0) return false;
+        if (key === target) return true;
+        for (let i = index + 1; i < rows.length && rows[i].depth > rows[index].depth; ++i)
+            if (rows[i].id === target) return true;
+        return false;
+    }
+
+    function placement(key, target, position) {
+        const from = rowIndex(key), to = rowIndex(target);
+        if (from < 0 || to < 0 || parentOf(from) === null || contains(key, target)) return null;
+        if (position === "into" || position === "first")
+            return rows[to].container ? {parent: target, index: position === "first" ? 0 : -1} : null;
+        const parent = parentOf(to);
+        if (parent === null) return null;
+        const siblings = childrenOf(parent).filter(id => id !== key);
+        return {parent, index: siblings.indexOf(target) + (position === "after" ? 1 : 0)};
+    }
+
+    function canDrop(key, target, position) {
+        return placement(key, target, position) !== null;
+    }
+
+    function dropEntry(key, target, position) {
+        const place = placement(key, target, position);
+        if (place) moveRequested(key, place.parent, place.index);
+        return place !== null;
+    }
+
+    function rowItem(key) {
+        return list.itemAtIndex(visibleRows.findIndex(item => item.row.id === key));
+    }
+
+    // `point` is in the list's coordinates.
+    function trackDrag(point) {
+        // Near an edge, scroll rows that do not fit. ListView's content need not start
+        // at 0, so stay between its own top (originY) and bottom.
+        const top = list.originY, bottom = list.originY + list.contentHeight - list.height;
+        if (bottom > top) {
+            if (point.y < Kirigami.Units.gridUnit) list.contentY = Math.max(top, list.contentY - 6);
+            else if (point.y > list.height - Kirigami.Units.gridUnit) list.contentY = Math.min(bottom, list.contentY + 6);
+        }
+        const y = point.y + list.contentY;
+        const item = list.itemAt(Math.min(Math.max(point.x, 1), list.width - 1), y);
+        let target = "", position = "";
+        if (item) {
+            const part = (y - item.y) / item.height;
+            const entry = item.modelData;
+            target = entry.row.id;
+            if (!entry.row.container) position = part < 0.5 ? "before" : "after";
+            else if (part < 0.25) position = "before";
+            else if (part > 0.75) position = entry.branch && !entry.folded ? "first" : "after";
+            else position = "into";
+            // Nothing goes beside a top-level container: its top edge means first inside.
+            if (entry.row.depth === 0 && entry.row.container && position === "before") position = "first";
+        } else if (list.count > 0 && y >= list.originY + list.contentHeight) {
+            // Blank space below the rows: last in the top-level container.
+            const tops = rows.filter(row => row.depth === 0);
+            const top = tops[tops.length - 1];
+            if (top && top.container) [target, position] = [top.id, "into"];
+        }
+        if (position && !canDrop(dragKey, target, position)) target = position = "";
+        dropTarget = target;
+        dropPosition = position;
+    }
+
+    function finishDrag() {
+        const [key, target, position] = [dragKey, dropTarget, dropPosition];
+        dragKey = dropTarget = dropPosition = "";
+        // A target's ID may be empty, as My Sites' is: the position says whether there is one.
+        if (key && position) dropEntry(key, target, position);
+    }
 
     function filteredRows() {
         const matched = new Set(filterIds);
@@ -108,6 +217,23 @@ Controls.Control {
             wrapMode: Text.Wrap
             color: Qt.alpha(tree.palette.text, 0.6)
         }
+        Keys.onPressed: event => {
+            if (!currentItem) return;
+            const key = currentItem.modelData.row.id;
+            if (tree.movable && event.modifiers === Qt.AltModifier && (event.key === Qt.Key_Up || event.key === Qt.Key_Down)) {
+                if (key !== tree.selectedId) tree.chosen(key);
+                tree.shiftRequested(key, event.key === Qt.Key_Up ? -1 : 1);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Delete && event.modifiers === Qt.NoModifier && currentItem.modelData.row.depth > 0) {
+                if (key !== tree.selectedId) tree.chosen(key);
+                tree.deleteRequested(key);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && event.modifiers === Qt.ShiftModifier)) {
+                if (key !== tree.selectedId) tree.chosen(key);
+                tree.menuRequested(key, currentItem, currentItem.width / 2, currentItem.height / 2);
+                event.accepted = true;
+            }
+        }
         Keys.onReturnPressed: if (currentItem) tree.chosen(currentItem.modelData.row.id)
         Keys.onSpacePressed: if (currentItem) tree.chosen(currentItem.modelData.row.id)
         Keys.onLeftPressed: {
@@ -145,11 +271,42 @@ Controls.Control {
                 list.forceActiveFocus();
                 tree.chosen(entry.id);
             }
+            readonly property string dropHere: tree.dropPosition && tree.dropTarget === entry.id ? tree.dropPosition : ""
             background: Rectangle {
                 radius: 3
                 color: node.highlighted ? tree.palette.highlight :
-                    node.hovered ? Qt.alpha(tree.palette.highlight, 0.13) : "transparent"
-                border.color: list.activeFocus && node.ListView.isCurrentItem ? tree.palette.highlight : "transparent"
+                    node.hovered || node.dropHere === "into" || node.dropHere === "first"
+                        ? Qt.alpha(tree.palette.highlight, 0.13) : "transparent"
+                border.color: node.dropHere === "into" || node.dropHere === "first" ||
+                              (list.activeFocus && node.ListView.isCurrentItem) ? tree.palette.highlight : "transparent"
+                opacity: tree.dragKey === node.entry.id ? 0.5 : 1
+            }
+            // Where a dragged row would land: a line before or after this row.
+            Rectangle {
+                visible: node.dropHere === "before" || node.dropHere === "after" || node.dropHere === "first"
+                x: node.dropHere === "first" ? node.leftPadding + 19 : node.leftPadding
+                width: node.width - x
+                height: 2
+                y: node.dropHere === "before" ? 0 : node.height - height
+                color: tree.palette.highlight
+            }
+            DragHandler {
+                target: null
+                enabled: tree.movable && !tree.filtering && node.entry.depth > 0
+                onActiveChanged: {
+                    if (active) tree.dragKey = node.entry.id;
+                    else tree.finishDrag();
+                }
+                onCentroidChanged: if (active) tree.trackDrag(node.mapToItem(list, centroid.position.x, centroid.position.y))
+            }
+            TapHandler {
+                acceptedButtons: Qt.RightButton
+                onTapped: (point, button) => {
+                    list.currentIndex = node.index;
+                    list.forceActiveFocus();
+                    if (node.entry.id !== tree.selectedId) tree.chosen(node.entry.id);
+                    tree.menuRequested(node.entry.id, node, point.position.x, point.position.y);
+                }
             }
             // Join each child to the disclosure arrow in its parent column.
             Rectangle {

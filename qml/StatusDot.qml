@@ -24,6 +24,8 @@ Item {
 
     HoverHandler { id: hover }
     Rectangle {
+        id: light
+        objectName: "statusLight"
         anchors.centerIn: parent
         width: Math.round(Kirigami.Units.iconSizes.small * 0.75)
         height: width
@@ -31,6 +33,16 @@ Item {
         color: dot.accent
         border.width: hover.hovered ? 1 : 0
         border.color: Kirigami.Theme.textColor
+        // Blink while waiting for the computer or server, unless the desktop turns animations off.
+        opacity: 1
+        SequentialAnimation on opacity {
+            id: blink
+            running: dot.busy && dot.visible && Kirigami.Units.longDuration > 0
+            loops: Animation.Infinite
+            NumberAnimation { to: 0.2; duration: 500; easing.type: Easing.InOutSine }
+            NumberAnimation { to: 1; duration: 500; easing.type: Easing.InOutSine }
+            onRunningChanged: if (!running) light.opacity = 1
+        }
     }
 
     Controls.ToolTip {

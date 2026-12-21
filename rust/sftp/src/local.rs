@@ -260,6 +260,20 @@ impl LocalDirectory {
                 fs::mkdirat(&self.fd, name.as_str(), Mode::from_bits_truncate(0o777))
                     .context("Creating the local folder")?;
             }
+            FileChange::CreateFile(name) => {
+                require_basename(name.as_bytes())?;
+                fs::openat(
+                    &self.fd,
+                    name.as_str(),
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o666),
+                )
+                .context("Creating the local file")?;
+            }
             FileChange::Rename {
                 source,
                 destination,
@@ -490,6 +504,20 @@ mod tests {
                 .change(&FileChange::CreateDirectory("../outside".into()))
                 .is_err()
         );
+        // New files are empty, never replace an entry and stay in the folder.
+        directory
+            .change(&FileChange::CreateFile("notes.txt".into()))
+            .unwrap();
+        assert_eq!(read(root.join("notes.txt")).unwrap(), b"");
+        for name in ["notes.txt", "folder", "link", "../outside", "a/b"] {
+            assert!(
+                directory
+                    .change(&FileChange::CreateFile(name.into()))
+                    .is_err()
+            );
+        }
+        assert!(!root.join("../outside").exists());
+        assert_eq!(read(root.join("folder/child")).unwrap(), b"preserve");
         assert!(
             directory
                 .change(&FileChange::Delete(vec![(

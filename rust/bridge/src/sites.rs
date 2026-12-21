@@ -83,11 +83,13 @@ impl BookRows for Book {
 
     fn rows(&self) -> QVariant {
         let mut children = HashMap::<Option<Uuid>, Vec<&Entry>>::new();
-        for entry in &self.entries {
-            children.entry(entry.parent).or_default().push(entry);
-        }
-        for group in children.values_mut() {
-            group.sort_by_key(|entry| (entry.connection.is_some(), entry.name.to_lowercase()));
+        for parent in self
+            .entries
+            .iter()
+            .map(|entry| entry.parent)
+            .collect::<HashSet<_>>()
+        {
+            children.insert(parent, self.children(parent));
         }
         let mut rows = QList::<QVariant>::default();
         let mut pending = Vec::new();
@@ -356,6 +358,35 @@ impl ffi::ConnectionBrowser {
                 connection: None,
             })
         })
+    }
+
+    /// Moves a saved entry into `parent` (empty for My Sites) at `index` among its
+    /// entries; a negative index puts it last. Returns the entry's ID, or empty on error.
+    pub(super) fn move_site(
+        self: Pin<&mut Self>,
+        id: &QString,
+        parent: &QString,
+        index: i32,
+    ) -> QString {
+        self.edit_site(|book| {
+            let id = parse_id(id)?;
+            book.move_entry(
+                id,
+                optional_id(parent)?,
+                usize::try_from(index).unwrap_or(usize::MAX),
+            )?;
+            Ok(id)
+        })
+    }
+
+    /// Sorts a folder's entries (empty for My Sites): folders first, then by name.
+    pub(super) fn sort_site_folder(self: Pin<&mut Self>, parent: &QString) -> bool {
+        !self
+            .edit_site(|book| {
+                book.sort_folder(optional_id(parent)?)?;
+                Ok(Uuid::nil())
+            })
+            .is_empty()
     }
 
     pub(super) fn duplicate_site(self: Pin<&mut Self>, id: &QString) -> QString {

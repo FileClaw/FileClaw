@@ -52,6 +52,7 @@ pub struct Entry<Name> {
 
 pub enum FileChange<Name> {
     CreateDirectory(String),
+    CreateFile(String),
     Rename { source: Name, destination: String },
     Delete(Vec<(Name, EntryKind)>),
 }
@@ -60,6 +61,7 @@ impl<Name> FileChange<Name> {
     pub fn success_message(&self) -> String {
         match self {
             Self::CreateDirectory(_) => "Folder created".into(),
+            Self::CreateFile(_) => "File created".into(),
             Self::Rename { .. } => "Entry renamed".into(),
             Self::Delete(entries) => format!("Deleted {} entries", entries.len()),
         }

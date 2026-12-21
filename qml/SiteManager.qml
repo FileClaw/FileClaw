@@ -21,22 +21,21 @@ EditorDialog {
     property string entryId: ""
     property bool editingFolder: false
     property url keyFile: ""
+    readonly property alias entryNameField: entryName
+    readonly property alias treeView: entriesView
+    readonly property alias entryMenu: entryMenu
+    readonly property alias deleteDialog: deleteDialog
     readonly property var entries: Array.from(bridge.siteRows || [])
-    readonly property var treeRows: [{id: "", name: qsTr("My Sites"), depth: 0, icon: "folder"}].concat(
-        entries.map(row => ({id: row.id, name: row.name, depth: row.depth + 1,
+    readonly property var treeRows: [{id: "", name: qsTr("My Sites"), depth: 0, icon: "folder", container: true}].concat(
+        entries.map(row => ({id: row.id, name: row.name, depth: row.depth + 1, container: row.isFolder,
                              icon: row.isFolder ? "folder" : "network-server"})))
-    readonly property var folders: {
-        const choices = [{id: "", name: qsTr("My Sites")}];
-        let skip = -1;
-        for (const row of entries) {
-            if (!row.isFolder) continue;
-            if (skip >= 0 && row.depth > skip) continue;
-            skip = row.id === entryId ? row.depth : -1;
-            if (skip < 0) choices.push({id: row.id, name: "  ".repeat(row.depth + 1) + row.name});
-        }
-        return choices;
-    }
+    readonly property var folders: moveTargets(entryId)
     readonly property var selected: entries.find(row => row.id === entryId)
+    // The selected entry's place among the entries of its folder.
+    readonly property var siblings: selected ? entries.filter(row => row.parent === selected.parent) : []
+    readonly property int siblingIndex: siblings.findIndex(row => row.id === entryId)
+    readonly property bool canMoveUp: bridge.sitesReady && siblingIndex > 0
+    readonly property bool canMoveDown: bridge.sitesReady && siblingIndex >= 0 && siblingIndex < siblings.length - 1
     readonly property bool savedForm: Boolean(selected) && !selected.isFolder &&
         entryName.text.trim() === selected.name && (parentField.currentValue || "") === selected.parent &&
         hostField.text === selected.host && userField.text === selected.user && portField.text === selected.port &&
@@ -97,10 +96,75 @@ EditorDialog {
         editor.contentItem.contentY = 0;
     }
 
+    // Folders an entry can move into: every folder but the entry and its subfolders.
+    function moveTargets(id) {
+        const choices = [{id: "", name: qsTr("My Sites"), title: qsTr("My Sites"), depth: 0}];
+        let skip = -1;
+        for (const row of entries) {
+            if (!row.isFolder) continue;
+            if (skip >= 0 && row.depth > skip) continue;
+            skip = row.id === id ? row.depth : -1;
+            if (skip < 0) choices.push({id: row.id, name: "  ".repeat(row.depth + 1) + row.name, title: row.name, depth: row.depth + 1});
+        }
+        return choices;
+    }
+
+    // The folder new entries go into: the selected folder, or the one holding the selected site.
+    function targetFolder() {
+        return selected ? (selected.isFolder ? selected.id : selected.parent) : "";
+    }
+
     function newEntry(folder) {
-        const parent = selected ? (selected.isFolder ? selected.id : selected.parent) : "";
-        populate({ parent: parent, isFolder: folder });
+        if (folder) return newFolder();
+        populate({ parent: targetFolder(), isFolder: false });
         entryName.forceActiveFocus();
+    }
+
+    // Like FileZilla, the folder appears in the tree at once, ready to be renamed.
+    function newFolder() {
+        const parent = targetFolder();
+        const taken = new Set(entries.filter(row => row.parent === parent).map(row => row.name));
+        let name = qsTr("New folder");
+        for (let number = 2; taken.has(name); ++number) name = qsTr("New folder (%1)").arg(number);
+        const id = bridge.save_site_folder("", parent, name);
+        if (!id.length) return;
+        populate(entries.find(row => row.id === id));
+        rename();
+    }
+
+    function rename() {
+        sections.currentIndex = 0;
+        entryName.forceActiveFocus();
+        entryName.selectAll();
+    }
+
+    function duplicate() {
+        const id = bridge.duplicate_site(entryId);
+        if (id.length) populate(entries.find(row => row.id === id));
+    }
+
+    // Moves a saved entry into `parent` at `index` among its other entries (-1: last).
+    function moveEntry(id, parent, index) {
+        if (!bridge.move_site(id, parent, index).length) return false;
+        if (id === entryId) parentField.currentIndex = Math.max(0, parentField.indexOfValue(parent));
+        else populate(entries.find(row => row.id === id));
+        entriesView.reveal(id);
+        return true;
+    }
+
+    function moveBy(delta) {
+        const index = siblingIndex + delta;
+        if (siblingIndex < 0 || index < 0 || index >= siblings.length) return false;
+        return moveEntry(entryId, selected.parent, index);
+    }
+
+    function moveTo(parent) {
+        return Boolean(selected) && moveEntry(entryId, parent, -1);
+    }
+
+    // Sorts the folder holding the selection, folders first, then by name.
+    function sortFolder() {
+        return bridge.sort_site_folder(selected ? selected.parent : "");
     }
 
     function save() {
@@ -147,7 +211,7 @@ EditorDialog {
         height: Math.min(520, parent.height - 40)
         modal: true
         title: qsTr("Import sites")
-        standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel
+        footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         onOpened: {
             standardButton(Controls.Dialog.Ok).text = qsTr("Import SFTP sites");
             duplicates.currentIndex = 0;
@@ -234,7 +298,12 @@ EditorDialog {
                 description: qsTr("Saved sites and folders")
                 rows: manager.treeRows
                 selectedId: manager.entryId
+                movable: manager.bridge.sitesReady
                 onChosen: key => manager.populate(manager.entries.find(row => row.id === key))
+                onMoveRequested: (key, parent, index) => manager.moveEntry(key, parent, index)
+                onShiftRequested: (key, delta) => manager.moveBy(delta)
+                onMenuRequested: (key, item, x, y) => entryMenu.popup(item, x, y)
+                onDeleteRequested: key => { if (manager.entryId === key) deleteDialog.open(); }
             }
             GridLayout {
                 Layout.fillWidth: true
@@ -255,20 +324,13 @@ EditorDialog {
                     text: qsTr("Rename")
                     icon.name: "edit-rename"
                     enabled: entriesView.selectionVisible && Boolean(manager.selected)
-                    onClicked: {
-                        sections.currentIndex = 0;
-                        entryName.forceActiveFocus();
-                        entryName.selectAll();
-                    }
+                    onClicked: manager.rename()
                 }
                 TreeButton {
                     text: qsTr("Duplicate")
                     icon.name: "edit-copy"
                     enabled: entriesView.selectionVisible && Boolean(manager.selected)
-                    onClicked: {
-                        const id = manager.bridge.duplicate_site(manager.entryId);
-                        if (id.length) manager.populate(manager.entries.find(row => row.id === id));
-                    }
+                    onClicked: manager.duplicate()
                 }
                 TreeButton {
                     text: qsTr("Delete")
@@ -281,6 +343,22 @@ EditorDialog {
                     icon.name: "document-import"
                     Accessible.name: qsTr("Import sites from XML…")
                     onClicked: exportPicker.open()
+                }
+                TreeButton {
+                    text: qsTr("Move up")
+                    icon.name: "go-up"
+                    enabled: manager.canMoveUp
+                    onClicked: manager.moveBy(-1)
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: qsTr("Move up within the folder (Alt+Up). Drag entries in the tree to move them anywhere.")
+                }
+                TreeButton {
+                    text: qsTr("Move down")
+                    icon.name: "go-down"
+                    enabled: manager.canMoveDown
+                    onClicked: manager.moveBy(1)
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: qsTr("Move down within the folder (Alt+Down)")
                 }
             }
         }
@@ -590,6 +668,55 @@ EditorDialog {
         }
     }
 
+    // Right click on the tree, or the Menu key or Shift+F10 there.
+    Controls.Menu {
+        id: entryMenu
+        Controls.MenuItem { text: qsTr("New site"); icon.name: "network-server"; onTriggered: manager.newEntry(false) }
+        Controls.MenuItem { text: qsTr("New folder"); icon.name: "folder-new"; onTriggered: manager.newFolder() }
+        Controls.MenuSeparator {}
+        Controls.MenuItem {
+            text: qsTr("Rename")
+            icon.name: "edit-rename"
+            enabled: Boolean(manager.selected)
+            onTriggered: manager.rename()
+        }
+        Controls.MenuItem {
+            text: qsTr("Duplicate")
+            icon.name: "edit-copy"
+            enabled: Boolean(manager.selected)
+            onTriggered: manager.duplicate()
+        }
+        Controls.MenuItem { text: qsTr("Delete"); icon.name: "edit-delete"; enabled: Boolean(manager.selected); onTriggered: deleteDialog.open() }
+        Controls.MenuSeparator {}
+        Controls.MenuItem { text: qsTr("Move up"); icon.name: "go-up"; enabled: manager.canMoveUp; onTriggered: manager.moveBy(-1) }
+        Controls.MenuItem { text: qsTr("Move down"); icon.name: "go-down"; enabled: manager.canMoveDown; onTriggered: manager.moveBy(1) }
+        Controls.Menu {
+            id: moveMenu
+            title: qsTr("Move to")
+            icon.name: "folder-move"
+            enabled: Boolean(manager.selected) && manager.bridge.sitesReady
+            Instantiator {
+                model: moveMenu.enabled ? manager.moveTargets(manager.entryId) : []
+                delegate: Controls.MenuItem {
+                    required property var modelData
+                    text: modelData.title
+                    leftPadding: Kirigami.Units.largeSpacing * (1 + modelData.depth)
+                    icon.name: "folder"
+                    enabled: modelData.id !== manager.selected?.parent
+                    onTriggered: manager.moveTo(modelData.id)
+                }
+                onObjectAdded: (index, object) => moveMenu.insertItem(index, object)
+                onObjectRemoved: (index, object) => moveMenu.removeItem(object)
+            }
+        }
+        Controls.MenuItem {
+            text: qsTr("Sort alphabetically")
+            icon.name: "view-sort-ascending"
+            enabled: manager.bridge.sitesReady && manager.entries.length > 1
+            onTriggered: manager.sortFolder()
+        }
+    }
+
     Controls.Dialog {
         id: deleteDialog
         parent: Controls.Overlay.overlay
@@ -598,7 +725,18 @@ EditorDialog {
         title: manager.selected?.isFolder
             ? qsTr("Delete folder, saved entries and their bookmarks?")
             : qsTr("Delete saved site and its bookmarks?")
-        standardButtons: Controls.Dialog.Yes | Controls.Dialog.Cancel
+        footer: DialogButtons {
+            standardButtons: Controls.Dialog.Cancel
+            Controls.Button {
+                id: deleteDialogButton
+                text: qsTr("Delete")
+                icon.name: "edit-delete"
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.AcceptRole
+            }
+        }
+        // Enter deletes, as in the file list; Escape or Tab to Cancel and Enter keeps it.
+        onOpened: deleteDialogButton.forceActiveFocus()
+        onClosed: entriesView.contentItem.forceActiveFocus()
         contentItem: Controls.Label { text: manager.selected?.name || ""; textFormat: Text.PlainText }
         onAccepted: if (manager.bridge.delete_site(manager.entryId)) manager.populate(null)
     }
