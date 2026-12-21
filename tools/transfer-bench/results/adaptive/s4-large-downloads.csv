@@ -1,4 +1,0 @@
-rtt,pair,mode,direction,bytes,setup_s,seconds
-50,0,auto4-8,download,1073741824,0.897622,16.266344
-50,0,fixed4-8,download,1073741824,0.897066,14.085158
-50,0,stage1,download,1073741824,0.897760,26.790049

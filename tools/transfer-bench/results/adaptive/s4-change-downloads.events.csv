@@ -1,6 +1,0 @@
-pair,mode,logins,client_cpu_s,last_change_s,worker_seconds,small_first_s,small_done_s,discarded_bytes,events
-0,8-8,8,1.0304,0.400,46.548,1.647510,2.699328,0,0.400s 8 @ 0 B Fixed | 6.161s 1 @ 268435456 B Finalizing
-0,2-8,2,0.9498,0.401,12.286,0.544708,1.214969,0,0.401s 2 @ 0 B Fixed | 6.312s 1 @ 268435456 B Finalizing
-0,auto4-8,2,0.8594,4.745,10.363,0.598312,1.170229,0,0.143s 1 @ 0 B Measuring throughput | 0.965s 2 @ 48824320 B Automatic | 4.745s 1 @ 142606336 B No sustained gain | 6.521s 1 @ 268435456 B Finalizing
-0,4-8,4,0.8815,0.401,21.464,0.961601,2.348251,0,0.401s 4 @ 0 B Fixed | 5.651s 1 @ 268435456 B Finalizing
-0,default,1,0.8513,0.000,6.151,0.723102,1.466142,0,

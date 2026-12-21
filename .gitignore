@@ -22,6 +22,8 @@
 /tools/sort-bench/run.py
 /tools/sort-bench/main.cpp
 /tools/sort-bench/sort.rs
+# Local transfer benchmark results
+/tools/transfer-bench/results/
 
 # Profiles, core dumps and logs
 perf.data

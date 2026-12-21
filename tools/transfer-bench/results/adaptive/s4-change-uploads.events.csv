@@ -1,6 +1,0 @@
-pair,mode,logins,client_cpu_s,last_change_s,worker_seconds,small_first_s,small_done_s,discarded_bytes,events
-0,8-8,8,1.5213,0.602,99.364,0.954490,2.878234,0,0.602s 8 @ 0 B Fixed | 7.187s 8 @ 268435456 B Verifying remote data | 12.937s 1 @ 268435456 B Finalizing
-0,2-8,2,1.4399,0.624,31.182,0.427470,1.302234,0,0.624s 2 @ 0 B Fixed | 6.616s 2 @ 268435456 B Verifying remote data | 15.862s 1 @ 268435456 B Finalizing
-0,auto4-8,2,1.4783,3.473,20.748,0.335968,0.864957,0,0.344s 1 @ 0 B Measuring throughput | 3.473s 2 @ 58720256 B Automatic | 6.988s 2 @ 268435456 B Verifying remote data | 12.070s 1 @ 268435456 B Finalizing
-0,4-8,4,1.4455,0.602,41.402,0.439601,2.552425,0,0.602s 4 @ 0 B Fixed | 6.216s 4 @ 268435456 B Verifying remote data | 10.782s 1 @ 268435456 B Finalizing
-0,default,1,0.9715,0.000,8.475,0.240884,0.701526,0,

@@ -30,8 +30,6 @@ DIAGNOSTICS=1 python3 tools/transfer-bench/run.py --pairs 0 --mib 16 --rtt 20 --
 cargo build --release --locked -p fileclaw-sftp --example transfer_bench
 ```
 
-See the [Stage 1 measurement record](results/README.md) for the initial comparison.
-
 ## Stage 2 downloads
 
 Build the download-only example. The fixture generates a deterministic remote file before timing and uses the desktop login and transfer paths. Each process connects the primary browser and prepares the transfer channel before the measured interval. The timer includes additional SSH logins, range work, journal callbacks, handle checks and final publication. It excludes the independent local SHA-256 comparison. SSHD logs show accepted TCP client ports. The disposable fixture allows four session channels per transport in this mode for the channels-only comparison.
@@ -47,8 +45,6 @@ python3 tools/transfer-bench/compare.py target/downloads.csv
 - `channels-32` requests two readers with 32 MiB ranges over one SSH connection. For an exploratory sweep use `--pairs 0` with `default channels-32 2-32 4-32 8-32 4-8 4-128`. Inspect the CSV directly. For each timed comparison use exactly two modes, one of them a reference.
 - Compare like profiles. SSH login cost, network delay, the number of ranges and local storage can all move the crossover point. Use `VERIFY=1` for the extra remote readback. The fixture uses key authentication and does not measure interactive login or workstation proxy performance.
 
-See the [Stage 2 results](results/segments/README.md) for timings, boundaries and remaining tests.
-
 ## Stage 3 uploads
 
 The upload-only example uses the desktop SFTP session with a pre-opened transfer channel. The timer includes helper authentication, probing, writing, checkpoint sync, close, full parallel readback and publication. A second SHA-256 comparison on the fixture filesystem runs after timing for both modes. Stage 1 has no mandatory SFTP readback. The benchmark fails if the parallel sample does not finish with a complete range checkpoint. Use a file larger than the chosen range size. The example lowers the desktop eligibility threshold to 1 MiB to measure small-file overhead.
@@ -59,7 +55,7 @@ python3 tools/transfer-bench/run.py --uploads --pairs 10 --mib 256 --rtt 50 --ra
 python3 tools/transfer-bench/compare.py target/uploads.csv
 ```
 
-Use `default` for the optimized one-connection production path or `stage1` for a pre-change upload-only executable saved at `target/stage1-upload`. The two numbers in `4-8` select four SSH connections and 8 MiB ranges. The desktop permits up to six connections. See the [Stage 3 results](results/uploads/README.md).
+Use `default` for the optimized one-connection production path or `stage1` for a pre-change upload-only executable saved at `target/stage1-upload`. The two numbers in `4-8` select four SSH connections and 8 MiB ranges. The desktop permits up to six connections.
 
 For a second implementation, the optional AsyncSSH fixture runs with its own disposable keys and SFTP root inside the private network namespace. The Python dependency is only for that fixture.
 

@@ -1,7 +1,0 @@
-pair,mode,logins,client_cpu_s,last_change_s,worker_seconds,small_first_s,small_done_s,discarded_bytes,events
-0,auto4-8,1,0.1272,0.000,2.287,,,0,0.050s 1 @ 0 B Sequential for this file
-0,fixed4-8,4,0.2159,,,,,,
-0,stage1,1,0.1271,0.000,2.387,,,,
-1,stage1,1,0.1290,0.000,2.332,,,,
-1,fixed4-8,4,0.2168,,,,,,
-1,auto4-8,1,0.1241,0.000,2.376,,,0,0.050s 1 @ 0 B Sequential for this file
