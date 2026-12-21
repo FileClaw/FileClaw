@@ -6,7 +6,6 @@
 [FileZilla](https://filezilla-project.org/) and built to feel familiar to
 anyone who has used it. It pairs a two-pane file browser with a transfer queue
 and integrates with your desktop’s password manager and preferred editor.
-(FileClaw is not affiliated with the FileZilla project.)
 
 [Download the AppImage](https://github.com/mm-linux/FileClaw/releases) ·
 [Report a bug](https://github.com/mm-linux/FileClaw/issues)
