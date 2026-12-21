@@ -1,7 +1,7 @@
 # Builds FileClaw from this checkout: run `makepkg -si` in this folder.
 
 pkgname=fileclaw
-pkgver=0.2.2
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='SFTP client for the Plasma desktop'
 arch=('x86_64' 'aarch64')
