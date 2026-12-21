@@ -5,7 +5,7 @@ pkgver=0.2.2
 pkgrel=1
 pkgdesc='SFTP client for the Plasma desktop'
 arch=('x86_64' 'aarch64')
-url='https://github.com/mm-linux/FileClaw'
+url='https://github.com/FileClaw/FileClaw'
 license=('GPL-3.0-or-later')
 depends=(
   'gcc-libs'

@@ -7,8 +7,8 @@
 anyone who has used it. It pairs a two-pane file browser with a transfer queue
 and integrates with your desktop’s password manager and preferred editor.
 
-[Download the AppImage](https://github.com/mm-linux/FileClaw/releases/latest) ·
-[Report a bug](https://github.com/mm-linux/FileClaw/issues)
+[Download the AppImage](https://github.com/FileClaw/FileClaw/releases/latest) ·
+[Report a bug](https://github.com/FileClaw/FileClaw/issues)
 
 FileClaw is in early development. The AppImage requires x86-64 Linux with
 glibc 2.43 or newer.
