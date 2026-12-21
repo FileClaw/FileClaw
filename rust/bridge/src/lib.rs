@@ -108,7 +108,6 @@ mod ffi {
         #[qproperty(i32, burst_tolerance, cxx_name = "burstTolerance")]
         #[qproperty(QString, invalid_replacement, cxx_name = "invalidReplacement")]
         #[qproperty(bool, verify_downloads, cxx_name = "verifyDownloads")]
-        #[qproperty(bool, automatic_download, cxx_name = "automaticDownload")]
         #[qproperty(i32, download_workers, cxx_name = "downloadWorkers")]
         #[qproperty(i32, download_threshold, cxx_name = "downloadThreshold")]
         #[qproperty(bool, preallocate)]
@@ -693,7 +692,6 @@ pub struct ConnectionBrowserRust {
     invalid_replacement: QString,
     preallocate: bool,
     verify_downloads: bool,
-    automatic_download: bool,
     download_workers: i32,
     download_threshold: i32,
     queue_saving: bool,
@@ -827,7 +825,6 @@ impl Default for ConnectionBrowserRust {
             burst_tolerance: 0,
             invalid_replacement: QString::from("_"),
             verify_downloads: false,
-            automatic_download: false,
             download_workers: 1,
             download_threshold: 256,
             preallocate: false,

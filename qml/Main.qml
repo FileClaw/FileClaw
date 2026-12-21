@@ -142,7 +142,6 @@ Kirigami.ApplicationWindow {
         property bool compactRows: false
         property bool keepLinkPaths: false
         property bool verifyDownloads: false
-        property bool automaticDownload: false
         property int downloadWorkers: 1
         property int downloadThreshold: 256
         property bool momentarySpeed: false
@@ -491,7 +490,6 @@ Kirigami.ApplicationWindow {
     ConnectionBrowser {
         id: queueOwner
         verifyDownloads: desktopSettings.verifyDownloads
-        automaticDownload: desktopSettings.automaticDownload
         downloadWorkers: desktopSettings.downloadWorkers
         downloadThreshold: desktopSettings.downloadThreshold
         onWorkSubmitted: lifecycle.completion = null

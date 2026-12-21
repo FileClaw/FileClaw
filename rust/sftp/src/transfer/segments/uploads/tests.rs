@@ -186,7 +186,6 @@ async fn failed_pipeline_drains_all_issued_requests() -> Result<()> {
             vec![server.transport().await?],
             &"partial".into(),
             marker.as_bytes(),
-            false,
         )
         .await?;
         let file = Arc::new(tempfile::tempfile()?);
@@ -211,7 +210,7 @@ async fn failed_pipeline_drains_all_issued_requests() -> Result<()> {
         let work = ranges(&map, MIB, false);
         checks.record.ranges = Some(Box::new(map));
         assert!(
-            process(None, pool, work, file, &control, identity, &mut checks)
+            process(pool, work, file, &control, identity, &mut checks)
                 .await
                 .is_err()
         );

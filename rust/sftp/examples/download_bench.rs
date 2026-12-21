@@ -59,27 +59,22 @@ async fn main() -> Result<()> {
     let control = if mode == "default" {
         control
     } else {
-        let auto = mode
-            .strip_prefix("auto")
-            .or_else(|| mode.strip_prefix("trial"));
-        let (count, len) = auto
-            .unwrap_or(&mode)
+        let (count, len) = mode
             .split_once('-')
             .ok_or_else(|| anyhow::anyhow!("expected N-MiB or channels-MiB"))?;
         let channels_only = count == "channels";
         let workers = if channels_only { 2 } else { count.parse()? };
         let options = fileclaw_sftp::transfer::DownloadOptions {
             workers,
-            automatic: auto.is_some(),
             site_limit: 8,
-            threshold_mib: if auto.is_some() { 256 } else { 1 },
+            threshold_mib: 1,
             range_mib: len.parse()?,
             channels_only,
         };
         control.with_download_workers(session.clone(), options)
     };
-    let control = common::observe(control, &mode, start);
-    let competition = common::competition(session.clone(), dir, false, &control);
+    let control = common::observe(control, start);
+    let competition = common::competition(session.clone(), dir, false);
     let result = session
         .transfer(
             &paths,

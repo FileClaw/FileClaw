@@ -239,7 +239,6 @@ impl SiteLimits {
         self.cap = shared_limit(self.cap, other.cap);
         self.upload_workers = self.upload_workers.min(other.upload_workers);
         self.parallel.disabled |= other.parallel.disabled;
-        self.parallel.automatic_upload &= other.parallel.automatic_upload;
         self.parallel.threshold_mib = self
             .parallel
             .threshold_mib
@@ -257,11 +256,10 @@ fn shared_site_limit_is_independent_of_tab_order() {
     assert_eq!(caps.into_iter().fold(None, shared_limit), Some(2));
     assert_eq!(caps.into_iter().rev().fold(None, shared_limit), Some(2));
     assert_eq!(shared_limit(None, None), None);
-    let automatic = SiteLimits {
+    let permissive = SiteLimits {
         cap: Some(4),
         upload_workers: 4,
         parallel: fileclaw_core::sites::SiteParallel {
-            automatic_upload: true,
             threshold_mib: 512,
             ..Default::default()
         },
@@ -274,13 +272,12 @@ fn shared_site_limit_is_independent_of_tab_order() {
             ..Default::default()
         },
     };
-    for (mut site, other) in [(automatic, restricted), (restricted, automatic)] {
+    for (mut site, other) in [(permissive, restricted), (restricted, permissive)] {
         site.restrict(other);
         assert!(site.parallel.disabled);
         assert_eq!(site.cap, Some(2));
         assert_eq!(site.upload_workers, 2);
         assert_eq!(site.parallel.threshold_mib, 512);
-        assert!(!site.parallel.automatic_upload);
     }
 }
 

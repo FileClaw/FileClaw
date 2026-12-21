@@ -64,25 +64,18 @@ async fn main() -> Result<()> {
     let control = if mode == "default" {
         control
     } else {
-        let auto = mode
-            .strip_prefix("auto")
-            .or_else(|| mode.strip_prefix("trial"));
-        let (count, len) = auto
-            .unwrap_or(&mode)
-            .split_once('-')
-            .context("Expected N-MiB")?;
+        let (count, len) = mode.split_once('-').context("Expected N-MiB")?;
         let options = fileclaw_sftp::transfer::ParallelOptions {
             workers: count.parse()?,
             range_mib: len.parse()?,
-            automatic: auto.is_some(),
             site_limit: 8,
-            threshold_mib: if auto.is_some() { 256 } else { 1 },
+            threshold_mib: 1,
             ..Default::default()
         };
         control.with_upload_workers(session.clone(), options, Arc::new(Throttle::default()))
     };
-    let control = common::observe(control, &mode, start);
-    let competition = common::competition(session.clone(), dir, true, &control);
+    let control = common::observe(control, start);
+    let competition = common::competition(session.clone(), dir, true);
     let result = session
         .transfer(
             &paths,
@@ -100,10 +93,7 @@ async fn main() -> Result<()> {
         anyhow::bail!("unexpected tree result")
     };
     ensure!(
-        mode == "default"
-            || mode.starts_with("auto")
-            || mode.starts_with("trial")
-            || segmented.load(std::sync::atomic::Ordering::Relaxed),
+        mode == "default" || segmented.load(std::sync::atomic::Ordering::Relaxed),
         "Parallel upload fell back to sequential"
     );
     ensure!(bytes == fs::metadata(&input)?.len() && hash(&output)? == expected);

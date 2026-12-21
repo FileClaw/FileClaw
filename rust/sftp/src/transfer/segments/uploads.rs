@@ -14,12 +14,7 @@ impl std::fmt::Display for UnsafeWrite {
     }
 }
 
-async fn open_writers(
-    pool: Pool,
-    path: &RemotePath,
-    marker: &[u8],
-    joining: bool,
-) -> Result<Vec<Worker>> {
+async fn open_writers(pool: Pool, path: &RemotePath, marker: &[u8]) -> Result<Vec<Worker>> {
     let stop = watch::channel(false).0;
     let abort = &stop;
     let opened = join_all(pool.into_iter().map(|(raw, helper)| async move {
@@ -33,28 +28,26 @@ async fn open_writers(
             raw.lstat(path)
         );
         let handle = opened?.handle;
-        let checked: Result<()> =
-            async {
-                let (meta, data) = tokio::join!(
-                    raw.fstat(handle.clone()),
-                    raw.read(handle.clone(), 0, marker.len() as u32)
-                );
-                for attrs in [stat?.attrs, meta?.attrs] {
-                    ensure!(
-                        attrs.file_type().is_file()
-                            && attrs.size.is_some_and(|n| n == marker.len() as u64
-                                || (joining && n >= marker.len() as u64))
-                            && attrs.permissions.is_some_and(|p| p & 0o077 == 0),
-                        "Unexpected remote staging file"
-                    );
-                }
+        let checked: Result<()> = async {
+            let (meta, data) = tokio::join!(
+                raw.fstat(handle.clone()),
+                raw.read(handle.clone(), 0, marker.len() as u32)
+            );
+            for attrs in [stat?.attrs, meta?.attrs] {
                 ensure!(
-                    data?.data == marker,
-                    "Remote staging file differs across connections"
+                    attrs.file_type().is_file()
+                        && attrs.size == Some(marker.len() as u64)
+                        && attrs.permissions.is_some_and(|p| p & 0o077 == 0),
+                    "Unexpected remote staging file"
                 );
-                Ok(())
             }
-            .await;
+            ensure!(
+                data?.data == marker,
+                "Remote staging file differs across connections"
+            );
+            Ok(())
+        }
+        .await;
         if let Err(e) = checked {
             let _ = raw.close(handle).await;
             return Err(e);
@@ -101,22 +94,15 @@ async fn collect_workers(opened: Vec<Result<Worker>>) -> Result<Vec<Worker>> {
     Ok(group)
 }
 
-async fn mark(
-    pool: Pool,
-    path: &RemotePath,
-    owner: &mut RemoteFile,
-) -> Result<(Vec<Worker>, Uuid)> {
+async fn mark(pool: Pool, path: &RemotePath, owner: &mut RemoteFile) -> Result<Vec<Worker>> {
     let marker = Uuid::new_v4();
     owner.write_all(marker.as_bytes()).await?;
     owner.flush().await?;
-    Ok((
-        open_writers(pool, path, marker.as_bytes(), false).await?,
-        marker,
-    ))
+    open_writers(pool, path, marker.as_bytes()).await
 }
 
 async fn probe(pool: Pool, path: &RemotePath, owner: &mut RemoteFile) -> Result<Pool> {
-    let (group, _) = mark(pool, path, owner).await?;
+    let group = mark(pool, path, owner).await?;
     let expected = Uuid::new_v4();
     let bytes = expected.as_bytes();
     let n = group.len();
@@ -195,21 +181,17 @@ pub(in crate::transfer) async fn prepare(
         }
         return Ok(None);
     }
-    if adaptive::bypass(control, session, *options) {
-        return Ok(None);
-    }
     if !session.supports_helpers() {
         control.connections(1, "Unattended authentication unavailable");
         session
             .log_upload("Using one writer because unattended authentication is unavailable".into());
         return Ok(None);
     }
-    let count = if options.automatic { 1 } else { count };
     let pool = join_all((0..count).map(|i| connect(session, *options, i)))
         .await
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    if pool[0].is_none() || (!options.automatic && pool.iter().flatten().count() < 2) {
+    if pool[0].is_none() || pool.iter().flatten().count() < 2 {
         control.connections(1, "No helper connection available");
         session.log_upload("Using one writer because no helper connection is available".into());
         return Ok(None);
@@ -218,9 +200,7 @@ pub(in crate::transfer) async fn prepare(
     if let Some(group) = &result {
         control.connections(
             group.len(),
-            if options.automatic {
-                "Measuring throughput"
-            } else if group.len() < count {
+            if group.len() < count {
                 "Limited helper availability"
             } else {
                 "Fixed"
@@ -274,36 +254,6 @@ async fn check_pool(
             Ok(None)
         }
     }
-}
-
-pub(super) async fn join_writer(
-    sftp: &SftpSession,
-    path: &RemotePath,
-    session: &crate::browser::BrowserSession,
-    extra: Transport,
-    marker: &Uuid,
-    stop: watch::Sender<bool>,
-) -> Result<Option<Worker>> {
-    let dir = remote_parent(path)?;
-    let Some(mut pool) = check_pool(
-        sftp,
-        &dir,
-        session,
-        vec![(session.primary_reader(), None), extra],
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let extra = pool.pop().unwrap();
-    // Offset zero is reserved until the last assignment. A late helper
-    // must decline the job if the owner marker has already been replaced.
-    let Ok(mut writers) = open_writers(vec![extra], path, marker.as_bytes(), true).await else {
-        return Ok(None);
-    };
-    let mut worker = writers.pop().unwrap();
-    worker.abort_writes = Some(stop);
-    Ok(Some(worker))
 }
 
 pub(super) async fn write_range(
@@ -421,7 +371,7 @@ async fn verify(
         true,
     );
     control.connections(readers.len(), "Verifying remote data");
-    process(None, readers, todo, file, &readback, identity, checks).await?;
+    process(readers, todo, file, &readback, identity, checks).await?;
     control.connections(1, "Finalizing");
     ensure!(
         *readback.progress().borrow() == checks.offset(),
@@ -431,7 +381,6 @@ async fn verify(
 }
 
 pub(in crate::transfer) async fn upload(
-    sftp: &SftpSession,
     pool: Pool,
     path: &RemotePath,
     owner: &mut RemoteFile,
@@ -439,7 +388,7 @@ pub(in crate::transfer) async fn upload(
     control: &TransferControl,
     checks: &mut Checkpoints,
 ) -> Result<SourceIdentity> {
-    let (session, options) = control.upload.as_ref().unwrap();
+    let (_, options) = control.upload.as_ref().unwrap();
     let identity = checks.record.identity.context("No local upload identity")?;
     let size = identity.size;
     let file = Arc::new(input.try_clone().await?.into_std().await);
@@ -453,7 +402,7 @@ pub(in crate::transfer) async fn upload(
             completed: Default::default(),
         }));
     }
-    let (writers, marker) = mark(pool, path, owner)
+    let writers = mark(pool, path, owner)
         .await
         .context(UnsafeWrite(identity))?;
     if let Some(saved) = &control.recovery {
@@ -467,19 +416,8 @@ pub(in crate::transfer) async fn upload(
         }
         control.bytes.send_replace(saved.offset);
     }
-    let mut todo = ranges(checks.record.ranges.as_ref().unwrap(), size, false);
-    let plan = if options.automatic && todo.front().is_some_and(|r| r.start == 0) {
-        todo.rotate_left(1);
-        Some(adaptive::Plan {
-            session,
-            path,
-            options: *options,
-            upload: Some((sftp, marker, writers[0].abort_writes.clone().unwrap())),
-        })
-    } else {
-        None
-    };
-    let pool = process(plan, writers, todo, file.clone(), control, identity, checks)
+    let todo = ranges(checks.record.ranges.as_ref().unwrap(), size, false);
+    let pool = process(writers, todo, file.clone(), control, identity, checks)
         .await
         .map_err(|e| {
             if e.is::<SftpError>() {

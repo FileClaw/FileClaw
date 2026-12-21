@@ -23,14 +23,13 @@ TestCase {
         verify(restored[1].active);
         verify(!restored[0].connect);
 
-        const site = browser.save_site("", "", ["Lab", "localhost", "user", "22", "", "", "", "4", "true", "512", "false"], "", 0, 0);
+        const site = browser.save_site("", "", ["Lab", "localhost", "user", "22", "", "", "", "4", "512", "false"], "", 0, 0);
         verify(site);
         const profile = Array.from(browser.siteRows).find(row => row.id === site);
         compare(profile.uploadWorkers, 4);
         compare(profile.uploadThreshold, 512);
-        verify(profile.automaticUpload);
         verify(!profile.parallelDisabled);
-        verify(browser.save_site(site, "", ["Lab", "localhost", "user", "22", "", "", "", "4", "true", "512", "true"], "", 0, 0));
+        verify(browser.save_site(site, "", ["Lab", "localhost", "user", "22", "", "", "", "4", "512", "true"], "", 0, 0));
         verify(Array.from(browser.siteRows).find(row => row.id === site).parallelDisabled);
         verify(browser.restore_tabs("[]", site, true, true, false)[0].connect);
         verify(!browser.restore_tabs("[]", site, true, true, true)[0].connect);

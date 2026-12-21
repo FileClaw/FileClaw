@@ -46,10 +46,6 @@ impl ConnectionRow for Connection {
             QVariant::from(&self.parallel.disabled),
         );
         row.insert(
-            QString::from("automaticUpload"),
-            QVariant::from(&self.parallel.automatic_upload),
-        );
-        row.insert(
             QString::from("uploadThreshold"),
             QVariant::from(&self.parallel.threshold_mib),
         );
@@ -289,10 +285,9 @@ impl ffi::ConnectionBrowser {
             let (upload_workers, parallel) = match extra {
                 [] => (1, Default::default()),
                 [workers] => (workers.parse()?, Default::default()),
-                [workers, auto, threshold, disabled] => (
+                [workers, threshold, disabled] => (
                     workers.parse()?,
                     fileclaw_core::sites::SiteParallel {
-                        automatic_upload: auto.parse()?,
                         threshold_mib: threshold.parse()?,
                         disabled: disabled.parse()?,
                     },

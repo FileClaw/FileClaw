@@ -1,7 +1,6 @@
 //! One queue job owns the partial and publication. Only the coordinator can
 //! assign a range, advance the durable coverage map or acknowledge a pause.
 use super::*;
-pub(crate) mod adaptive;
 pub(super) mod uploads;
 use crate::browser::{Helper, KeyMismatch};
 use futures_util::{
@@ -17,7 +16,6 @@ const MAX_RANGES: u64 = 8192;
 #[derive(Clone, Copy)]
 pub struct ParallelOptions {
     pub workers: usize,
-    pub automatic: bool,
     pub site_limit: usize,
     pub threshold_mib: u64,
     pub range_mib: u64,
@@ -28,7 +26,6 @@ impl Default for ParallelOptions {
     fn default() -> Self {
         Self {
             workers: 1,
-            automatic: false,
             site_limit: 6,
             threshold_mib: 256,
             range_mib: 8,
@@ -222,9 +219,6 @@ pub(super) async fn prepare(
     }
     let (session, options) = control.download.as_ref().unwrap();
     let identity = identity.unwrap();
-    if control.recovery.is_none() && adaptive::bypass(control, session, *options) {
-        return Ok(None);
-    }
     let length = control
         .recovery
         .as_ref()
@@ -235,7 +229,6 @@ pub(super) async fn prepare(
         .min(options.site_limit)
         .clamp(1, 8)
         .min(identity.size.div_ceil(length) as usize);
-    let count = if options.automatic { 1 } else { count };
     let mut group = Vec::new();
     let mut failure = None;
     // Open and validate each handle concurrently. No writes until every
@@ -259,8 +252,7 @@ pub(super) async fn prepare(
         }
     }
     session.log_workers(group.len().max(1));
-    let usable = group.iter().any(|r| r.primary)
-        && (options.automatic || group.len() > 1 || control.recovery.is_some());
+    let usable = group.iter().any(|r| r.primary) && (group.len() > 1 || control.recovery.is_some());
     if !usable || failure.is_some() {
         for reader in group {
             let _ = reader.close().await;
@@ -277,9 +269,7 @@ pub(super) async fn prepare(
     }
     control.connections(
         group.len(),
-        if options.automatic {
-            "Measuring throughput"
-        } else if group.len() < count {
+        if group.len() < count {
             "Limited helper availability"
         } else {
             "Fixed"
@@ -356,20 +346,7 @@ async fn run_range(
     } else {
         reader.block.min((rate / 20).max(1) as usize)
     };
-    // Give the primary an extra window during the gradual ramp. Bound the
-    // extra payload to 16 reads (3.75 MiB) across the entire job.
-    let depth = if rate != 0 {
-        1
-    } else if reader.primary
-        && control
-            .download
-            .as_ref()
-            .is_some_and(|(_, o)| o.automatic && o.workers > 1 && o.site_limit > 1)
-    {
-        32
-    } else {
-        16
-    };
+    let depth = if rate != 0 { 1 } else { 16 };
     let result = async {
         let end = range.end;
         let mut blocks = stream::iter((range.pos..end).step_by(block))
@@ -466,7 +443,6 @@ async fn wait_for_resume(
 }
 
 async fn process(
-    plan: Option<adaptive::Plan<'_>>,
     mut idle: Vec<Worker>,
     mut todo: VecDeque<Range>,
     file: Arc<std::fs::File>,
@@ -474,15 +450,6 @@ async fn process(
     identity: SourceIdentity,
     checks: &mut Checkpoints,
 ) -> Result<Vec<Transport>> {
-    use adaptive::Action;
-    let mut feedback = adaptive::Feedback::new(control.sampling);
-    if control.recovery.is_some() {
-        // A resumed upload can already include server-side copies.
-        feedback.reset(*control.bytes.borrow());
-    }
-    let mut pending = FuturesUnordered::new();
-    let mut started = tokio::time::Instant::now();
-    let mut retire = None;
     let abort = idle.first().and_then(|w| w.abort_writes.clone());
     let mut running = FuturesUnordered::new();
     let mut failure = None;
@@ -491,9 +458,6 @@ async fn process(
     let mut verifying = todo.front().is_some_and(|r| r.expected.is_some());
     loop {
         if running.is_empty() && todo.front().is_none_or(|r| r.expected.is_none()) {
-            if verifying {
-                feedback.reset(*control.bytes.borrow());
-            }
             verifying = false
         }
         while (!verifying || todo.front().is_some_and(|r| r.expected.is_some()))
@@ -510,47 +474,7 @@ async fn process(
                 control,
             ));
         }
-        // Connection setup must never stall current payload requests. Always
-        // finish a started probe, including cleanup, on pause or cancellation.
-        let next = tokio::select! {
-            joined = pending.next(), if !pending.is_empty() => {
-                let bytes = *control.bytes.borrow();
-                let current = idle.len() + running.len();
-                match joined.unwrap() {
-                    Ok(Some(worker)) => {
-                        let plan = plan.as_ref().unwrap();
-                        if current >= plan.cap(control)
-                            || adaptive::contested(plan.session.identity())
-                            || todo.is_empty()
-                            || failure.is_some()
-                        {
-                            if let Err(e) = finish_workers(vec![worker], identity).await {
-                                failure.get_or_insert(e);
-                            }
-                            feedback.backoff(bytes);
-                            control.connections(current, "No remaining capacity or work");
-                        } else {
-                            idle.push(worker);
-                            feedback.joined(bytes, started.elapsed());
-                            control.connections(current + 1, "Automatic");
-                        }
-                    }
-                    Ok(None) => {
-                        feedback.backoff(bytes);
-                        control.connections(current, "Helper unavailable or site limit reached");
-                    }
-                    Err(e) => {
-                        failure.get_or_insert(e);
-                    }
-                }
-                if failure.is_some() && let Some(stop) = &abort {
-                    stop.send_replace(true);
-                }
-                continue
-            }
-            next = running.next(), if !running.is_empty() || pending.is_empty() => next,
-        };
-        let Some((reader, range, result)) = next else {
+        let Some((reader, range, result)) = running.next().await else {
             if failure.is_some() {
                 break;
             }
@@ -573,7 +497,6 @@ async fn process(
             if todo.is_empty() {
                 break;
             }
-            feedback.reset(*control.bytes.borrow());
             control.connections(idle.len(), "Resumed");
             continue;
         };
@@ -586,7 +509,6 @@ async fn process(
                 // A failed helper cannot write again. Its remaining suffix gets
                 // another owner. Retiring the helper bounds retries by pool size.
                 let _ = reader.close().await;
-                feedback.backoff(*control.bytes.borrow());
                 control.connections(
                     idle.len() + running.len(),
                     "Helper failed, retrying unread bytes",
@@ -634,60 +556,6 @@ async fn process(
             stop.send_replace(true);
         }
         idle.push(reader);
-        if let Some(plan) = &plan
-            && !verifying
-            && pending.is_empty()
-            && failure.is_none()
-            && *control.state.borrow() == State::Running
-            && !todo.is_empty()
-        {
-            let bytes = *control.bytes.borrow();
-            let count = idle.len() + running.len();
-            let cap = plan.cap(control);
-            let limit = control.throttle.as_ref().map_or(0, |t| t.rate());
-            // Upload helpers can also serve the mandatory readback. Count
-            // that work for amortization, never for measured goodput.
-            let work = if abort.is_some() {
-                identity.size.saturating_mul(2)
-            } else {
-                identity.size
-            };
-            let action = feedback.observe(
-                bytes,
-                work,
-                count,
-                cap,
-                limit,
-                adaptive::contested(plan.session.identity()),
-            );
-            if let Action::Remove(reason) = action {
-                retire = Some(reason);
-            }
-            match retire.map_or(action, Action::Remove) {
-                Action::Add
-                    if todo.len() > count
-                        && (abort.is_none() || todo.iter().any(|r| r.start == 0)) =>
-                {
-                    started = tokio::time::Instant::now();
-                    pending.push(plan.add(identity));
-                }
-                Action::Remove(reason) => {
-                    if let Some(i) = idle.iter().position(|w| !w.primary) {
-                        retire = None;
-                        let worker = idle.swap_remove(i);
-                        if let Err(e) = finish_workers(vec![worker], identity).await {
-                            failure = Some(e);
-                            if let Some(stop) = &abort {
-                                stop.send_replace(true);
-                            }
-                        }
-                        feedback.backoff(bytes);
-                        control.connections(count - 1, reason);
-                    }
-                }
-                _ => {}
-            }
-        }
     }
     let closed = finish_workers(idle, identity).await;
     if let Some(e) = failure {
@@ -698,13 +566,12 @@ async fn process(
 }
 
 pub(super) async fn download(
-    source: &RemotePath,
     pool: Vec<Worker>,
     output: &mut File,
     control: &TransferControl,
     checks: &mut Checkpoints,
 ) -> Result<(u64, Option<[u8; 32]>)> {
-    let (session, options) = control.download.as_ref().unwrap();
+    let (_, options) = control.download.as_ref().unwrap();
     let identity = checks
         .record
         .identity
@@ -742,13 +609,7 @@ pub(super) async fn download(
     }
     let file = Arc::new(output.try_clone().await?.into_std().await);
 
-    let plan = options.automatic.then_some(adaptive::Plan {
-        session,
-        path: source,
-        options: *options,
-        upload: None,
-    });
-    process(plan, pool, todo, file, control, identity, checks).await?;
+    process(pool, todo, file, control, identity, checks).await?;
     control.connections(1, "Finalizing");
     checks.record.ranges.as_ref().unwrap().validate(
         size,
@@ -959,16 +820,7 @@ mod tests {
                 expected: None,
             })
             .into();
-        process(
-            None,
-            pool,
-            todo,
-            file.clone(),
-            &control,
-            identity,
-            &mut checks,
-        )
-        .await?;
+        process(pool, todo, file.clone(), &control, identity, &mut checks).await?;
         assert_eq!(checks.offset(), 2 * MIB);
         assert_eq!(*control.progress().borrow(), 2 * MIB);
         let mut data = vec![0; 2 * MIB as usize];

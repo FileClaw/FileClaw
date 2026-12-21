@@ -17,7 +17,7 @@ Item {
         property bool restoreSite: true; property bool autoConnect: false
         property bool startupSiteManager: false; property int paneLayout: 0; property int logPosition: 0
         property bool swapPanes: false; property bool trayIcon: false; property bool preventSleep: true
-        property int alreadyConnected: 0; property bool dragDisabled: false; property bool verifyDownloads: false; property bool automaticDownload: false; property int downloadWorkers: 1; property int downloadThreshold: 256; property bool momentarySpeed: false; property bool compactRows: false
+        property int alreadyConnected: 0; property bool dragDisabled: false; property bool verifyDownloads: false; property int downloadWorkers: 1; property int downloadThreshold: 256; property bool momentarySpeed: false; property bool compactRows: false
         property int folderActivation: 0; property int folderSort: 0; property int nameSort: 0
         property bool ownerNames: true; property bool keepLinkPaths: false
         property int sizeFormat: 0; property bool thousandsSeparator: true; property int sizeDecimals: 1
@@ -62,7 +62,7 @@ Item {
         name: "ProxyPreferences"; when: windowShown
         function findNamed(item, name) {
             for (const child of item.children) {
-                if (child.Accessible.name === name) return child;
+                if (child.Accessible.name === name || (child instanceof Controls.CheckBox && child.text === name)) return child;
                 const found = findNamed(child, name);
                 if (found) return found;
             }
@@ -222,31 +222,28 @@ Item {
             tryCompare(dialog, "opened", true);
             const workers = findNamed(dialog.contentItem, "Connections per large download");
             const threshold = findNamed(dialog.contentItem, "Minimum parallel download size in MiB");
-            const mode = findNamed(dialog.contentItem, "Parallel download mode");
-            compare(mode.currentIndex, 0);
+            const parallel = findNamed(dialog.contentItem, "Download large files over several connections");
+            verify(!parallel.checked);
             verify(!workers.enabled);
             verify(!threshold.enabled);
-            mode.currentIndex = 2;
+            parallel.checked = true;
+            verify(workers.enabled);
             workers.value = 4;
             verify(threshold.enabled);
             threshold.value = 512;
             dialog.footer.standardButton(Controls.DialogButtonBox.Ok).clicked();
             tryCompare(dialog, "visible", false);
-            verify(prefs.automaticDownload);
             compare(prefs.downloadWorkers, 4);
             compare(prefs.downloadThreshold, 512);
 
-            // A pre-upgrade count above one with no automatic flag stays fixed.
-            prefs.automaticDownload = false;
             dialog.showPage("transfers");
             tryCompare(dialog, "opened", true);
-            compare(mode.currentIndex, 1);
+            verify(parallel.checked);
             compare(workers.value, 4);
-            mode.currentIndex = 0;
+            parallel.checked = false;
             dialog.footer.standardButton(Controls.DialogButtonBox.Ok).clicked();
             tryCompare(dialog, "visible", false);
             compare(prefs.downloadWorkers, 1);
-            verify(!prefs.automaticDownload);
         }
 
         function test_dateFormatter() {

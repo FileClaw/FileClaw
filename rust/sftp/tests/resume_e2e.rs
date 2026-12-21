@@ -701,11 +701,8 @@ async fn parallel_upload_never_replaces_destination_with_corrupted_data() -> Res
 
 #[tokio::test]
 #[ignore = "needs tools/sftp-fixture.sh"]
-async fn automatic_respects_site_disable_and_speed_limit_in_both_directions() -> Result<()> {
-    use fileclaw_sftp::{
-        throttle::Throttle,
-        transfer::{JournalEvent, ParallelOptions, TransferPaths, TransferRequest},
-    };
+async fn site_disable_keeps_one_connection_in_both_directions() -> Result<()> {
+    use fileclaw_sftp::transfer::{JournalEvent, ParallelOptions, TransferPaths, TransferRequest};
     use std::sync::Arc;
     let fixture = Fixture::from_env()?;
     let session = fixture.browser().await?;
@@ -713,19 +710,16 @@ async fn automatic_respects_site_disable_and_speed_limit_in_both_directions() ->
     let input = dir.path().join("input");
     let bytes = content();
     std::fs::write(&input, &bytes)?;
-    for site_limit in [1, 4] {
+    {
         let options = ParallelOptions {
-            automatic: true,
             workers: 4,
-            site_limit,
+            site_limit: 1,
             range_mib: 1,
             threshold_mib: 1,
             ..Default::default()
         };
-        let remote = format!("auto-{}", Uuid::new_v4());
+        let remote = format!("disabled-{}", Uuid::new_v4());
         let local = dir.path().join(&remote);
-        let limit = Arc::new(Throttle::default());
-        limit.set(8 * OFFSET as u64, Duration::from_secs(1));
         for paths in [
             TransferPaths::Upload {
                 local: input.clone(),
@@ -741,8 +735,7 @@ async fn automatic_respects_site_disable_and_speed_limit_in_both_directions() ->
                     ensure!(r.ranges.is_none(), "unexpected segmented checkpoint");
                 }
                 Ok(())
-            })
-            .with_throttle(limit.clone());
+            });
             let control = match paths {
                 TransferPaths::Upload { .. } => {
                     control.with_upload_workers(session.clone(), options, Arc::default())
@@ -761,14 +754,7 @@ async fn automatic_respects_site_disable_and_speed_limit_in_both_directions() ->
                 .await?;
             let (count, reason) = control.connection_details().borrow().clone();
             assert_eq!(count, 1);
-            if site_limit == 1 {
-                assert_eq!(reason, "Site limit");
-            } else {
-                assert!(matches!(
-                    reason.as_str(),
-                    "Low channel latency" | "Speed limit"
-                ));
-            }
+            assert_eq!(reason, "Site limit");
         }
         assert_eq!(std::fs::read(local)?, bytes);
         std::fs::remove_file(fixture.directory.join("remote").join(remote))?;

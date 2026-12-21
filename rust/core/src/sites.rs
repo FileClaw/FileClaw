@@ -13,14 +13,12 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub struct SiteParallel {
     pub disabled: bool,
-    pub automatic_upload: bool,
     pub threshold_mib: i32,
 }
 impl Default for SiteParallel {
     fn default() -> Self {
         Self {
             disabled: false,
-            automatic_upload: false,
             threshold_mib: 256,
         }
     }
@@ -661,16 +659,14 @@ mod tests {
         }))?;
         connection.validate()?;
         assert_eq!(connection.upload_workers, 1);
-        assert!(!connection.parallel.automatic_upload);
         assert!(!connection.parallel.disabled);
         assert_eq!(connection.parallel.threshold_mib, 256);
         connection.upload_workers = 4;
-        connection.parallel.automatic_upload = true;
         connection.parallel.disabled = true;
         connection.parallel.threshold_mib = 512;
         let saved: Connection = serde_json::from_slice(&serde_json::to_vec(&connection)?)?;
         saved.validate()?;
-        assert!(saved.parallel.automatic_upload && saved.parallel.disabled);
+        assert!(saved.parallel.disabled);
         assert_eq!(saved.parallel.threshold_mib, 512);
         assert_eq!(saved.upload_workers, 4);
         for invalid in [0, 7] {

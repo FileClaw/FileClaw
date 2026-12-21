@@ -166,7 +166,6 @@ impl ffi::ConnectionBrowser {
         };
         if download && job.conflict.batch.is_some() {
             let options = fileclaw_sftp::transfer::DownloadOptions {
-                automatic: *self.automatic_download(),
                 workers: (*self.download_workers()).clamp(1, 6) as usize,
                 site_limit,
                 threshold_mib: (*self.download_threshold()).clamp(8, 65536) as u64,
@@ -176,7 +175,6 @@ impl ffi::ConnectionBrowser {
         }
         if !download && job.conflict.batch.is_some() {
             let options = fileclaw_sftp::transfer::ParallelOptions {
-                automatic: site.parallel.automatic_upload,
                 threshold_mib: site.parallel.threshold_mib as u64,
                 workers: site.upload_workers.clamp(1, 6) as usize,
                 site_limit,

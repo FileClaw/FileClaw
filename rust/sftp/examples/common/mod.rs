@@ -1,7 +1,7 @@
 use fileclaw_sftp::transfer::TransferControl;
 use std::time::{Duration, Instant};
 
-pub fn observe(control: TransferControl, mode: &str, start: Instant) -> TransferControl {
+pub fn observe(control: TransferControl, start: Instant) -> TransferControl {
     let mut connections = control.connection_details();
     let progress = control.progress();
     tokio::spawn(async move {
@@ -15,11 +15,7 @@ pub fn observe(control: TransferControl, mode: &str, start: Instant) -> Transfer
             );
         }
     });
-    if mode.starts_with("trial") {
-        control.with_sampling_interval(Duration::from_secs(5))
-    } else {
-        control
-    }
+    control
 }
 
 /// Dispatch a small transfer on the same browser session while the network
@@ -28,7 +24,6 @@ pub fn competition(
     session: std::sync::Arc<fileclaw_sftp::browser::BrowserSession>,
     dir: &std::path::Path,
     upload: bool,
-    control: &TransferControl,
 ) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
     use fileclaw_sftp::transfer::{DestinationPolicy, TransferPaths, TransferRequest};
     use std::io::Write;
@@ -47,7 +42,6 @@ pub fn competition(
             remote: "small".into(),
         }
     };
-    let control = control.clone();
     println!("ready");
     std::io::stdout().flush().unwrap();
     Some(tokio::spawn(async move {
@@ -65,20 +59,13 @@ pub fn competition(
             bytes.changed().await?;
             Ok::<_, anyhow::Error>(start.elapsed().as_secs_f64())
         };
-        let caps = async {
-            for cap in [2, 1, 4] {
-                control.set_worker_cap(cap);
-                tokio::time::sleep(Duration::from_millis(700)).await;
-            }
-        };
         let timed = async {
             transfer.await?;
             Ok::<_, anyhow::Error>(start.elapsed().as_secs_f64())
         };
-        let (elapsed, first, ()) = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(timed, wait, caps)
-        })
-        .await?;
+        let (elapsed, first) =
+            tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(timed, wait) })
+                .await?;
         eprintln!("small,{:.6},{:.6}", first?, elapsed?);
         anyhow::ensure!(std::fs::read(&output)? == vec![0xab; 1024 * 1024]);
         std::fs::remove_file(output)?;

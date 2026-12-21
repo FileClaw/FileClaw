@@ -21,7 +21,6 @@ use crate::files::require_basename;
 mod recovery;
 mod segments;
 pub use segments::ParallelOptions;
-pub(crate) use segments::adaptive::register;
 pub type DownloadOptions = ParallelOptions;
 use segments::uploads;
 mod tree;
@@ -290,8 +289,6 @@ pub struct TransferControl {
     state: watch::Sender<State>,
     connections: watch::Sender<(usize, String)>,
     discarded: Arc<std::sync::atomic::AtomicU64>,
-    worker_cap: Arc<std::sync::atomic::AtomicUsize>,
-    sampling: std::time::Duration,
     bytes: watch::Sender<u64>,
     pub(crate) scan_channel: Option<Arc<russh_sftp::client::RawSftpSession>>,
     discovered: Arc<std::sync::atomic::AtomicUsize>,
@@ -317,8 +314,6 @@ impl Default for TransferControl {
             state: watch::channel(State::Running).0,
             discarded: Default::default(),
             connections: watch::channel((1, String::new())).0,
-            worker_cap: Arc::new(std::sync::atomic::AtomicUsize::new(8)),
-            sampling: std::time::Duration::from_millis(300),
             bytes: watch::channel(0).0,
             scan_channel: None,
             discovered: Default::default(),
@@ -381,14 +376,6 @@ impl TransferControl {
     }
     fn connections(&self, count: usize, reason: &str) {
         self.connections.send_replace((count, reason.into()));
-    }
-    pub fn set_worker_cap(&self, count: usize) {
-        self.worker_cap
-            .store(count.clamp(1, 8), std::sync::atomic::Ordering::Relaxed);
-    }
-    pub fn with_sampling_interval(mut self, interval: std::time::Duration) -> Self {
-        self.sampling = interval.max(std::time::Duration::from_millis(100));
-        self
     }
     pub fn with_buffer_size(mut self, bytes: usize) -> Self {
         self.buffer_size = bytes.clamp(4096, 1024 * 1024);
@@ -717,7 +704,6 @@ async fn upload_attempt(
     }
     let streamed = if let Some(pool) = pool {
         uploads::upload(
-            sftp,
             pool,
             &partial,
             &mut output,
@@ -1064,7 +1050,6 @@ async fn download_into(
     }
     let streamed = if let Some(pool) = pool {
         segments::download(
-            source,
             pool,
             &mut output,
             control,

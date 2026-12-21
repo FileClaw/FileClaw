@@ -68,25 +68,12 @@ python3 tools/transfer-bench/compare.py target/secondary.csv
 
 Run `bash tools/upload-compat.sh` separately to test OpenSSH with readback, replacement or server-side copying denied.
 
-## Stage 4 adaptive concurrency
+## Changing conditions
 
-Prepare release versions of both single-file examples. Use the same binaries for every sample of a batch. For cross-revision testing save the optimized Stage 1 binaries as `target/stage1-download` and `target/stage1-upload`, and the fixed examples as `target/stage2-download` and `target/stage3-upload`. The logged binary hashes distinguish working-tree builds even when their Git revision is the same.
+To replay changing conditions add `--timeline`. Start with a positive RTT and rate. One second after transfer start the isolated loopback changes to 65 ms RTT, 200 Mbit/s and 0.1% random loss. At two seconds a 1 MiB job starts on the same browser session. At four seconds the original network settings return. Every mode sees the same scheduled changes. Exact lost packets vary. The small job reports dispatch to first progress and dispatch to completion in the log. The upload progress signal can precede server acknowledgement on the sequential path. This exercises the production transport outside the desktop scheduler.
 
 ```sh
 cargo build --locked --release -p fileclaw-sftp --example download_bench --example upload_bench
-for direction in downloads uploads; do
-    out=target/stable-$direction
-    python3 tools/transfer-bench/run.py --"$direction" --pairs 10 --mib 256 --rtt 50 --rate 1gbit stage1 fixed2-8 fixed4-8 fixed8-8 auto4-8 >"$out.csv" 2>"$out.log"
-    python3 tools/transfer-bench/adaptive.py --events "$out.csv"
-done
-```
-
-- Without saved builds substitute `default 2-8 4-8 8-8 auto4-8` to measure the current single-connection, fixed and automatic paths. Each number after the dash is the range size in MiB. `auto4-8` starts with one connection and has a cap of four. `trial4-8` uses a five-second minimum interval. The automatic path honors the 256 MiB desktop threshold. Fixed benchmark modes force segmentation for smaller test files.
-- The eight-connection diagnostic raises the fixture budget beyond the six-connection desktop maximum. The comparison uses the fastest median among the single and fixed counts at or below the automatic cap. Pair zero is excluded from medians. Use `--pairs 0` for one exploratory run of each mode.
-- `--events` reads a log next to each CSV and emits a sanitized `.events.csv`. Keep the original logs private. Worker-seconds integrate the reported ready worker counts through publication, including one primary from dispatch. The last change is measured from dispatch to the last observed change in count, excluding final teardown. Connection startup and probe time contribute to elapsed time. The worker metric excludes helpers still connecting. Historical fixed binaries only report login counts. Discarded bytes count acknowledged payload lost on a sequential restart, excluding probe traffic, readback and TCP retransmission.
-- To replay changing conditions use the current binaries and add `--timeline`. Start with a positive RTT and rate. One second after transfer start the isolated loopback changes to 65 ms RTT, 200 Mbit/s and 0.1% random loss. At two seconds a 1 MiB job starts on the same browser session. The automatic cap changes to 2, 1 and 4 at 700 ms intervals. At four seconds the original network settings return. Every mode sees the same scheduled changes. Exact lost packets vary. The small job reports dispatch to first progress and dispatch to completion. The upload progress signal can precede server acknowledgement on the sequential path. This exercises the production transport outside the desktop scheduler.
-
-```sh
-python3 tools/transfer-bench/run.py --downloads --pairs 0 --timeline --mib 256 --rtt 20 --rate 1gbit default 2-8 4-8 8-8 auto4-8 >target/change.csv 2>target/change.log
-python3 tools/transfer-bench/adaptive.py --events target/change.csv
+python3 tools/transfer-bench/run.py --downloads --pairs 0 --timeline --mib 256 --rtt 20 --rate 1gbit default 2-8 4-8 >target/change.csv 2>target/change.log
+python3 tools/transfer-bench/compare.py target/change.csv
 ```

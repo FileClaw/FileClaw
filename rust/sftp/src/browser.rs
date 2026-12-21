@@ -754,7 +754,6 @@ pub struct BrowserSession {
     /// each listing entry's `ls -l` line, which has the owner and group names.
     sftp: Arc<RawSftpSession>,
     transfer_channel: Mutex<Option<Arc<SftpSession>>>,
-    fast_channel: std::sync::atomic::AtomicBool,
     identity: SiteIdentity,
     trace: SessionMark,
 }
@@ -979,7 +978,6 @@ impl BrowserSession {
                     jump,
                     sftp: Arc::new(sftp),
                     transfer_channel: Mutex::new(None),
-                    fast_channel: Default::default(),
                     identity: SiteIdentity {
                         endpoint,
                         fingerprint,
@@ -990,9 +988,6 @@ impl BrowserSession {
             .await
     }
 
-    pub(crate) fn fast_channel(&self) -> bool {
-        self.fast_channel.load(std::sync::atomic::Ordering::Relaxed)
-    }
     pub fn identity(&self) -> &SiteIdentity {
         &self.identity
     }
@@ -1006,14 +1001,9 @@ impl BrowserSession {
         trace.log(Level::Verbose, "Trace:", || {
             "Opening a transfer channel".to_owned()
         });
-        let start = std::time::Instant::now();
         let opened = tokio::time::timeout(Duration::from_secs(15), open_session(&self.ssh))
             .await
             .context("Connecting the transfer channel timed out")??;
-        self.fast_channel.store(
-            start.elapsed() < Duration::from_millis(12),
-            std::sync::atomic::Ordering::Relaxed,
-        );
         let sftp = Arc::new(opened);
         *channel = Some(sftp.clone());
         Ok(sftp)
@@ -1077,7 +1067,6 @@ impl BrowserSession {
                 } else {
                     control
                 };
-                let _activity = crate::transfer::register(self.identity());
                 let result = paths.transfer(&sftp, request, policy, control).await;
                 match &result {
                     Ok(TransferResult::Published(bytes)) => {
