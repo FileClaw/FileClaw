@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds the AppImage and publishes it as a
-# pre-release, with notes from tools/release-notes.sh. Running the workflow by
-# hand only builds it, as a download on the run's page, to try before tagging.
+# Pushing a tag such as v0.1.0 builds the AppImage and publishes it as the
+# latest release, with notes from tools/release-notes.sh. Running the workflow
+# by hand only builds it, as a download on the run's page, to try before
+# tagging.
 on:
   push:
     tags: ["v*"]
@@ -112,4 +113,4 @@ jobs:
           test -s "./FileClaw-${TAG#v}-x86_64.AppImage"
           sha256sum ./*.AppImage build-info.txt >SHA256SUMS
           gh release create "$TAG" ./*.AppImage build-info.txt SHA256SUMS \
-            --verify-tag --prerelease --notes-file ../notes.md --title "FileClaw ${TAG#v}"
+            --verify-tag --latest --notes-file ../notes.md --title "FileClaw ${TAG#v}"

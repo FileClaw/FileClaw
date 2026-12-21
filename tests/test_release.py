@@ -108,7 +108,8 @@ esac
             image.write_bytes(b"test")
             self.assertEqual(attempt().returncode, 0)
             arguments = (dist / "published").read_text().split()
-            self.assertIn("--prerelease", arguments)
+            self.assertIn("--latest", arguments)
+            self.assertNotIn("--prerelease", arguments)
             self.assertIn("--notes-file", arguments)
             self.assertTrue((root / "notes.md").read_text().startswith(
                 "## Changes\n\n- **View/Edit** now closes quietly.\n\n[Full changelog]"))
