@@ -32,9 +32,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            transfers: 1,
-            uploads: 1,
-            downloads: 1,
+            transfers: 3,
+            uploads: 0,
+            downloads: 0,
         }
     }
 }
@@ -2040,6 +2040,17 @@ mod tests {
         });
         let copy = crash_copy(dir.path());
         assert_eq!(Store::open(copy.path().into())?.jobs()[0].id, again);
+        Ok(())
+    }
+
+    #[test]
+    fn new_queue_allows_three_transfers_in_any_direction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().into())?;
+        let limits = store.limits();
+        assert_eq!(limits.transfers, 3);
+        assert_eq!(limits.uploads, 0);
+        assert_eq!(limits.downloads, 0);
         Ok(())
     }
 

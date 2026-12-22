@@ -747,6 +747,7 @@ fn proxy_kind(kind: i32) -> anyhow::Result<Option<ProxyKind>> {
 }
 impl Default for ConnectionBrowserRust {
     fn default() -> Self {
+        let limits = fileclaw_core::store::Limits::default();
         let entries = Snapshot::default();
         let current_path = RemotePath::from(".");
         let mut tree = RemoteTree::default();
@@ -814,9 +815,9 @@ impl Default for ConnectionBrowserRust {
             successful_transfers: QVariant::default(),
             queue_ready: false,
             transfer_error: QString::default(),
-            transfer_limit: 1,
-            upload_limit: 1,
-            download_limit: 1,
+            transfer_limit: limits.transfers,
+            upload_limit: limits.uploads,
+            download_limit: limits.downloads,
             upload_conflict_action: QString::from("ask"),
             download_conflict_action: QString::from("ask"),
             speed_limits: false,

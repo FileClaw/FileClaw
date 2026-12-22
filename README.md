@@ -21,6 +21,8 @@ and integrates with your desktop’s password manager and preferred editor.
 - Password and SSH key authentication, proxy support and SSH jump hosts
 - Drag-and-drop transfers between FileClaw and your file manager
 - A transfer queue with pause, resume, priorities and retries
+- Parallel transfers of multiple files, with up to 3 at a time by default and
+  up to 10 in **Settings → Transfers**
 - Optional parallel uploads and downloads of a single large file over multiple SSH connections
 - Remote file editing with a prompt to upload saved changes
 
