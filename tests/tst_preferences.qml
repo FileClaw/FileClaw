@@ -68,6 +68,21 @@ Item {
             }
             return null;
         }
+        function test_resetConflictDefaults() {
+            queue.uploadConflictAction = "replace";
+            queue.downloadConflictAction = "skip";
+            dialog.showPage("conflicts");
+            tryCompare(dialog, "opened", true);
+            const reset = findChild(dialog, "resetConflictDefaults");
+            verify(reset.enabled);
+            mouseClick(reset);
+            verify(!reset.enabled);
+            mouseClick(dialog.footer.standardButton(Controls.DialogButtonBox.Ok));
+            tryCompare(dialog, "visible", false);
+            compare(queue.lastSettings.slice(-2), ["ask", "ask"]);
+            queue.uploadConflictAction = queue.downloadConflictAction = "ask";
+            queue.lastSettings = [];
+        }
         function test_proxyPage() {
             dialog.showPage("proxy");
             tryCompare(dialog, "opened", true);

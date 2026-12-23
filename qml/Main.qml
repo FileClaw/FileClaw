@@ -58,6 +58,14 @@ Kirigami.ApplicationWindow {
             close.accepted = false;
             return;
         }
+        if (!exiting && siteManager.visible && siteManagerLoader.item.dirty) {
+            close.accepted = false;
+            siteManagerLoader.item.beforeLeaving(() => {
+                siteManagerLoader.item.close();
+                Qt.callLater(window.quit);
+            });
+            return;
+        }
         if (!exiting) exitDialog.names = queueOwner.unuploaded_edit_names();
         if (queueOwner.transfersRunning || (!exiting && exitDialog.names.length)) {
             close.accepted = false;

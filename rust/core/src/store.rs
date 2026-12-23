@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind};
 mod conflicts;
+pub use conflicts::ConflictScope;
 mod journal;
 use journal::{append, persist, replay};
 use std::os::unix::fs::DirBuilderExt;
@@ -1710,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn always_preserves_selected_policy_and_commits_once() -> Result<()> {
+    fn future_rule_preserves_selected_policy_and_leaves_existing_queue_unchanged() -> Result<()> {
         for action in [
             ConflictAction::Overwrite,
             ConflictAction::OverwriteIfNewer,
@@ -1735,7 +1736,7 @@ mod tests {
                 Ok(())
             })?;
             let before = store.snapshot.lock().unwrap().file.generation;
-            store.resolve_always(id, action, "", false, true)?;
+            store.resolve_with_rule(id, action, ConflictScope::Future)?;
             assert_eq!(store.snapshot.lock().unwrap().file.generation, before + 1);
             drop(store);
             let store = Store::open(directory.path().to_owned())?;
@@ -1746,15 +1747,64 @@ mod tests {
                 ConflictAction::Rename => assert_eq!(row.conflict.rename_index, 1),
                 _ => assert!(row.policy == DestinationPolicy::IfUnchanged { source, target }),
             }
-            assert!(store.jobs()[1].conflict.action == action);
+            assert_eq!(store.jobs()[1].conflict.action, ConflictAction::Ask);
             let defaults = store.conflict_defaults();
-            assert!(defaults.uploads == action && defaults.downloads == ConflictAction::Ask);
+            assert!(defaults.uploads == action && defaults.downloads == action);
         }
         Ok(())
     }
 
     #[test]
-    fn failed_always_write_keeps_previous_queue_and_defaults() -> Result<()> {
+    fn queue_and_future_rules_are_independent_and_cover_both_directions() -> Result<()> {
+        for scope in [
+            ConflictScope::Queue,
+            ConflictScope::Future,
+            ConflictScope::QueueAndFuture,
+        ] {
+            let directory = tempfile::tempdir()?;
+            let store = Store::open(directory.path().to_owned())?;
+            let mut selected = job(State::Conflict {
+                replace: true,
+                source: stamp(1, 100),
+                target: stamp(1, 200),
+            });
+            selected.conflict = ConflictHandling::new(Uuid::new_v4(), ConflictAction::Ask);
+            let mut upload = job(State::Waiting);
+            upload.conflict = selected.conflict.clone();
+            let mut download = job(State::Waiting);
+            download.conflict = selected.conflict.clone();
+            download.paths = TransferPaths::Download {
+                remote: RemotePath::from("/remote/file"),
+                local: "/local/file".into(),
+            };
+            let id = selected.id;
+            store.edit(|jobs| {
+                jobs.extend([selected, upload, download]);
+                Ok(())
+            })?;
+            store.resolve_with_rule(id, ConflictAction::Skip, scope)?;
+            let jobs = store.jobs();
+            let defaults = store.conflict_defaults();
+            let future = scope != ConflictScope::Queue;
+            let queue = scope != ConflictScope::Future;
+            assert!(matches!(jobs[0].state, State::Skipped));
+            let action = |applies| {
+                if applies {
+                    ConflictAction::Skip
+                } else {
+                    ConflictAction::Ask
+                }
+            };
+            assert_eq!(jobs[1].conflict.action, action(queue));
+            assert_eq!(jobs[2].conflict.action, action(queue));
+            assert_eq!(defaults.uploads, action(future));
+            assert_eq!(defaults.downloads, action(future));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_rule_write_keeps_previous_queue_and_defaults() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("queue");
         let store = Store::open(path.clone())?;
@@ -1776,7 +1826,7 @@ mod tests {
         fs::write(&path, b"block snapshot creation")?;
         assert!(
             store
-                .resolve_always(id, ConflictAction::Overwrite, "", false, false)
+                .resolve_with_rule(id, ConflictAction::Overwrite, ConflictScope::Future,)
                 .is_err()
         );
         let unchanged = |store: &Store| {
@@ -1794,7 +1844,7 @@ mod tests {
     }
 
     #[test]
-    fn always_use_applies_to_queued_transfers_in_the_chosen_directions() {
+    fn queue_rule_resolves_pending_upload_and_download_conflicts() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path().to_owned()).unwrap();
         let batch = Uuid::new_v4();
@@ -1822,20 +1872,23 @@ mod tests {
             })
             .unwrap();
         store
-            .resolve_always(jobs[0].id, ConflictAction::OverwriteIfNewer, "", true, true)
+            .resolve_with_rule(
+                jobs[0].id,
+                ConflictAction::OverwriteIfNewer,
+                ConflictScope::Queue,
+            )
             .unwrap();
         let jobs = store.jobs();
+        assert_eq!(store.conflict_defaults().uploads, ConflictAction::Ask);
+        assert_eq!(store.conflict_defaults().downloads, ConflictAction::Ask);
         // The source is older, so the upload conflict is skipped.
         assert!(matches!(jobs[0].state, State::Skipped));
         assert!(jobs[1].conflict.action == ConflictAction::OverwriteIfNewer);
-        assert!(
-            matches!(jobs[2].state, State::Conflict { .. }),
-            "downloads are left"
-        );
-        assert!(jobs[2].conflict.action == ConflictAction::Ask);
+        assert!(matches!(jobs[2].state, State::Skipped));
+        assert_eq!(jobs[2].conflict.action, ConflictAction::OverwriteIfNewer);
         assert!(
             store
-                .resolve_always(jobs[2].id, ConflictAction::Ask, "", true, true)
+                .resolve_with_rule(jobs[2].id, ConflictAction::Ask, ConflictScope::Queue,)
                 .is_err()
         );
     }

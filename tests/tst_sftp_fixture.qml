@@ -507,7 +507,7 @@ Item {
             compare(conflicted.targetSize, String(512 * 1024));
             verify(Number(conflicted.sourceModified) > 0 && Number(conflicted.targetModified) > 0);
             const beforeSkip = finished.count;
-            queue.resolve_transfer_always(conflicted.id, "size", "", true, false);
+            queue.resolve_transfer_with_rule(conflicted.id, "size", "queue");
             // The final conflict is resolved while an unrelated settings write remains.
             queue.apply_transfer_settings(2, 1, 1, "ask", "ask");
             verify(queue.queueSaving);

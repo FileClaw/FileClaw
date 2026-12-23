@@ -87,7 +87,8 @@ Item {
             return null;
         }
         function button(text) {
-            return findItem(manager.contentItem, item => item.text === text && item.clicked !== undefined);
+            const match = item => item.text === text && item.clicked !== undefined;
+            return findItem(manager.contentItem, match) || findItem(manager.footer, match);
         }
         function newFolder(name) {
             mouseClick(button("New folder"));
@@ -97,6 +98,89 @@ Item {
             manager.entryNameField.text = name;
             verify(manager.save(), browser.siteError);
             return named(name).id;
+        }
+
+        function decide(text) {
+            const dialog = manager.changesDialog;
+            tryCompare(dialog, "opened", true);
+            for (let i = 0; i < dialog.footer.count; ++i) {
+                const choice = dialog.footer.itemAt(i);
+                if (choice.text === text) {
+                    verify(choice.enabled);
+                    mouseClick(choice);
+                    tryCompare(dialog, "visible", false);
+                    return;
+                }
+            }
+            fail("Missing choice " + text);
+        }
+
+        function test_unsavedSiteSwitch() {
+            const a = site("Alpha"), b = site("Bravo");
+            select(a);
+            verify(!button("Save").enabled && button("Connect").enabled);
+            manager.entryNameField.text = "Changed";
+            verify(manager.dirty && manager.title.endsWith("*") && button("Save").enabled);
+            mouseClick(manager.treeView.rowItem(b));
+            decide("Cancel");
+            compare(manager.entryId, a);
+            compare(manager.entryNameField.text, "Changed");
+            compare(row(a).name, "Alpha");
+            manager.entryNameField.text = "Alpha";
+            verify(!manager.dirty);
+            manager.entryNameField.text = "Updated";
+            mouseClick(manager.treeView.rowItem(b));
+            decide("Save");
+            compare(row(a).name, "Updated");
+            compare(manager.entryId, b);
+            verify(!manager.dirty);
+            manager.entryNameField.text = "Unsaved";
+            mouseClick(manager.treeView.rowItem(a));
+            decide("Discard");
+            compare(row(b).name, "Bravo");
+            compare(manager.entryId, a);
+        }
+
+        function test_unsavedDraftAndInvalidSave() {
+            const a = site("Alpha");
+            select(a);
+            mouseClick(button("New site"));
+            verify(!manager.dirty);
+            manager.entryNameField.text = "Draft";
+            mouseClick(manager.treeView.rowItem(a));
+            decide("Save");
+            verify(browser.siteError.length > 0);
+            compare(manager.entryNameField.text, "Draft");
+            compare(manager.entryId, "");
+            verify(manager.dirty && manager.opened);
+            mouseClick(button("New folder"));
+            decide("Cancel");
+            compare(rows().length, 1);
+            mouseClick(button("Close"));
+            decide("Discard");
+            tryCompare(manager, "visible", false);
+            compare(rows().length, 1);
+        }
+
+        function test_unsavedFolderAndKeyboard() {
+            const id = folder("Work");
+            select(id);
+            manager.entryNameField.forceActiveFocus();
+            manager.entryNameField.text = "New name";
+            keyClick(Qt.Key_S, Qt.ControlModifier);
+            tryVerify(() => !manager.dirty);
+            compare(row(id).name, "New name");
+            manager.entryNameField.text = "Discard me";
+            keyClick(Qt.Key_Escape);
+            tryCompare(manager.changesDialog, "opened", true);
+            keyClick(Qt.Key_Escape);
+            tryCompare(manager.changesDialog, "visible", false);
+            verify(manager.dirty && manager.opened);
+            compare(manager.entryNameField.text, "Discard me");
+            mouseClick(button("Close"));
+            decide("Save");
+            tryCompare(manager, "visible", false);
+            compare(row(id).name, "Discard me");
         }
 
         function test_newFolderAtAnyDepth() {

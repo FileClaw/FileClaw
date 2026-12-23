@@ -29,8 +29,8 @@ use fileclaw_core::queue::{
     Speed, can_requeue, next_eligible, remove_inactive, reset_job, transfer_failure,
 };
 use fileclaw_core::store::{
-    Attempt, Burst, ConflictAction, ConflictDefaults, ConflictHandling, IndexedJobs, Job, JobKind,
-    Limits, Priority, State, Store, TransferOptions,
+    Attempt, Burst, ConflictAction, ConflictDefaults, ConflictHandling, ConflictScope, IndexedJobs,
+    Job, JobKind, Limits, Priority, State, Store, TransferOptions,
 };
 use fileclaw_sftp::local_names;
 use fileclaw_sftp::throttle::Throttle;
@@ -772,30 +772,30 @@ impl ffi::ConnectionBrowser {
         );
     }
 
-    /// Resolves the conflict `id` with `action` and uses it for the other conflicts too: in
-    /// the queue, in uploads and downloads or only in this transfer's direction, and unless
-    /// `queue_only`, as the default for transfers queued later.
-    pub(super) fn resolve_transfer_always(
+    /// Resolve this file, then apply the rule to either the queue or future transfers.
+    pub(super) fn resolve_transfer_with_rule(
         self: Pin<&mut Self>,
         id: &QString,
         action: &QString,
-        name: &QString,
-        queue_only: bool,
-        direction_only: bool,
+        scope: &QString,
     ) {
         let Ok(uuid) = Uuid::parse_str(&id.to_string()) else {
             return;
         };
         let action = action.to_string();
-        let name = name.to_string();
+        let scope = match scope.to_string().as_str() {
+            "queue" => ConflictScope::Queue,
+            "future" => ConflictScope::Future,
+            "queue_and_future" => ConflictScope::QueueAndFuture,
+            _ => return,
+        };
         self.persist(
-            move |store| {
-                let action = ConflictAction::from_key(&action)?;
-                store.resolve_always(uuid, action, &name, queue_only, direction_only)
-            },
+            move |store| store.resolve_with_rule(uuid, ConflictAction::from_key(&action)?, scope),
             move |mut object, result| match result {
                 Ok(()) => {
-                    if !queue_only && let Ok(store) = object.rust().transfers.store() {
+                    if scope != ConflictScope::Queue
+                        && let Ok(store) = object.rust().transfers.store()
+                    {
                         let limits = store.limits();
                         let defaults = store.conflict_defaults();
                         object.as_mut().publish_settings(limits, defaults);

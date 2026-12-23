@@ -16,6 +16,7 @@ Controls.Control {
     property var collapsed: []
     // Each row's `icon` beside its name; off for lists of plain categories.
     property bool showIcons: true
+    property bool markSelected: false
     readonly property bool selectionVisible: visibleRows.some(item => item.row.id === selectedId)
     // IDs of the rows a search matched, or null to show every row. Their ancestors stay
     // in view for context, and folding is ignored while the filter is set.
@@ -345,7 +346,7 @@ Controls.Control {
                 }
                 Controls.Label {
                     Layout.fillWidth: true
-                    text: node.entry.name
+                    text: node.entry.name + (node.highlighted && tree.markSelected ? " *" : "")
                     textFormat: Text.PlainText
                     color: node.highlighted ? tree.palette.highlightedText : tree.palette.text
                     elide: Text.ElideRight

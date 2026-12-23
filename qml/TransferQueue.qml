@@ -207,7 +207,7 @@ ColumnLayout {
         onTriggered: queue.bridge.sample_transfer_progress()
     }
 
-    // Keep only IDs. A preceding "Always" choice may resolve several jobs.
+    // Keep only IDs. A preceding queue rule may resolve several jobs.
     property var pendingConflicts: []
     readonly property bool promptReady: canPrompt && !dialogOpen && !bridge.queueSaving
     onPromptReadyChanged: if (promptReady) Qt.callLater(queue.showNextConflict)
@@ -219,7 +219,7 @@ ColumnLayout {
             const row = failed.find(item => item.id === id && item.canResolve);
             if (!row) continue;
             tabs.currentIndex = 1;
-            conflict.showFor(id, row.source, row.destination, row.direction === "Upload", row.canReplace,
+            conflict.showFor(id, row.source, row.destination, row.canReplace,
                              [row.sourceSize, row.sourceModified, row.targetSize, row.targetModified]);
             return;
         }
@@ -665,7 +665,7 @@ ColumnLayout {
                         enabled: visible
                         Accessible.ignored: !visible
                         onTriggered: conflict.showFor(jobMenu.entry.id, jobMenu.entry.source, jobMenu.entry.destination,
-                            jobMenu.entry.direction === "Upload", jobMenu.entry.canReplace,
+                            jobMenu.entry.canReplace,
                             [jobMenu.entry.sourceSize, jobMenu.entry.sourceModified,
                              jobMenu.entry.targetSize, jobMenu.entry.targetModified])
                     }
@@ -779,35 +779,38 @@ ColumnLayout {
         property string source
         property string destination
         property bool canReplace
-        property bool upload
         // Source size and time, then the target's, as decimal strings; empty when unknown.
         property var stamps: ["", "", "", ""]
-        // The actions in the order of the buttons, as resolve_transfer takes them.
-        readonly property var actions: queue.bridge.conflict_keys().slice(1)
         property string action: "replace"
+        readonly property bool single: !allConflicts.checked && !remember.checked
+        readonly property bool overwrites: action !== "rename" && action !== "skip"
+        readonly property string confirmText: action === "skip" ? qsTr("Skip")
+            : action === "rename" ? qsTr("Rename")
+            : action === "replace" ? qsTr("Overwrite") : qsTr("Apply rule")
+        readonly property bool valid: (!overwrites || canReplace)
+            && (!single || action !== "rename" || destinationName.validName)
 
-        function showFor(id, sourcePath, path, isUpload, replace, fileStamps) {
+        function showFor(id, sourcePath, path, replace, fileStamps) {
             if (visible) return;
             jobId = id;
             source = sourcePath || "";
             destination = path;
-            upload = isUpload;
             canReplace = replace;
             stamps = fileStamps && fileStamps.length === 4 ? fileStamps : ["", "", "", ""];
             action = replace ? "replace" : "rename";
             destinationName.clear();
-            always.checked = false;
-            queueOnly.checked = false;
-            directionOnly.checked = false;
+            allConflicts.checked = false;
+            remember.checked = false;
             open();
         }
 
         function resolve() {
-            if (always.checked)
-                queue.bridge.resolve_transfer_always(jobId, action, destinationName.text,
-                                                     queueOnly.checked, directionOnly.checked);
+            if (!valid) return;
+            if (single)
+                queue.bridge.resolve_transfer(jobId, action, action === "rename" ? destinationName.text : "", false);
             else
-                queue.bridge.resolve_transfer(jobId, action, destinationName.text, false);
+                queue.bridge.resolve_transfer_with_rule(jobId, action,
+                    remember.checked ? (allConflicts.checked ? "queue_and_future" : "future") : "queue");
             close();
         }
 
@@ -890,9 +893,12 @@ ColumnLayout {
                     }
                 }
                 Controls.GroupBox {
+                    id: actionGroup
                     Layout.alignment: Qt.AlignTop
+                    Layout.minimumWidth: Math.max(implicitWidth, ruleOptions.implicitWidth + leftPadding + rightPadding)
                     title: qsTr("Action:")
                     ColumnLayout {
+                        id: actions
                         ActionButton { key: "replace"; text: qsTr("Overwrite") }
                         ActionButton { key: "newer"; text: qsTr("Overwrite if source newer") }
                         ActionButton { key: "size"; text: qsTr("Overwrite if different size") }
@@ -902,7 +908,7 @@ ColumnLayout {
                             id: destinationName
                             Layout.fillWidth: true
                             Layout.leftMargin: Kirigami.Units.gridUnit
-                            visible: conflict.action === "rename" && !always.checked
+                            visible: conflict.action === "rename" && conflict.single
                             placeholderText: qsTr("New filename, or empty for a numbered one")
                             Accessible.name: qsTr("New filename")
                             readonly property bool validName: text !== "." && text !== ".." && !text.includes("/")
@@ -912,24 +918,32 @@ ColumnLayout {
                     }
                 }
             }
+            Controls.ToolSeparator {
+                Layout.fillWidth: true
+                orientation: Qt.Horizontal
+            }
             ColumnLayout {
+                id: ruleOptions
                 Layout.alignment: Qt.AlignRight
-                spacing: 0
+                Layout.rightMargin: actionGroup.rightPadding
+                Layout.preferredWidth: actionGroup.availableWidth
+                spacing: Kirigami.Units.largeSpacing
                 Controls.CheckBox {
-                    id: always
-                    text: qsTr("Always use this action")
+                    id: allConflicts
+                    objectName: "allConflicts"
+                    text: qsTr("Apply to all remaining conflicts in this queue")
                 }
                 Controls.CheckBox {
-                    id: queueOnly
-                    Layout.leftMargin: Kirigami.Units.gridUnit
-                    enabled: always.checked
-                    text: qsTr("Apply to current queue only")
+                    id: remember
+                    objectName: "rememberConflict"
+                    text: qsTr("Remember this decision")
                 }
-                Controls.CheckBox {
-                    id: directionOnly
-                    Layout.leftMargin: Kirigami.Units.gridUnit
-                    enabled: always.checked
-                    text: conflict.upload ? qsTr("Apply only to uploads") : qsTr("Apply only to downloads")
+                Controls.Label {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    visible: !conflict.single && conflict.action === "rename"
+                    wrapMode: Text.Wrap
+                    text: qsTr("FileClaw will add a number to each conflicting filename.")
                 }
             }
         }
@@ -938,16 +952,70 @@ ColumnLayout {
             Controls.Button {
                 text: qsTr("Cancel")
                 icon.name: "dialog-cancel"
-                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.RejectRole
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+                onClicked: conflict.reject()
             }
             Controls.Button {
-                text: qsTr("OK")
+                objectName: "confirmConflict"
+                text: remember.checked ? qsTr("%1…").arg(conflict.confirmText) : conflict.confirmText
                 icon.name: "dialog-ok"
-                enabled: conflict.action !== "rename" || always.checked || destinationName.validName
-                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.AcceptRole
+                enabled: conflict.valid
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+                onClicked: remember.checked ? saveRule.open() : conflict.resolve()
+            }
+        }
+
+        Controls.Dialog {
+            id: saveRule
+            objectName: "saveConflictRule"
+            parent: Controls.Overlay.overlay
+            anchors.centerIn: parent
+            width: Math.min(460, parent.width - 32)
+            modal: true
+            focus: true
+            closePolicy: Controls.Popup.CloseOnEscape
+            title: qsTr("Remember this decision?")
+            contentItem: ColumnLayout {
+                spacing: Kirigami.Units.largeSpacing
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Use “%1” for future uploads and downloads across all sites?")
+                        .arg(actions.children.find(item => item.key === conflict.action)?.text ?? "")
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    visible: conflict.overwrites
+                    color: Kirigami.Theme.negativeTextColor
+                    font.bold: true
+                    text: qsTr("Matching files can be overwritten without asking.")
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: allConflicts.checked
+                        ? qsTr("This also applies to all remaining conflicts in this queue.")
+                        : qsTr("Other files already in the queue are unaffected.")
+                }
+                Controls.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("To ask again, go to Settings → Transfers → File exists action.")
+                }
+            }
+            footer: DialogButtons {
+                Controls.Button {
+                    text: qsTr("Cancel")
+                    Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.RejectRole
+                }
+                Controls.Button {
+                    objectName: "saveConflictDefault"
+                    text: qsTr("%1 and save default").arg(conflict.confirmText)
+                    Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.AcceptRole
+                }
             }
             onAccepted: conflict.resolve()
-            onRejected: conflict.close()
         }
     }
 }

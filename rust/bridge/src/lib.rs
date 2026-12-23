@@ -503,13 +503,11 @@ mod ffi {
             apply_batch: bool,
         );
         #[qinvokable]
-        fn resolve_transfer_always(
+        fn resolve_transfer_with_rule(
             self: Pin<&mut ConnectionBrowser>,
             id: &QString,
             action: &QString,
-            name: &QString,
-            queue_only: bool,
-            direction_only: bool,
+            scope: &QString,
         );
 
         #[qobject]

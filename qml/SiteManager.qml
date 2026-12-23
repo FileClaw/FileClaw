@@ -38,25 +38,107 @@ EditorDialog {
     readonly property int siblingIndex: siblings.findIndex(row => row.id === entryId)
     readonly property bool canMoveUp: bridge.sitesReady && siblingIndex > 0
     readonly property bool canMoveDown: bridge.sitesReady && siblingIndex >= 0 && siblingIndex < siblings.length - 1
-    readonly property bool savedForm: Boolean(selected) && !selected.isFolder &&
-        entryName.text.trim() === selected.name && (parentField.currentValue || "") === selected.parent &&
-        hostField.text === selected.host && userField.text === selected.user && portField.text === selected.port &&
-        (authField.currentIndex === 1) === selected.useKey &&
-        (authField.currentIndex === 2) === selected.useWallet && keyFile.toString() === selected.key.toString() &&
-        localField.text === selected.localPath && remoteField.text === (selected.remotePath === "." ? "" : selected.remotePath) &&
-        siteLimit.value === selected.limit && parallelUploads.checked === (selected.uploadWorkers > 1) &&
-        (!parallelUploads.checked || uploadWorkers.value === selected.uploadWorkers) &&
-        uploadThreshold.value === (selected.uploadThreshold || 256) && parallelDisabled.checked === Boolean(selected.parallelDisabled) &&
-        comments.text === selected.comments
+    // Compare the values we would save, including drafts without an entry ID.
+    readonly property var siteFields: [
+        entryName.text.trim(), hostField.text, userField.text, portField.text,
+        localField.text, remoteField.text, comments.text,
+        String(parallelUploads.checked ? uploadWorkers.value : 1),
+        String(uploadThreshold.value), String(parallelDisabled.checked)
+    ]
+    readonly property string form: JSON.stringify([
+        parentField.currentValue || "", editingFolder ? entryName.text.trim() : siteFields,
+        authField.currentIndex, authField.currentIndex === 1 ? keyFile.toString() : "", siteLimit.value
+    ])
+    property string originalForm: ""
+    readonly property bool dirty: originalForm !== form
+    readonly property bool savedForm: Boolean(selected) && !dirty
+    readonly property bool validName: entryName.text.trim().length > 0
+    readonly property bool canSave: bridge.sitesReady && validName && dirty
+    readonly property alias changesDialog: changes
+    closePolicy: dirty ? Controls.Popup.NoAutoClose : Controls.Popup.CloseOnEscape
 
-    readonly property bool canSave: bridge.sitesReady && entryName.text.trim().length > 0
+    // Defer the requested action until the user decides. A rejected save must
+    // leave the form and its validation error on screen.
+    function beforeLeaving(action) {
+        if (changes.visible) return;
+        if (!dirty) return action();
+        entriesView.reveal(entryId);
+        changes.pending = action;
+        changes.open();
+    }
+
+    function requestClose() {
+        beforeLeaving(() => manager.close());
+    }
+
+    function choose(key) {
+        if (key === entryId && selected) return;
+        beforeLeaving(() => populate(entries.find(row => row.id === key)));
+    }
+
+    Shortcut {
+        sequence: "Ctrl+S"
+        enabled: manager.opened && manager.canSave && !changes.visible && !deleteDialog.visible && !preview.visible
+        onActivated: manager.save()
+    }
+
+    Controls.Dialog {
+        id: changes
+        parent: Controls.Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(440, parent.width - 32)
+        modal: true
+        focus: true
+        closePolicy: Controls.Popup.CloseOnEscape
+        title: qsTr("Unsaved changes")
+        property var pending: null
+        function proceed(saveFirst) {
+            const action = pending;
+            pending = null;
+            close();
+            if (saveFirst) {
+                if (!manager.save()) return;
+            } else {
+                manager.populate(manager.selected);
+            }
+            action();
+        }
+        onRejected: pending = null
+        contentItem: Controls.Label {
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            text: manager.validName
+                ? qsTr("Save changes to “%1” before continuing?").arg(entryName.text.trim())
+                : qsTr("This entry has unsaved changes. Cancel to enter a name or discard the changes.")
+        }
+        footer: DialogButtons {
+            Controls.Button {
+                text: qsTr("Cancel")
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+                onClicked: changes.reject()
+            }
+            Controls.Button {
+                text: qsTr("Discard")
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+                onClicked: changes.proceed(false)
+            }
+            Controls.Button {
+                text: qsTr("Save")
+                icon.name: "document-save"
+                enabled: manager.canSave
+                Controls.DialogButtonBox.buttonRole: Controls.DialogButtonBox.ActionRole
+                onClicked: changes.proceed(true)
+            }
+        }
+    }
+
     width: Math.min(936, parent.width - 28)
     height: Math.min(680, parent.height - 28)
-    title: qsTr("Site Manager")
+    title: dirty ? qsTr("Site Manager *") : qsTr("Site Manager")
 
     function importSites() {
         open();
-        importPicker.open();
+        beforeLeaving(() => importPicker.open());
     }
 
     function exportSites() {
@@ -100,6 +182,8 @@ EditorDialog {
         uploadThreshold.value = data.uploadThreshold || 256;
         parallelDisabled.checked = Boolean(data.parallelDisabled);
         comments.text = data.comments || "";
+        // A copy of the active connection starts as an unsaved draft.
+        originalForm = !data.id && data.host ? "" : form;
         entriesView.reveal(entryId);
         editor.contentItem.contentY = 0;
     }
@@ -123,9 +207,11 @@ EditorDialog {
     }
 
     function newEntry(folder) {
-        if (folder) return newFolder();
-        populate({ parent: targetFolder(), isFolder: false });
-        entryName.forceActiveFocus();
+        beforeLeaving(() => {
+            if (folder) return newFolder();
+            populate({ parent: targetFolder(), isFolder: false });
+            entryName.forceActiveFocus();
+        });
     }
 
     // Like FileZilla, the folder appears in the tree at once, ready to be renamed.
@@ -147,15 +233,17 @@ EditorDialog {
     }
 
     function duplicate() {
-        const id = bridge.duplicate_site(entryId);
-        if (id.length) populate(entries.find(row => row.id === id));
+        beforeLeaving(() => {
+            const id = bridge.duplicate_site(entryId);
+            if (id.length) populate(entries.find(row => row.id === id));
+        });
     }
 
     // Moves a saved entry into `parent` at `index` among its other entries (-1: last).
     function moveEntry(id, parent, index) {
+        if (dirty) return beforeLeaving(() => moveEntry(id, parent, index));
         if (!bridge.move_site(id, parent, index).length) return false;
-        if (id === entryId) parentField.currentIndex = Math.max(0, parentField.indexOfValue(parent));
-        else populate(entries.find(row => row.id === id));
+        populate(entries.find(row => row.id === id));
         entriesView.reveal(id);
         return true;
     }
@@ -172,19 +260,14 @@ EditorDialog {
 
     // Sorts the folder holding the selection, folders first, then by name.
     function sortFolder() {
-        return bridge.sort_site_folder(selected ? selected.parent : "");
+        return beforeLeaving(() => bridge.sort_site_folder(selected ? selected.parent : ""));
     }
 
     function save() {
         const parent = parentField.currentValue || "";
         const id = editingFolder
                    ? bridge.save_site_folder(entryId, parent, entryName.text)
-                   : bridge.save_site(entryId, parent, [
-                       entryName.text, hostField.text, userField.text, portField.text,
-                       localField.text, remoteField.text, comments.text,
-                       String(parallelUploads.checked ? uploadWorkers.value : 1),
-                       String(uploadThreshold.value), String(parallelDisabled.checked)
-                   ], keyFile, authField.currentIndex, siteLimit.value);
+                   : bridge.save_site(entryId, parent, siteFields, keyFile, authField.currentIndex, siteLimit.value);
         if (!id.length) return false;
         populate(entries.find(row => row.id === id));
         return true;
@@ -305,6 +388,7 @@ EditorDialog {
     }
 
     contentItem: RowLayout {
+        Keys.onEscapePressed: manager.requestClose()
         spacing: 14
         ColumnLayout {
             Layout.preferredWidth: Math.min(255, manager.availableWidth * 0.3)
@@ -318,11 +402,12 @@ EditorDialog {
                 rows: manager.treeRows
                 selectedId: manager.entryId
                 movable: manager.bridge.sitesReady
-                onChosen: key => manager.populate(manager.entries.find(row => row.id === key))
+                markSelected: manager.dirty && Boolean(manager.selected)
+                onChosen: key => manager.choose(key)
                 onMoveRequested: (key, parent, index) => manager.moveEntry(key, parent, index)
-                onShiftRequested: (key, delta) => manager.moveBy(delta)
-                onMenuRequested: (key, item, x, y) => entryMenu.popup(item, x, y)
-                onDeleteRequested: key => { if (manager.entryId === key) deleteDialog.open(); }
+                onShiftRequested: (key, delta) => { if (key === manager.entryId) manager.moveBy(delta); }
+                onMenuRequested: (key, item, x, y) => { if (key === manager.entryId && !changes.visible) entryMenu.popup(item, x, y); }
+                onDeleteRequested: key => { if (manager.entryId === key) manager.beforeLeaving(() => deleteDialog.open()); }
             }
             GridLayout {
                 Layout.fillWidth: true
@@ -356,18 +441,18 @@ EditorDialog {
                     text: qsTr("Delete")
                     icon.name: "edit-delete"
                     enabled: entriesView.selectionVisible && Boolean(manager.selected)
-                    onClicked: deleteDialog.open()
+                    onClicked: manager.beforeLeaving(() => deleteDialog.open())
                 }
                 TreeButton {
                     text: qsTr("Import…")
                     icon.name: "document-import"
                     Accessible.name: qsTr("Import sites from FileClaw, FileZilla or WinSCP…")
-                    onClicked: importPicker.open()
+                    onClicked: manager.beforeLeaving(() => importPicker.open())
                 }
                 TreeButton {
                     text: qsTr("Export…")
                     icon.name: "document-export"
-                    enabled: manager.entries.length > 0 || manager.bridge.bookmarkRows.length > 0
+                    enabled: manager.entries.length > 0 || manager.bridge.bookmarkRows?.length > 0
                     onClicked: manager.exportSites()
                     Controls.ToolTip.visible: hovered
                     Controls.ToolTip.text: qsTr("Export all saved sites, notes, folders and bookmarks. Passwords and private key contents are excluded.")
@@ -629,7 +714,7 @@ EditorDialog {
                                     Controls.Label { text: qsTr("Minimum file size (MiB):") }
                                     Controls.SpinBox {
                                         id: uploadThreshold
-                                        from: 8; to: 65536; editable: true
+                                        from: 8; to: 65536; editable: true; live: true
                                         Accessible.name: qsTr("Minimum parallel upload size in MiB")
                                     }
                                 }
@@ -660,6 +745,7 @@ EditorDialog {
     }
 
     footer: ColumnLayout {
+        Keys.onEscapePressed: manager.requestClose()
         spacing: 0
         Kirigami.Separator { Layout.fillWidth: true }
         Controls.Label {
@@ -678,7 +764,7 @@ EditorDialog {
             Controls.Button {
                 text: manager.savedForm || !manager.canSave || manager.editingFolder ? qsTr("Connect") : qsTr("Save and connect")
                 icon.name: "network-connect"
-                enabled: !manager.editingFolder && manager.canSave && !manager.bridge.mutating
+                enabled: !manager.editingFolder && manager.bridge.sitesReady && manager.validName && !manager.bridge.mutating
                 onClicked: {
                     if (!manager.savedForm && !manager.save()) return;
                     if (manager.connectSite(manager.entryId)) manager.close();
@@ -690,7 +776,7 @@ EditorDialog {
                 enabled: manager.canSave
                 onClicked: manager.save()
             }
-            Controls.Button { text: qsTr("Close"); icon.name: "window-close"; onClicked: manager.close() }
+            Controls.Button { text: qsTr("Close"); icon.name: "window-close"; onClicked: manager.requestClose() }
         }
     }
 
@@ -698,7 +784,7 @@ EditorDialog {
     Controls.Menu {
         id: entryMenu
         Controls.MenuItem { text: qsTr("New site"); icon.name: "network-server"; onTriggered: manager.newEntry(false) }
-        Controls.MenuItem { text: qsTr("New folder"); icon.name: "folder-new"; onTriggered: manager.newFolder() }
+        Controls.MenuItem { text: qsTr("New folder"); icon.name: "folder-new"; onTriggered: manager.newEntry(true) }
         Controls.MenuSeparator {}
         Controls.MenuItem {
             text: qsTr("Rename")
@@ -712,7 +798,7 @@ EditorDialog {
             enabled: Boolean(manager.selected)
             onTriggered: manager.duplicate()
         }
-        Controls.MenuItem { text: qsTr("Delete"); icon.name: "edit-delete"; enabled: Boolean(manager.selected); onTriggered: deleteDialog.open() }
+        Controls.MenuItem { text: qsTr("Delete"); icon.name: "edit-delete"; enabled: Boolean(manager.selected); onTriggered: manager.beforeLeaving(() => deleteDialog.open()) }
         Controls.MenuSeparator {}
         Controls.MenuItem { text: qsTr("Move up"); icon.name: "go-up"; enabled: manager.canMoveUp; onTriggered: manager.moveBy(-1) }
         Controls.MenuItem { text: qsTr("Move down"); icon.name: "go-down"; enabled: manager.canMoveDown; onTriggered: manager.moveBy(1) }
@@ -745,6 +831,7 @@ EditorDialog {
 
     Controls.Dialog {
         id: deleteDialog
+        width: Math.min(440, parent.width - 32)
         parent: Controls.Overlay.overlay
         anchors.centerIn: parent
         modal: true
@@ -763,7 +850,7 @@ EditorDialog {
         // Enter deletes, as in the file list; Escape or Tab to Cancel and Enter keeps it.
         onOpened: deleteDialogButton.forceActiveFocus()
         onClosed: entriesView.contentItem.forceActiveFocus()
-        contentItem: Controls.Label { text: manager.selected?.name || ""; textFormat: Text.PlainText }
+        contentItem: Controls.Label { text: manager.selected?.name || ""; textFormat: Text.PlainText; wrapMode: Text.Wrap }
         onAccepted: if (manager.bridge.delete_site(manager.entryId)) manager.populate(null)
     }
 }

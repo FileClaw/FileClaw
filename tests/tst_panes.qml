@@ -24,8 +24,8 @@ Item {
         function remove_transfers(ids) { removed = ids; }
         property var resolved: []
         function resolve_transfer(id, action, name, batch) { resolved = ["once", id, action, name, batch]; }
-        function resolve_transfer_always(id, action, name, queueOnly, directionOnly) {
-            resolved = ["always", id, action, name, queueOnly, directionOnly];
+        function resolve_transfer_with_rule(id, action, scope) {
+            resolved = ["rule", id, action, scope];
         }
         property bool transfersRunning: false
         property string transferError: ""
@@ -1014,7 +1014,7 @@ Item {
             compare(dialog.jobId, "a");
             compare(dialog.action, "rename");
             backend.queueSaving = true;
-            dialog.footer.accepted();
+            mouseClick(findChild(dialog, "confirmConflict"));
             tryCompare(dialog, "visible", false);
             queue.canPrompt = true;
             // A batch decision resolved b and another operation removed c.
@@ -1051,33 +1051,56 @@ Item {
             verify(texts.includes("/home/me/file.vbk"));
             verify(texts.includes("132" + group + "304" + group + "031" + group + "744 B"), texts.join("|"));
             verify(texts.includes("7" + group + "743" + group + "995" + group + "904 B"));
-            verify(texts.includes("Apply only to downloads"));
+            const all = findChild(dialog, "allConflicts");
+            const remember = findChild(dialog, "rememberConflict");
+            const confirm = findChild(dialog, "confirmConflict");
+            const save = findChild(dialog, "saveConflictRule");
+            verify(!all.checked && !remember.checked);
+            compare(confirm.text, "Overwrite");
             compare(dialog.action, "replace");
             dialog.action = "size_or_newer";
-            dialog.footer.accepted();
+            mouseClick(findChild(dialog, "confirmConflict"));
             compare(backend.resolved, ["once", "job", "size_or_newer", "", false]);
             tryCompare(dialog, "visible", false);
 
-            // Without safe replacement only Rename and Skip apply, and Always reaches the others.
+            // Without safe replacement only Rename and Skip apply.
             backend.transferConflict("up", "/remote/a", true, false, "/local/a", ["", "", "", ""]);
             tryCompare(dialog, "opened", true);
             compare(dialog.action, "rename");
             texts.length = 0;
             collect(dialog.contentItem);
             verify(texts.includes("Size unknown") && texts.includes("Date unknown"));
-            verify(texts.includes("Apply only to uploads"));
+            compare(confirm.text, "Rename");
+            mouseClick(all);
             dialog.action = "skip";
-            const boxes = [];
-            const collectBoxes = item => {
-                if (item.checkable !== undefined && item.text?.startsWith("A")) boxes.push(item);
-                for (const child of item.children) collectBoxes(child);
-            };
-            collectBoxes(dialog.contentItem);
-            const box = text => boxes.find(item => item.text === text);
-            box("Always use this action").checked = true;
-            box("Apply to current queue only").checked = true;
-            dialog.footer.accepted();
-            compare(backend.resolved, ["always", "up", "skip", "", true, false]);
+            compare(confirm.text, "Skip");
+            mouseClick(confirm);
+            compare(backend.resolved, ["rule", "up", "skip", "queue"]);
+            tryCompare(dialog, "visible", false);
+
+            for (const applyAll of [false, true]) {
+                dialog.showFor("job", "/a", "/b", true, []);
+                tryCompare(dialog, "opened", true);
+                verify(!all.checked && !remember.checked);
+                if (applyAll) mouseClick(all);
+                mouseClick(remember);
+                backend.resolved = [];
+                mouseClick(confirm);
+                tryCompare(save, "opened", true);
+                texts.length = 0;
+                collect(save.contentItem);
+                verify(texts.some(text => text.includes("without asking")));
+                verify(texts.some(text => text.includes("Overwrite")));
+                keyClick(Qt.Key_Escape);
+                tryCompare(save, "visible", false);
+                verify(dialog.opened && remember.checked && all.checked === applyAll);
+                compare(backend.resolved, []);
+                mouseClick(confirm);
+                tryCompare(save, "opened", true);
+                mouseClick(findChild(save, "saveConflictDefault"));
+                compare(backend.resolved, ["rule", "job", "replace", applyAll ? "queue_and_future" : "future"]);
+                tryCompare(dialog, "visible", false);
+            }
             backend.transferRows = original;
             tryCompare(dialog, "visible", false);
             findChild(queue, "queueTabs").currentIndex = 0;

@@ -1,6 +1,13 @@
 //! Apply one conflict decision, a batch rule or persistent defaults atomically.
-use super::{ConflictAction, DestinationPolicy, Job, State, Store, TransferPaths, Uuid};
+use super::{ConflictAction, DestinationPolicy, Job, State, Store, Uuid};
 use anyhow::{Context, Result, ensure};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConflictScope {
+    Queue,
+    Future,
+    QueueAndFuture,
+}
 
 impl Store {
     pub fn resolve_conflict(
@@ -76,39 +83,32 @@ impl Store {
         Ok(())
     }
 
-    /// Commit the selected policy, other queued jobs and optional defaults together.
-    pub fn resolve_always(
+    /// Resolve this file and apply the additional rule in the same commit.
+    /// Updating the defaults and applying a queue rule are independent choices.
+    pub fn resolve_with_rule(
         &self,
         id: Uuid,
         action: ConflictAction,
-        name: &str,
-        queue_only: bool,
-        direction_only: bool,
+        scope: ConflictScope,
     ) -> Result<()> {
         self.update(|file| {
             let jobs = &mut file.jobs;
-            Self::resolve_selected(jobs, id, action, name, false)?;
-            let selected = jobs
-                .iter_mut()
-                .find(|job| job.id == id)
-                .context("Missing selected transfer")?;
-            let upload = matches!(selected.paths, TransferPaths::Upload { .. });
-            let uploads = !direction_only || upload;
-            let downloads = !direction_only || !upload;
-            if selected.conflict.batch.is_some()
-                && !(action == ConflictAction::Rename && !name.is_empty())
-            {
-                selected.conflict.retry_action = action;
+            Self::resolve_selected(jobs, id, action, "", false)?;
+            if matches!(scope, ConflictScope::Future | ConflictScope::QueueAndFuture) {
+                file.conflict_defaults.uploads = action;
+                file.conflict_defaults.downloads = action;
             }
-            for job in jobs.iter_mut().filter(|job| {
-                job.id != id
-                    && job.conflict.batch.is_some()
-                    && match job.paths {
-                        TransferPaths::Upload { .. } => uploads,
-                        TransferPaths::Download { .. } => downloads,
-                    }
-            }) {
+            if scope == ConflictScope::Future {
+                return Ok(());
+            }
+            for job in jobs
+                .iter_mut()
+                .filter(|job| job.id != id && job.conflict.batch.is_some())
+            {
                 match job.state {
+                    // An active transfer can still encounter a conflict, or a
+                    // folder scan may enqueue children that inherit its rule.
+                    State::Active(_) => job.conflict.set_rule(action),
                     State::Waiting => {
                         job.conflict.set_rule(action);
                         job.policy = DestinationPolicy::KeepExisting;
@@ -126,14 +126,6 @@ impl Store {
                         }
                     }
                     _ => {}
-                }
-            }
-            if !queue_only {
-                if uploads {
-                    file.conflict_defaults.uploads = action;
-                }
-                if downloads {
-                    file.conflict_defaults.downloads = action;
                 }
             }
             Ok(())

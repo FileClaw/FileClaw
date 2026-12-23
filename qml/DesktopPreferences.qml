@@ -796,6 +796,16 @@ EditorDialog {
                         ConflictChoice { id: downloadAction; Accessible.name: qsTr("Download file exists action") }
                         Controls.Label { text: qsTr("Uploads:") }
                         ConflictChoice { id: uploadAction; Accessible.name: qsTr("Upload file exists action") }
+                        Controls.Button {
+                            objectName: "resetConflictDefaults"
+                            Layout.columnSpan: 2
+                            text: qsTr("Ask again for all conflicts")
+                            enabled: uploadAction.currentIndex !== 0 || downloadAction.currentIndex !== 0
+                            onClicked: {
+                                uploadAction.currentIndex = 0;
+                                downloadAction.currentIndex = 0;
+                            }
+                        }
                         Hint { Layout.columnSpan: 2; text: qsTr("These defaults apply to new jobs. Files already in the queue keep their original settings.") }
                     }
                 }
