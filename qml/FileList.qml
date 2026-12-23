@@ -512,12 +512,12 @@ ColumnLayout {
             FileMenuItem { action: enqueueAction }
             FileMenuItem { action: editAction }
             Controls.MenuSeparator {}
+            FileMenuItem { action: refreshListAction }
+            Controls.MenuSeparator {}
             FileMenuItem { action: newFolderAction }
             FileMenuItem { action: newFileAction }
             FileMenuItem { action: renameAction }
             FileMenuItem { action: deleteAction }
-            Controls.MenuSeparator {}
-            FileMenuItem { action: refreshListAction }
         }
     }
 

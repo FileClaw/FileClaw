@@ -585,9 +585,9 @@ Item {
                 mouseClick(table, 80, 85, Qt.RightButton);
                 tryCompare(menu, "opened", true);
                 waitForRendering(menu.contentItem);
-                compare(menu.itemAt(4).text, "New folder");
-                compare(menu.itemAt(5).text, "New file");
-                mouseClick(menu.itemAt(5));
+                compare(menu.itemAt(6).text, "New folder");
+                compare(menu.itemAt(7).text, "New file");
+                mouseClick(menu.itemAt(7));
                 const dialog = findChild(files, "folderDialog");
                 tryCompare(dialog, "opened", true);
                 compare(dialog.title, "Create new file");
@@ -620,7 +620,7 @@ Item {
                 mouseClick(table, 80, 85, Qt.RightButton);
                 tryCompare(menu, "opened", true);
                 waitForRendering(menu.contentItem);
-                mouseClick(menu.itemAt(4));
+                mouseClick(menu.itemAt(6));
                 const dialog = findChild(files, "folderDialog");
                 tryCompare(dialog, "opened", true);
                 verify(!findChild(table, "renameEditor"));
@@ -636,7 +636,7 @@ Item {
             compare(Array.from(created.signalArguments[0]), [files.revision, "Projects"]);
             created.clear();
         }
-        // Right-clicking the list offers Refresh last; Main.qml runs F5's Refresh for it.
+        // Refresh sits between the edit and creation sections; Main.qml runs F5's Refresh for it.
         function test_refreshMenu() {
             const table = findChild(files, "columnHeader").view;
             const menu = files.contextMenu();
@@ -644,7 +644,9 @@ Item {
             mouseClick(table, 80, 85, Qt.RightButton);
             tryCompare(menu, "opened", true);
             waitForRendering(menu.contentItem);
-            const item = menu.itemAt(menu.count - 1);
+            compare(menu.itemAt(2).text, "View/Edit");
+            const item = menu.itemAt(4);
+            compare(menu.itemAt(6).text, "New folder");
             compare(item.text, "Refresh");
             compare(item.icon.name, "view-refresh");
             verify(item.enabled);
