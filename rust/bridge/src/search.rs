@@ -291,6 +291,11 @@ impl ffi::RemoteSearch {
                         tab.append_message(format!("Searching on the server: {command}"));
                     });
                 }
+                SearchEvent::OverSftp => {
+                    let _ = log.queue(|tab| {
+                        tab.append_message("Searching folder by folder over SFTP");
+                    });
+                }
                 SearchEvent::Found(found) => {
                     collect(&search, generation, &pending, |pending| {
                         pending.found.push(found);

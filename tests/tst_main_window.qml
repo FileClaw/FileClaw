@@ -355,7 +355,10 @@ Item {
             compare(names(), ["REPORT 10.md", "Report folder", "report link", "report note.md", "report.txt", "report.txt"]);
             compare(folders(), ["", "", "/a", "", "/a/deep", "/b"]);
             compare(status(), "6 entries found in " + folder);
-            compare(browser.messageLog.includes("&& find . "), files.env("SFTP_FIXTURE_SHELL") !== "", "the command is logged");
+            // The log tells how it searched.
+            const shell = files.env("SFTP_FIXTURE_SHELL") !== "";
+            tryVerify(() => browser.messageLog.includes(shell ? "&& find . " : "Searching folder by folder over SFTP"));
+            verify(!browser.messageLog.includes(shell ? "Searching folder by folder over SFTP" : "&& find . "));
             tryVerify(() => browser.messageLog.includes("Search found 6 entries"));
 
             // The options, and sorting.

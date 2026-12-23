@@ -57,8 +57,10 @@ pub struct Found {
 }
 
 pub enum SearchEvent {
-    /// The command the server runs for this search.
+    /// The command the server runs for this search. Every match comes from it then.
     Command(String),
+    /// The search reads each folder over SFTP instead.
+    OverSftp,
     Found(Found),
     /// How many folders have been read so far. A server's `find` does not say.
     Folders(usize),
@@ -201,6 +203,7 @@ impl BrowserSession {
             });
         }
 
+        report(SearchEvent::OverSftp);
         // A channel of its own keeps browsing quick while many folders are on their way.
         let own = tokio::time::timeout(Duration::from_secs(15), open_raw_session(&self.ssh)).await;
         let (sftp, at_once) = match own {

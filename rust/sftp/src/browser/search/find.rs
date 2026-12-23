@@ -148,7 +148,14 @@ impl<H: client::Handler> Search<'_, H> {
                 message = channel.wait(), if open => match message {
                     Some(ChannelMsg::Data { .. }) if plenty => {}
                     Some(ChannelMsg::Data { data }) => {
-                        for record in output.split(&data)? {
+                        let Ok(records) = output.split(&data) else {
+                            // Starting over would give the same matches again.
+                            if same {
+                                break SearchEnd::Interrupted;
+                            }
+                            return Ok(Attempt::Unusable);
+                        };
+                        for record in records {
                             if let Some(ended) = record.strip_prefix(ENDED) {
                                 status = std::str::from_utf8(ended).ok().and_then(|s| s.parse().ok());
                             } else if record == LISTED {
@@ -168,11 +175,14 @@ impl<H: client::Handler> Search<'_, H> {
                         }
                         if found + details.len() + matches.len() > MAX_FOUND {
                             plenty = true;
-                            input.eof().await?;
+                            // This fails only without a connection, which ends the search too.
+                            let _ = input.eof().await;
                         }
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        unreadable += errors.split(&data)?.iter().filter(|line| is_failure(line)).count();
+                        // A line too long to be about a folder only fails to count.
+                        let lines = errors.split(&data).unwrap_or_default();
+                        unreadable += lines.iter().filter(|line| is_failure(line)).count();
                     }
                     Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                         if !same {
@@ -336,10 +346,10 @@ impl Records {
         for part in parts {
             records.push(std::mem::replace(&mut self.rest, part.to_vec()));
         }
-        ensure!(
-            self.rest.len() <= MAX_RECORD,
-            "The server's find sent an endless name"
-        );
+        if self.rest.len() > MAX_RECORD {
+            self.rest.clear();
+            anyhow::bail!("The server's find sent an endless name");
+        }
         Ok(records)
     }
 }

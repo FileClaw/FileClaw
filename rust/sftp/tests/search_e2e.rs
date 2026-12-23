@@ -6,6 +6,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -69,11 +70,13 @@ struct Done {
     outcome: SearchOutcome,
     found: Vec<Row>,
     command: Option<String>,
+    over_sftp: bool,
 }
 
 async fn search(session: &BrowserSession, request: &SearchRequest) -> Result<Done> {
     let (_stop, stopped) = watch::channel(false);
     let (found, command) = (Mutex::new(Vec::new()), Mutex::new(None));
+    let over_sftp = AtomicBool::new(false);
     let outcome = session
         .search(request, stopped, &|event| match event {
             SearchEvent::Found(entry) => {
@@ -87,6 +90,7 @@ async fn search(session: &BrowserSession, request: &SearchRequest) -> Result<Don
                 found.lock().unwrap().push(row);
             }
             SearchEvent::Command(text) => *command.lock().unwrap() = Some(text),
+            SearchEvent::OverSftp => over_sftp.store(true, Ordering::Relaxed),
             SearchEvent::Folders(_) => {}
         })
         .await?;
@@ -96,6 +100,7 @@ async fn search(session: &BrowserSession, request: &SearchRequest) -> Result<Don
         outcome,
         found,
         command: command.into_inner().unwrap(),
+        over_sftp: over_sftp.into_inner(),
     })
 }
 
@@ -150,6 +155,7 @@ async fn both_ways_of_searching_find_the_same_entries() -> Result<()> {
     for done in [&walked, &helped, &again] {
         assert_eq!(done.outcome.end, SearchEnd::Complete);
         assert_eq!(done.outcome.unreadable, 1);
+        assert_eq!(done.over_sftp, done.command.is_none());
     }
     assert!(walked.command.is_none());
     assert_eq!(
