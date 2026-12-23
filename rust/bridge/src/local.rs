@@ -47,6 +47,16 @@ impl Default for LocalBrowserRust {
     }
 }
 
+impl LocalBrowserRust {
+    pub(super) fn directory(&self) -> Option<&LocalDirectory> {
+        self.directory.as_deref()
+    }
+
+    pub(super) fn shows_hidden(&self) -> bool {
+        self.show_hidden
+    }
+}
+
 impl ffi::LocalBrowser {
     // Transfer destinations use the resolved directory even when the panel keeps link paths.
     pub(super) fn shows_directory(&self, folder: &QString) -> bool {

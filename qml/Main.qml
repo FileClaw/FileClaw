@@ -144,6 +144,7 @@ Kirigami.ApplicationWindow {
         property bool startupSiteManager: false
         // Interface: 0 Classic, 1 Explorer, 2 Widescreen, 3 Blackboard.
         property int paneLayout: 0
+        property bool breadcrumbs: false
         // 0 above the file lists, 1 next to the transfer queue, 2 as a tab in the queue pane.
         property int logPosition: 0
         property bool swapPanes: false
@@ -456,7 +457,6 @@ Kirigami.ApplicationWindow {
         }
         sessions = restored;
         activate(startupTarget);
-        localField.text = local.path || currentTab.initialFolder;
         continueStartup();
     }
 
@@ -678,10 +678,8 @@ Kirigami.ApplicationWindow {
 
     Connections {
         target: window.local
-        function onPathChanged() { localField.text = local.path; }
         function onBusyChanged() {
             if (!local.busy) {
-                localField.text = local.path;
                 if (startupDelay.running && local.path) window.showInitialWindow();
                 Qt.callLater(window.syncHidden);
             }
@@ -705,8 +703,6 @@ Kirigami.ApplicationWindow {
             currentTab.remoteSelection = remoteFiles.selected.map(row => row.entryId);
             currentTab = tab;
             restoreForm(tab.form || [initialHost, initialUser, initialPort, initialKey, initialKey.toString() ? 1 : 0]);
-            localField.text = local.path;
-            remoteField.text = browser.remotePath;
             if (local.treePath) filesystem.navigate(local.treePath);
             filesystem.setShowHidden(desktopSettings.localHidden);
             browser.initialize_sites(siteFile);
@@ -1039,8 +1035,36 @@ Kirigami.ApplicationWindow {
         checked: desktopSettings.showQuick
         onTriggered: desktopSettings.showQuick = checked
     }
-    // The file list the user worked in last; Ctrl+F searches it.
+    // The file list of the pane the user worked in last: its list, path, tree or Quick Search.
+    // Ctrl+F, Ctrl+L and Ctrl+Shift+N act on that pane.
     property Item lastFileList: localFiles
+    onActiveFocusItemChanged: {
+        if (localPane.activeFocus) lastFileList = localFiles;
+        else if (remotePane.activeFocus) lastFileList = remoteFiles;
+    }
+    readonly property Item currentPathBar: lastFileList === remoteFiles ? remotePathBar : localPathBar
+    Controls.Action {
+        id: editPathAction
+        text: qsTr("Edit path")
+        shortcut: "Ctrl+L"
+        enabled: window.actionsReady && window.currentPathBar.enabled
+        onTriggered: window.currentPathBar.edit()
+    }
+    Controls.Action {
+        id: newFolderAction
+        text: qsTr("New folder")
+        shortcut: "Ctrl+Shift+N"
+        enabled: window.actionsReady && window.lastFileList.canCreate
+        onTriggered: window.lastFileList.startNewFolder()
+    }
+    Controls.Action {
+        id: breadcrumbsAction
+        text: qsTr("Show paths as breadcrumbs")
+        icon.name: ""
+        checkable: true
+        checked: desktopSettings.breadcrumbs
+        onTriggered: desktopSettings.breadcrumbs = checked
+    }
     // Ctrl+F opens that list's Quick Search bar, or moves to it. Pressed in the bar, it closes it.
     Controls.Action {
         id: quickSearchAction
@@ -1049,8 +1073,7 @@ Kirigami.ApplicationWindow {
         shortcut: StandardKey.Find
         enabled: window.actionsReady
         onTriggered: {
-            const list = remoteFiles.listFocused || remoteFiles.searchFocused ? remoteFiles
-                : localFiles.listFocused || localFiles.searchFocused ? localFiles : window.lastFileList;
+            const list = window.lastFileList;
             if (list.searchFocused) list.closeSearch();
             else list.openSearch();
         }
@@ -1122,7 +1145,8 @@ Kirigami.ApplicationWindow {
             spacing: Kirigami.Units.largeSpacing
             Repeater {
                 model: [sitesAction, newTab, closeTab, {text: qsTr("Next tab"), shortcut: "Ctrl+Tab"},
-                        {text: qsTr("Switch file panes"), shortcut: "F6"}, refreshAction,
+                        {text: qsTr("Switch file panes"), shortcut: "F6"}, editPathAction,
+                        newFolderAction, refreshAction,
                         reconnectAction, disconnectAction, queueProcessAction, showFailures,
                         addBookmark, manageBookmarks, settingsAction, shortcutsAction]
                 RowLayout {
@@ -1272,6 +1296,7 @@ Kirigami.ApplicationWindow {
             Controls.MenuItem { action: showLocalTreeAction }
             Controls.MenuItem { action: showRemoteTreeAction }
             Controls.MenuItem { action: showQueueAction }
+            Controls.MenuItem { action: breadcrumbsAction }
             Controls.MenuSeparator {}
             Controls.MenuItem { action: quickSearchAction }
             Controls.MenuItem { action: localHiddenAction }
@@ -1492,10 +1517,6 @@ Kirigami.ApplicationWindow {
         function onWalletCleanupChanged() {
             if (siteManager.visible && browser.walletCleanup.length > 0)
                 Qt.callLater(window.removeSavedPasswords);
-        }
-        function onRemotePathChanged() { remoteField.text = browser.remotePath; }
-        function onStatusChanged() {
-            if (browser.connected && !browser.busy) remoteField.text = browser.remotePath;
         }
     }
 
@@ -1726,39 +1747,6 @@ Kirigami.ApplicationWindow {
         Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
     }
 
-    component PathField: Controls.TextField {
-        id: path
-        required property var history
-        Layout.fillWidth: true
-        rightPadding: arrow.width
-        Controls.ToolButton {
-            id: arrow
-            anchors.right: parent.right
-            height: parent.height
-            width: height
-            icon.name: "arrow-down"
-            Accessible.name: qsTr("Recent directories")
-            onClicked: if (!path.readOnly) paths.popup(0, height)
-            Controls.Menu {
-                id: paths
-                Instantiator {
-                    model: path.history
-                    onObjectAdded: (index, object) => paths.insertItem(index, object)
-                    onObjectRemoved: (index, object) => paths.removeItem(object)
-                    delegate: Controls.MenuItem {
-                        required property string modelData
-                        text: modelData
-                        onTriggered: {
-                            if (path.readOnly) return;
-                            path.text = modelData;
-                            path.accepted();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.None
     pageStack.initialPage: Kirigami.Page {
         padding: 0
@@ -1984,6 +1972,7 @@ Kirigami.ApplicationWindow {
                         FolderPane {
                             id: localPane
                             history: window.currentTab.localVisits
+                            onPressed: window.lastFileList = localFiles
                             Controls.SplitView.minimumWidth: localPanes.orientation === Qt.Horizontal && localTreePane.visible
                                 ? localTreePane.Controls.SplitView.minimumWidth + localFiles.Controls.SplitView.minimumWidth + 5
                                 : 140
@@ -1994,12 +1983,21 @@ Kirigami.ApplicationWindow {
                                 Layout.margins: Kirigami.Units.smallSpacing
 
                                 Controls.Label { text: qsTr("Local site:"); visible: localPane.width >= 220 }
-                                PathField {
-                                    id: localField
+                                PathBar {
+                                    id: localPathBar
+                                    objectName: "localPathBar"
+                                    Layout.fillWidth: true
+                                    browser: window.local
+                                    path: window.local.path || window.currentTab.initialFolder
+                                    busy: window.local.busy
                                     readOnly: localBusy.shown
                                     history: window.currentTab.localHistory
-                                    Accessible.name: qsTr("Local path")
-                                    onAccepted: if (!local.busy) local.navigate(text)
+                                    breadcrumbs: desktopSettings.breadcrumbs
+                                    name: qsTr("Local path")
+                                    onNavigate: path => { if (!local.busy) local.navigate(path); }
+                                    onCopyPath: window.desktopServices.copyText(path)
+                                    onBreadcrumbsToggled: shown => desktopSettings.breadcrumbs = shown
+                                    onLeave: localFiles.focusList()
                                 }
                             }
 
@@ -2073,8 +2071,7 @@ Kirigami.ApplicationWindow {
 
                                 FileList {
                                     id: localFiles
-                                    onListFocusedChanged: if (listFocused) window.lastFileList = localFiles
-                                    onSearchFocusedChanged: if (searchFocused) window.lastFileList = localFiles
+                                    objectName: "localFiles"
                                     Controls.SplitView.minimumHeight: 128
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true
@@ -2124,6 +2121,7 @@ Kirigami.ApplicationWindow {
                         FolderPane {
                             id: remotePane
                             history: window.currentTab.remoteVisits
+                            onPressed: window.lastFileList = remoteFiles
                             Controls.SplitView.fillWidth: true
                             Controls.SplitView.fillHeight: true
                             Controls.SplitView.minimumWidth: remotePanes.orientation === Qt.Horizontal && remoteTreePane.visible
@@ -2137,11 +2135,20 @@ Kirigami.ApplicationWindow {
                                 enabled: browser.connected && !browser.mutating
 
                                 Controls.Label { text: qsTr("Remote site:"); visible: remotePane.width >= 220 }
-                                PathField {
-                                    id: remoteField
+                                PathBar {
+                                    id: remotePathBar
+                                    objectName: "remotePathBar"
+                                    Layout.fillWidth: true
+                                    browser: window.browser
+                                    path: window.browser.remotePath
+                                    busy: window.browser.busy
                                     history: window.currentTab.remoteHistory
-                                    Accessible.name: qsTr("Remote path")
-                                    onAccepted: browser.navigate(text)
+                                    breadcrumbs: desktopSettings.breadcrumbs
+                                    name: qsTr("Remote path")
+                                    onNavigate: path => window.browser.navigate(path)
+                                    onCopyPath: window.desktopServices.copyText(path)
+                                    onBreadcrumbsToggled: shown => desktopSettings.breadcrumbs = shown
+                                    onLeave: remoteFiles.focusList()
                                 }
                             }
 
@@ -2238,8 +2245,7 @@ Kirigami.ApplicationWindow {
 
                                 FileList {
                                     id: remoteFiles
-                                    onListFocusedChanged: if (listFocused) window.lastFileList = remoteFiles
-                                    onSearchFocusedChanged: if (searchFocused) window.lastFileList = remoteFiles
+                                    objectName: "remoteFiles"
                                     Controls.SplitView.minimumHeight: 128
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true

@@ -303,6 +303,7 @@ ColumnLayout {
         }
     }
 
+    readonly property bool canCreate: canEdit && !activeEditor && !dialogOpen
     function startNewFolder() {
         startNewEntry(false);
     }

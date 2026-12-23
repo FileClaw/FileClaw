@@ -175,11 +175,59 @@ Item {
         SignalSpy { id: modified; target: editor; signalName: "modified" }
         SignalSpy { id: remoteLinks; target: editTab; signalName: "linkResolved" }
         SignalSpy { id: localLinks; target: disk; signalName: "linkResolved" }
+        SignalSpy { id: completions; target: editTab; signalName: "pathCompleted" }
         property var readyPaths: []
         property var discardedPaths: []
         property var uploadedNames: []
 
         function init() { if (!root.ready) skip(root.skipReason); }
+
+        // Tab in the remote path field, with folders the server lists.
+        function test_completePath() {
+            const scratch = files.scratch();
+            const base = root.fixture + "/remote/" + root.randomName("complete-");
+            verify(files.makeDirectory(base + "/Movies/New"));
+            verify(files.makeDirectory(base + "/Music"));
+            verify(files.makeDirectory(base + "/.hidden"));
+            verify(files.write(base + "/Mono.txt", ""));
+            verify(files.symlink("Movies", base + "/Shows"));
+            root.connect(editTab, scratch);
+            tryVerify(() => editTab.connected && !editTab.busy, 20000);
+            editTab.navigate(base);
+            tryVerify(() => editTab.remotePath === base && !editTab.busy, 20000);
+            const status = editTab.status;
+
+            function complete(text) {
+                completions.clear();
+                editTab.complete_path(7, text);
+                verify(!editTab.busy, "completion leaves the pane alone");
+                tryCompare(completions, "count", 1, 20000);
+                const [request, common, matches] = completions.signalArguments[0];
+                compare(request, 7);
+                return [common, Array.from(matches)];
+            }
+            compare(complete(base + "/M"), [base + "/M", [base + "/Movies", base + "/Music"]]);
+            compare(complete(base + "/mu"), [base + "/Music", [base + "/Music"]]);
+            compare(complete("Movies/"), ["Movies/New", ["Movies/New"]]);
+            compare(complete("Sh"), ["Shows", ["Shows"]], "a link to a folder");
+            compare(complete(base + "/."), [base + "/.hidden", [base + "/.hidden"]]);
+            compare(complete(base + "/missing/x"), ["", []]);
+            compare(editTab.status, status);
+
+            // A newer request replaces one still waiting, and disconnecting drops it.
+            completions.clear();
+            editTab.complete_path(8, base + "/Mo");
+            editTab.complete_path(9, base + "/Mu");
+            tryVerify(() => completions.count > 0 && completions.signalArguments[completions.count - 1][0] === 9, 20000);
+            completions.clear();
+            editTab.complete_path(10, base + "/Mo");
+            editTab.disconnect();
+            wait(300);
+            compare(completions.count, 0);
+            editTab.complete_path(11, base + "/Mo");
+            compare(completions.signalArguments[0][0], 11, "answers at once without a connection");
+            files.remove(base);
+        }
 
         function test_remoteEditRoundTrip() {
             const scratch = files.scratch();

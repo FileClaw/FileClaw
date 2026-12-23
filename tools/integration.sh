@@ -22,7 +22,9 @@ bin=${CARGO_TARGET_DIR:-target}/debug
 "$bin/sftp-check"
 cargo test --locked -p fileclaw-sftp --test links_e2e --test resume_e2e --test transfer_options_e2e -- --ignored --test-threads 1
 cargo test --locked -p fileclaw-sftp --test password_login signs_via_isolated_ssh_agent -- --ignored
-"$bin/qml_tests" -input tests/tst_sftp_fixture.qml | tee "$work/results"
-grep -q '0 failed, 0 skipped' "$work/results"
+for tests in tst_sftp_fixture tst_main_window; do
+    "$bin/qml_tests" -input "tests/$tests.qml" | tee "$work/results"
+    grep -q '0 failed, 0 skipped' "$work/results"
+done
 bash tools/upload-compat.sh
 bash tools/proxy-check.sh

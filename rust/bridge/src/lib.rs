@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 mod authentication;
 mod collation;
+mod completion;
 mod desktop;
 mod desktop_services;
 mod desktop_session;
@@ -383,6 +384,20 @@ mod ffi {
         ) -> bool;
         #[qinvokable]
         fn navigate(self: Pin<&mut ConnectionBrowser>, path: &QString);
+        /// Looks up folder names that complete a typed path. `pathCompleted` answers with the
+        /// same request number; a newer request replaces one still waiting for the server.
+        #[qinvokable]
+        fn complete_path(self: Pin<&mut ConnectionBrowser>, request: i32, text: &QString);
+        /// `common` is the text extended as far as every match agrees. No matches also stands
+        /// for a folder that could not be read.
+        #[qsignal]
+        #[cxx_name = "pathCompleted"]
+        fn path_completed(
+            self: Pin<&mut ConnectionBrowser>,
+            request: i32,
+            common: &QString,
+            matches: &QStringList,
+        );
         #[qinvokable]
         fn enter_directory(self: Pin<&mut ConnectionBrowser>, entry_id: &QString);
         #[qinvokable]
@@ -536,6 +551,17 @@ mod ffi {
         fn shows_directory(self: &LocalBrowser, folder: &QString) -> bool;
         #[qinvokable]
         fn navigate(self: Pin<&mut LocalBrowser>, path: &QString);
+        /// As `ConnectionBrowser.complete_path`, for local folders.
+        #[qinvokable]
+        fn complete_path(self: Pin<&mut LocalBrowser>, request: i32, text: &QString);
+        #[qsignal]
+        #[cxx_name = "pathCompleted"]
+        fn local_path_completed(
+            self: Pin<&mut LocalBrowser>,
+            request: i32,
+            common: &QString,
+            matches: &QStringList,
+        );
         #[qinvokable]
         fn enter_directory(self: Pin<&mut LocalBrowser>, entry_id: &QString);
         #[qinvokable]
@@ -655,6 +681,8 @@ pub struct ConnectionBrowserRust {
     raw_listing: bool,
     request: u64,
     task: Option<JoinHandle<()>>,
+    /// The path completion waiting for the server.
+    completion: Option<JoinHandle<()>>,
     session: Option<Arc<BrowserSession>>,
     last_connection: Option<ConnectionOptions>,
     host_answer: Option<oneshot::Sender<TrustDecision>>,
@@ -704,6 +732,12 @@ pub struct ConnectionBrowserRust {
 }
 
 impl ConnectionBrowserRust {
+    fn stop_completion(&mut self) {
+        if let Some(task) = self.completion.take() {
+            task.abort();
+        }
+    }
+
     fn remote_source(&self, id: &QString) -> anyhow::Result<(RemotePath, EntryKind, Option<u64>)> {
         let entry = self.entries.entry(id)?;
         if entry.kind == EntryKind::Link {
@@ -795,6 +829,7 @@ impl Default for ConnectionBrowserRust {
             raw_listing: false,
             request: 0,
             task: None,
+            completion: None,
             session: None,
             last_connection: None,
             host_answer: None,
@@ -843,6 +878,7 @@ impl Default for ConnectionBrowserRust {
 impl Drop for ConnectionBrowserRust {
     fn drop(&mut self) {
         self.transfers.cancel_active();
+        self.stop_completion();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -1108,6 +1144,7 @@ impl ffi::ConnectionBrowser {
         self.as_mut().rust_mut().active_upload_workers = 1;
         self.as_mut().rust_mut().active_parallel = Default::default();
         self.as_mut().abort_request();
+        self.as_mut().rust_mut().stop_completion();
         // The global queue retains the session until its workers finish cancellation.
         if !*self.can_reconnect() {
             self.as_mut().rust_mut().last_connection = None;
