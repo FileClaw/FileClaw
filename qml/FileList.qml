@@ -56,7 +56,6 @@ ColumnLayout {
 
     property var dropPath: null
     readonly property alias dragIds: dragItem.ids
-    readonly property alias dragDescription: dragItem.description
     signal droppedEntries(var ids, string source, string target)
     signal dropFailed(string message)
     // Select and scroll to an entry once its listing is sorted and in the table.
@@ -559,7 +558,6 @@ ColumnLayout {
         width: 1
         height: 1
         property var ids: []
-        property string description
         Drag.source: fileList
         Drag.supportedActions: Qt.CopyAction
         Drag.proposedAction: Qt.CopyAction
@@ -769,10 +767,6 @@ ColumnLayout {
                         if (!cell.selected) fileList.selectRow(cell.row, Qt.NoModifier);
                         if (!fileList.canTransferSelection) return;
                         dragItem.ids = fileList.selected.map(row => row.entryId);
-                        const count = dragItem.ids.length;
-                        dragItem.description = fileList.selected.every(row => row.kind === "File")
-                            ? (count === 1 ? qsTr("1 file") : qsTr("%1 files").arg(count))
-                            : fileList.itemCount(count);
                         dragItem.Drag.active = true;
                     }
                     onReleased: if (dragItem.Drag.active) dragItem.Drag.drop()

@@ -528,7 +528,7 @@ Item {
             const local = findChild(sorter, "columnHeader").view;
             const upload = createTemporaryObject(spy, this, {target: files, signalName: "droppedEntries"});
             const download = createTemporaryObject(spy, this, {target: sorter, signalName: "droppedEntries"});
-            function dragBetweenRows(source, destination, path, area, description = "1 file") {
+            function dragBetweenRows(source, destination, path, area) {
                 const from = source.mapToItem(sorter, 15, 8);
                 const to = destination.mapToItem(sorter, 46, 10);
                 mousePress(sorter, from.x, from.y);
@@ -538,7 +538,6 @@ Item {
                 mouseMove(sorter, to.x, to.y, 20, Qt.LeftButton);
                 tryCompare(area, "showing", true);
                 compare(area.path, path);
-                compare(area.description, description);
                 const hotspot = area.mapToItem(sorter, area.drag.x, area.drag.y);
                 verify(Math.abs(hotspot.x - to.x) <= 1 && Math.abs(hotspot.y - to.y) <= 1);
                 compare(!!area.rowItem, path !== "/data");
@@ -564,7 +563,7 @@ Item {
             sorter.selectRow(2, Qt.NoModifier);
             sorter.selectRow(3, Qt.ControlModifier);
             dragBetweenRows(local.itemAtCell(Qt.point(0, 2)), trees.remoteView.itemAtIndex(0),
-                "/media", findChild(trees.remoteView, "transferDropArea"), "2 files");
+                "/media", findChild(trees.remoteView, "transferDropArea"));
             compare(upload.signalArguments[1][0].length, 2);
             compare(upload.signalArguments[1][2], "tree:7:1");
             dragBetweenRows(remote.itemAtCell(Qt.point(0, 2)), trees.localView.itemAtCell(Qt.point(0, 0)),

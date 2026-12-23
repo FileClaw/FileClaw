@@ -1,7 +1,6 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
-import QtQuick.Controls as Controls
 import org.kde.kirigami as Kirigami
 
 // A viewport shared by file lists and directory trees. Only the drop queues work.
@@ -27,7 +26,6 @@ DropArea {
     enabled: receiver.dragEnabled && receiver.canTransfer
     property string key: ""
     property string path: ""
-    property string description: ""
     property Item rowItem: null
     readonly property bool showing: enabled && containsDrag && path.length > 0
     function allowed(event) {
@@ -46,7 +44,6 @@ DropArea {
             event.accepted = false;
             return;
         }
-        description = event.source ? event.source.dragDescription : receiver.itemCount(event.urls.length);
         track(event.x, event.y);
         event.accept(Qt.CopyAction);
     }
@@ -96,26 +93,5 @@ DropArea {
         color: area.rowItem ? Qt.alpha(Kirigami.Theme.highlightColor, 0.22) : "transparent"
         border.width: 2
         border.color: Kirigami.Theme.focusColor
-    }
-    Controls.Label {
-        id: preview
-        objectName: "dropPreview"
-        parent: area.Controls.Overlay.overlay ?? area
-        visible: area.showing
-        z: 100
-        readonly property point cursor: area.mapToItem(parent, area.drag.x, area.drag.y)
-        width: Math.min(implicitWidth, parent.width - 16, Kirigami.Units.gridUnit * 36)
-        x: Math.max(8, Math.min(cursor.x + 14, parent.width - width - 8))
-        y: cursor.y + height + 24 < parent.height ? cursor.y + 18 : cursor.y - height - 18
-        padding: Kirigami.Units.largeSpacing
-        wrapMode: Text.WrapAnywhere
-        textFormat: Text.PlainText
-        text: (area.receiver.remote ? qsTr("Upload %1 to") : qsTr("Download %1 to"))
-            .arg(area.description) + "\n" + area.path + (area.path.endsWith("/") ? "" : "/")
-        background: Rectangle {
-            color: Kirigami.Theme.backgroundColor
-            border.color: Kirigami.Theme.focusColor
-            radius: 4
-        }
     }
 }
