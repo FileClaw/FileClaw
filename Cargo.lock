@@ -750,7 +750,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "fileclaw"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "fileclaw-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "fileclaw-sftp",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "fileclaw-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "zbus",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "fileclaw-qml-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "fileclaw-sftp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "fileclaw_bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cxx",
