@@ -82,6 +82,7 @@ Kirigami.ApplicationWindow {
 
     Settings {
         id: desktopSettings
+        objectName: "desktopSettings"
         category: "Desktop"
         property int windowWidth: 1040
         property int windowHeight: 760
@@ -449,7 +450,7 @@ Kirigami.ApplicationWindow {
             if (recent) {
                 tab.label = recent.label;
                 tab.form = [recent.host, recent.user, recent.port, recent.key, recent.useKey ? 1 : 0];
-                if (tab === firstTab) restoreForm(tab.form);
+                if (tab === firstTab) quickBar.restoreForm(tab.form);
             }
             if (desktopSettings.restoreSite) tab.profile = saved[i].site;
             if (saved[i].connect) startup.push({ tab: tab, site: saved[i].site });
@@ -661,7 +662,6 @@ Kirigami.ApplicationWindow {
     property var currentTab: firstTab
     readonly property var browser: currentTab.net
     readonly property var local: currentTab.disk
-    property url keyFile: initialKey
 
     // The busy states the window shows. A quick directory read, such as a refresh, ends before
     // they turn on, so the toolbar and status line don't flash. Connecting and changes to the
@@ -687,22 +687,13 @@ Kirigami.ApplicationWindow {
         function onTreePathChanged() { if (local.treePath) window.filesystem.navigate(local.treePath); }
     }
 
-    function restoreForm(form) {
-        hostField.text = form[0];
-        usernameField.text = form[1];
-        portField.text = form[2];
-        keyFile = form[3];
-        passwordField.clear();
-        useKey = Boolean(form[4]);
-    }
-
     function activate(tab) {
         if (currentTab !== tab) {
-            currentTab.form = [hostField.text, usernameField.text, portField.text, keyFile, useKey];
+            currentTab.form = quickBar.form();
             currentTab.localSelection = localFiles.selected.map(row => row.entryId);
             currentTab.remoteSelection = remoteFiles.selected.map(row => row.entryId);
             currentTab = tab;
-            restoreForm(tab.form || [initialHost, initialUser, initialPort, initialKey, initialKey.toString() ? 1 : 0]);
+            quickBar.restoreForm(tab.form || [initialHost, initialUser, initialPort, initialKey, initialKey.toString() ? 1 : 0]);
             if (local.treePath) filesystem.navigate(local.treePath);
             filesystem.setShowHidden(desktopSettings.localHidden);
             browser.initialize_sites(siteFile);
@@ -729,7 +720,7 @@ Kirigami.ApplicationWindow {
             tab.openInitialFolder(window.initialLocalPath);
             window.sessions = window.sessions.concat([tab]);
             window.activate(tab);
-            hostField.forceActiveFocus();
+            quickBar.focusHost();
         }
     }
     Controls.Action {
@@ -808,11 +799,8 @@ Kirigami.ApplicationWindow {
     readonly property bool canTransfer: queueOwner.queueReady && browser.connected && browser.remotePath.length > 0
         && !browser.busy && !local.busy && !localFiles.sorting && !remoteFiles.sorting && local.path.length > 0
 
-    property bool useKey: initialKey.toString().length > 0
     function connectNow() {
-        const request = { quick: [hostField.text, usernameField.text, portField.text, window.keyFile, useKey, passwordField.text] };
-        passwordField.clear();
-        connectWhere(request);
+        connectWhere({ quick: quickBar.form().concat(quickBar.password) });
     }
 
     // Saved-site and Quickconnect connections follow the "already connected" setting
@@ -837,13 +825,16 @@ Kirigami.ApplicationWindow {
         }
         if (request.site !== undefined) return browser.connect_site(request.site, window.trustDirectory);
         const q = request.quick;
-        if (newTabFirst) restoreForm([q[0], q[1], q[2], q[3], q[4] ? 1 : 0]);
+        // Only now: a cancelled "Already connected" dialog leaves the password in its field.
+        quickBar.clearPassword();
+        if (newTabFirst) quickBar.restoreForm([q[0], q[1], q[2], q[3], q[4] ? 1 : 0]);
         browser.connect_to(q[0], q[1], q[2], q[3], q[4], q[5], window.trustDirectory);
         return true;
     }
 
     Controls.Dialog {
         id: alreadyConnectedDialog
+        objectName: "alreadyConnectedDialog"
         parent: Controls.Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(480, parent.width - 32)
@@ -874,16 +865,10 @@ Kirigami.ApplicationWindow {
         }
     }
 
-    function selectQuickKey(file) {
-        passwordField.clear();
-        keyFile = file;
-        useKey = true;
-    }
-
     FileDialog {
         id: keyPicker
         title: qsTr("Choose an SSH private key")
-        onAccepted: window.selectQuickKey(selectedFile)
+        onAccepted: quickBar.selectKey(selectedFile)
     }
 
     // Site Manager is built when first used; the window needs only its site list before then.
@@ -1788,137 +1773,21 @@ Kirigami.ApplicationWindow {
                 }
             }
 
-            RowLayout {
+            QuickconnectBar {
+                id: quickBar
+                objectName: "quickBar"
                 Layout.fillWidth: true
-                Layout.margins: Kirigami.Units.smallSpacing
                 visible: desktopSettings.showQuick
                 enabled: !browser.mutating && (!browser.busy || browser.connected)
-
-                Controls.Label { text: qsTr("Host:") }
-                Controls.TextField {
-                    id: hostField
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 85
-                    Layout.maximumWidth: 220
-                    focus: true
-                    text: window.initialHost
-                    placeholderText: qsTr("SFTP")
-                    Accessible.name: qsTr("SFTP host")
-                    onTextEdited: passwordField.clear()
-                    onAccepted: window.connectNow()
-                }
-                Controls.Label { text: qsTr("Username:") }
-                Controls.TextField {
-                    id: usernameField
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 68
-                    Layout.maximumWidth: 130
-                    text: window.initialUser
-                    Accessible.name: qsTr("Username")
-                    onAccepted: window.connectNow()
-                }
-                Controls.Label { text: window.useKey ? qsTr("Key file:") : qsTr("Password:") }
-                Controls.TextField {
-                    id: passwordField
-                    visible: !window.useKey
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 68
-                    Layout.maximumWidth: 130
-                    echoMode: TextInput.Password
-                    Accessible.name: qsTr("Password")
-                    onAccepted: window.connectNow()
-                }
-                PrivateKeySelector {
-                    id: quickKey
-                    visible: window.useKey && files.length > 0
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 68
-                    Layout.preferredWidth: 130
-                    Layout.maximumWidth: 165
-                    compact: true
-                    Accessible.name: qsTr("Quickconnect private key")
-                    files: window.privateKeyFiles
-                    selectedFile: window.keyFile
-                    onSelected: file => window.selectQuickKey(file)
-                }
-                Controls.Button {
-                    visible: window.useKey && !quickKey.visible
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 68
-                    Layout.maximumWidth: 130
-                    text: window.keyFile.toString().split("/").pop()
-                    onClicked: keyPicker.open()
-                }
-                Controls.Label { text: qsTr("Port:") }
-                Controls.TextField {
-                    id: portField
-                    Layout.preferredWidth: 65
-                    text: window.initialPort
-                    placeholderText: "22"
-                    Accessible.name: qsTr("Port")
-                    inputMethodHints: Qt.ImhDigitsOnly
-                    onAccepted: window.connectNow()
-                }
-                Controls.Button {
-                    text: qsTr("Quickconnect")
-                    onClicked: window.connectNow()
-                }
-                Controls.ToolButton {
-                    icon.name: "arrow-down"
-                    Accessible.name: qsTr("Quickconnect options and history")
-                    onClicked: recentMenu.popup(width - recentMenu.width, height)
-
-                    Controls.Menu {
-                        id: recentMenu
-
-                        Instantiator {
-                            model: Array.from(browser.recentSites || [])
-                            onObjectAdded: (index, object) => recentMenu.insertItem(index, object)
-                            onObjectRemoved: (index, object) => recentMenu.removeItem(object)
-                            delegate: Controls.MenuItem {
-                                required property var modelData
-                                text: modelData.label
-                                onTriggered: {
-                                    hostField.text = modelData.host;
-                                    usernameField.text = modelData.user;
-                                    portField.text = modelData.port;
-                                    window.keyFile = modelData.key;
-                                    passwordField.clear();
-                                    window.useKey = modelData.useKey;
-                                    hostField.forceActiveFocus();
-                                }
-                            }
-                        }
-                        Controls.MenuSeparator { visible: window.privateKeyFiles.length > 0 && browser.recentSites.length > 0 }
-                        Repeater {
-                            model: window.privateKeyFiles
-                            Controls.MenuItem {
-                                required property string modelData
-                                readonly property string path: quickKey.pathFor(modelData)
-                                text: path.replace(/&/g, "&&")
-                                icon.name: "dialog-password"
-                                checkable: true
-                                checked: window.useKey && quickKey.currentPath === path
-                                onTriggered: window.selectQuickKey(modelData)
-                            }
-                        }
-                        Controls.MenuItem {
-                            text: qsTr("Choose key file…")
-                            onTriggered: keyPicker.open()
-                        }
-                        Controls.MenuItem {
-                            text: qsTr("Use password")
-                            enabled: window.useKey
-                            onTriggered: { window.useKey = false; passwordField.forceActiveFocus(); }
-                        }
-                        Controls.MenuSeparator {}
-                        Controls.MenuItem {
-                            enabled: browser.recentSites.length > 0
-                            text: qsTr("Clear Quickconnect history")
-                            onTriggered: browser.clear_recent_sites()
-                        }
-                    }
-                }
+                browser: window.browser
+                privateKeyFiles: window.privateKeyFiles
+                host: window.initialHost
+                user: window.initialUser
+                port: window.initialPort
+                keyFile: window.initialKey
+                useKey: window.initialKey.toString().length > 0
+                onSubmitted: window.connectNow()
+                onChooseKey: keyPicker.open()
             }
 
             Controls.SplitView {

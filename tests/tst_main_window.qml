@@ -4,7 +4,7 @@ import FileClaw.Bridge
 import FileClaw.Testing
 import "../qml"
 
-// The path shortcuts in the real main window, which act on the pane in use. The remote half
+// Quickconnect and the path shortcuts in the real main window. The remote half
 // needs the server from tools/sftp-fixture.sh, as in tst_sftp_fixture.qml.
 Item {
     id: root
@@ -44,7 +44,7 @@ Item {
 
     TestCase {
         id: test
-        name: "MainWindowPaths"
+        name: "MainWindow"
         when: windowShown
 
         property var app
@@ -150,13 +150,50 @@ Item {
         function test_3_remotePane() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
             const browser = app.browser;
-            app.connectNow();
+            const bar = findChild(app.contentItem, "quickBar");
+            const host = findChild(bar, "quickHost");
+
+            // An invalid port connects nothing.
+            bar.port = "0";
+            mouseClick(findChild(bar, "quickconnectButton"));
+            verify(!browser.busy && bar.errors.port.length > 0);
+            verify(findChild(bar, "quickPort").activeFocus);
+
+            // A URL opens its folder after connecting.
+            bar.port = "";
+            bar.user = "";
+            bar.host = "sftp://" + files.env("USER") + "@127.0.0.1:" + root.port + root.scratch + "/remote/Movies";
+            host.forceActiveFocus();
+            keyClick(Qt.Key_Return);
+            compare(bar.port, root.port);
             tryVerify(() => browser.hostPrompt.length > 0, 20000);
-            browser.accept_host(true, false);
+            browser.accept_host(true, true);
             tryVerify(() => browser.connected && !browser.busy, 20000);
+            compare(browser.remotePath, root.scratch + "/remote/Movies");
+
+            // A folder that is not there opens the start folder.
+            browser.disconnect();
+            bar.host = "127.0.0.1/no/such/folder";
+            mouseClick(findChild(bar, "quickconnectButton"));
+            tryVerify(() => browser.connected && !browser.busy && browser.remotePath.length > 0, 20000);
+            verify(browser.messageLog.includes("/no/such/folder"));
+
             browser.navigate(root.scratch + "/remote");
             tryVerify(() => browser.remotePath === root.scratch + "/remote" && !browser.busy, 20000);
             usePane(remoteBar, remoteList, browser, () => browser.remotePath);
+
+            // Cancelling the question about the open connection keeps the password.
+            findChild(app, "desktopSettings").alreadyConnected = 0;
+            bar.useKey = false;
+            bar.password = "secret";
+            mouseClick(findChild(bar, "quickconnectButton"));
+            const dialog = findChild(app, "alreadyConnectedDialog");
+            tryCompare(dialog, "opened", true);
+            dialog.reject();
+            tryCompare(dialog, "visible", false);
+            compare(bar.password, "secret");
+            verify(browser.connected);
+            bar.clearPassword();
 
             // Pressing the mouse in a pane is enough, wherever the focus is.
             localList.focusList();

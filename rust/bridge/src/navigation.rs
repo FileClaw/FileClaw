@@ -252,10 +252,18 @@ impl ffi::ConnectionBrowser {
         let keep_links = self.rust().keep_link_paths;
         let qt_thread = self.qt_thread();
         let task = runtime.spawn(async move {
+            let start = target.as_bytes() == b".";
             let result = session.directory(target, keep_links).await;
-            let _ = qt_thread.queue(move |object| {
-                if object.rust().request == request {
-                    object.apply_listing(result, None);
+            let _ = qt_thread.queue(move |mut object| {
+                if object.rust().request != request {
+                    return;
+                }
+                // The first folder, from an address or a site, may be missing. The error is
+                // logged and the server's start folder opens instead.
+                let retry = !start && result.is_err() && object.remote_path().is_empty();
+                object.as_mut().apply_listing(result, None);
+                if retry {
+                    object.load(RemotePath::from("."));
                 }
             });
         });

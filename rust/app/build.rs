@@ -27,6 +27,7 @@ const QML: &[&str] = &[
     "qml/PathBar.qml",
     "qml/PrivateKeySelector.qml",
     "qml/QuickSearch.qml",
+    "qml/QuickconnectBar.qml",
     "qml/ProxyCredentials.qml",
     "qml/ProxySettings.qml",
     "qml/QueueCompletion.qml",

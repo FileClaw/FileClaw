@@ -9,8 +9,8 @@ use cxx_qt_lib::{
 };
 use fileclaw_sftp::RemoteEntry;
 use fileclaw_sftp::browser::{
-    Authentication, BrowserSession, DialOptions, Endpoint, KeyPreferences, LinkTarget, Prompt,
-    RemotePath, Secret, TrustDecision,
+    Authentication, BrowserSession, DialOptions, KeyPreferences, LinkTarget, Prompt, RemotePath,
+    Secret, TrustDecision,
 };
 use fileclaw_sftp::files::{Entry, EntryKind, FileChange, is_basename};
 use fileclaw_sftp::proxy::{Proxy, ProxyKind};
@@ -35,6 +35,7 @@ mod local_filesystem;
 mod messages;
 mod navigation;
 mod qt;
+mod quickconnect;
 mod remote_tree;
 mod secret_store;
 mod sites;
@@ -352,6 +353,20 @@ mod ffi {
             id: &QString,
             trust_directory: &QString,
         ) -> bool;
+
+        /// Splits a Quickconnect address, such as `sftp://user@host:port/folder`, into `host`
+        /// with any folder after it, and `user`, `password` and `port` where given. `url` is
+        /// set for a URL. Empty when it cannot be split.
+        #[qinvokable]
+        fn split_address(self: &ConnectionBrowser, text: &QString) -> QVariant;
+        /// What stops a Quickconnect, under `host`, `user` and `port`. Empty when nothing does.
+        #[qinvokable]
+        fn quickconnect_errors(
+            self: &ConnectionBrowser,
+            address: &QString,
+            user: &QString,
+            port: &QString,
+        ) -> QVariant;
 
         #[qinvokable]
         fn connect_to(
@@ -913,14 +928,15 @@ impl ffi::ConnectionBrowser {
         if *self.mutating() {
             return;
         }
-        let endpoint =
-            match Endpoint::parse(&address.to_string(), &user.to_string(), &port.to_string()) {
-                Ok(endpoint) => endpoint,
-                Err(error) => {
-                    self.report(format!("Error · {error}"));
-                    return;
-                }
-            };
+        let (endpoint, remote_start) = match quickconnect::Address::parse(&address.to_string())
+            .and_then(|address| address.endpoint(&user.to_string(), &port.to_string()))
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.report(format!("Error · {error}"));
+                return;
+            }
+        };
         let authentication = if use_key {
             let Some(path) = key_file.to_local_file().filter(|path| !path.is_empty()) else {
                 self.report("Error · Select a local private key file");
@@ -939,7 +955,7 @@ impl ffi::ConnectionBrowser {
             endpoint,
             authentication,
             trust_directory: PathBuf::from(trust_directory),
-            remote_start: RemotePath::from("."),
+            remote_start,
             local_start: String::new(),
             site_limit: None,
             upload_workers: 1,
