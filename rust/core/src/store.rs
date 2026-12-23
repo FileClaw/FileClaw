@@ -5,6 +5,7 @@ mod conflicts;
 pub use conflicts::ConflictScope;
 mod journal;
 use journal::{append, persist, replay};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -612,9 +613,35 @@ struct Snapshot {
     journal_entries: usize,
 }
 
+/// Holds the lock that keeps two instances from sharing a queue.
+struct QueueLock(OwnedFd);
+
+impl QueueLock {
+    fn acquire(directory: &Path) -> Result<Self> {
+        let file = rustix::fs::open(
+            directory.join("queue.lock"),
+            OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .context("Opening the transfer queue lock")?;
+        rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).context(
+            "Locking the transfer queue. Close the other instance and reopen this window",
+        )?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for QueueLock {
+    /// Closing the file is not enough: a child process being started holds a copy of
+    /// it until its exec, and the lock lasts until every copy is closed.
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 pub struct Store {
     directory: PathBuf,
-    _lock: File,
+    _lock: QueueLock,
     writer: Mutex<()>,
     snapshot: Mutex<Snapshot>,
 }
@@ -630,15 +657,7 @@ impl Store {
             .mode(0o700)
             .create(&directory)
             .context("Creating the queue data directory")?;
-        let lock = rustix::fs::open(
-            directory.join("queue.lock"),
-            OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .context("Opening the transfer queue lock")?;
-        rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).context(
-            "Locking the transfer queue. Close the other instance and reopen this window",
-        )?;
+        let lock = QueueLock::acquire(&directory)?;
 
         let mut file = match File::open(directory.join("queue.json")) {
             Ok(file) => serde_json::from_reader(BufReader::new(file))
@@ -718,7 +737,7 @@ impl Store {
         }
         Ok(Self {
             directory,
-            _lock: File::from(lock),
+            _lock: lock,
             writer: Mutex::new(()),
             snapshot: Mutex::new(Snapshot {
                 index: Arc::new(JobIndex::build(&file.jobs)),
@@ -1372,6 +1391,21 @@ mod tests {
             store.record(id, JournalEvent::Publishing)?;
         }
         std::process::exit(42)
+    }
+
+    #[test]
+    fn dropping_the_store_unlocks_a_queue_whose_lock_file_a_child_still_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        // Shares the lock the way a forked child does before its exec.
+        let inherited = store._lock.0.try_clone().unwrap();
+        assert!(Store::open(directory.path().to_owned()).is_err());
+        drop(store);
+
+        let store = Store::open(directory.path().to_owned()).unwrap();
+        drop(inherited);
+        assert!(Store::open(directory.path().to_owned()).is_err());
+        drop(store);
     }
 
     #[test]
