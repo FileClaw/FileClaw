@@ -57,6 +57,13 @@ impl<Name: Clone> Snapshot<Name> {
             .map(|index| self.entry_id(index))
     }
 
+    pub fn contains(&self, name: &Name) -> bool
+    where
+        Name: PartialEq,
+    {
+        self.entries.iter().any(|entry| entry.name == *name)
+    }
+
     pub fn entry(&self, id: &QString) -> Result<&Entry<Name>> {
         let id = id.to_string();
         let (revision, index) = id.split_once(':').context("Invalid entry selection")?;

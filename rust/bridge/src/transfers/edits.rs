@@ -1,5 +1,5 @@
 use super::*;
-use fileclaw_core::edits::Event;
+use fileclaw_core::edits::{Edit, Event};
 
 impl ffi::ConnectionBrowser {
     // QML supplies a distinct live browser tab. Only copy its data on the GUI thread.
@@ -134,12 +134,105 @@ impl ffi::ConnectionBrowser {
         }
     }
 
-    pub(crate) fn unuploaded_edit_names(&self) -> QStringList {
-        let mut names = QStringList::default();
-        for name in self.rust().transfers.edits.unuploaded_names() {
-            names.append(QString::from(name));
+    // QML supplies a distinct live browser tab. Only read its listing on the GUI thread.
+    pub(crate) unsafe fn existing_edit(&self, tab: *mut Self, id: &QString) -> QVariant {
+        let Some(tab) = (unsafe { tab.as_ref() }) else {
+            return QVariant::default();
+        };
+        let state = tab.rust();
+        let (Some(session), Ok(entry)) = (&state.session, state.entries.entry(id)) else {
+            return QVariant::default();
+        };
+        let remote = state.current_path.join(&entry.name);
+        let edits = &self.rust().transfers.edits;
+        let Some(edit) = edits.existing(session.identity(), &remote) else {
+            return QVariant::default();
+        };
+        let mut row = QMap::<QMapPair_QString_QVariant>::default();
+        for (key, value) in [
+            ("edit", edit.id.to_string()),
+            ("name", edit.name.clone()),
+            ("local", edit.local.to_string_lossy().into_owned()),
+        ] {
+            row.insert(QString::from(key), QVariant::from(&QString::from(value)));
         }
-        names
+        for (key, value) in [
+            ("downloaded", edit.downloaded()),
+            ("canReopen", edit.local.is_file()),
+            ("canDiscard", edit.can_discard()),
+        ] {
+            row.insert(QString::from(key), QVariant::from(&value));
+        }
+        QVariant::from(&row)
+    }
+
+    pub(crate) fn edit_again(
+        mut self: Pin<&mut Self>,
+        edit: &QString,
+        directory: &QString,
+    ) -> bool {
+        if !self.as_mut().accepts_write() {
+            return false;
+        }
+        let result = (|| -> Result<_> {
+            ensure!(*self.queue_ready(), "The transfer queue is not ready");
+            let id = Uuid::parse_str(&edit.to_string())?;
+            let directory = PathBuf::from(directory.to_string());
+            let mut state = self.as_mut().rust_mut();
+            state.transfers.edits.prepare_again(id, &directory)
+        })();
+        match result {
+            Ok((job, old)) => {
+                self.as_mut()
+                    .discard_edit(&QString::from(old.to_string_lossy().as_ref()));
+                self.start_edit_job(job);
+                true
+            }
+            Err(error) => {
+                self.edit_error(error.context("Could not open the file"));
+                false
+            }
+        }
+    }
+
+    // QML supplies a distinct live browser tab. Only read its listing on the GUI thread.
+    pub(crate) unsafe fn end_deleted_edits(mut self: Pin<&mut Self>, tab: *mut Self) {
+        let Some(tab) = (unsafe { tab.as_ref() }) else {
+            return;
+        };
+        let state = tab.rust();
+        let Some(session) = &state.session else {
+            return;
+        };
+        let ended = self.as_mut().rust_mut().transfers.edits.end_unlisted(
+            session.identity(),
+            &state.current_path,
+            state.listing_requested,
+            |name| {
+                crate::navigation::visible_name(name, state.show_hidden)
+                    .then(|| state.entries.contains(name))
+            },
+        );
+        self.report_ended(ended);
+    }
+
+    pub(super) fn end_deleted_edit(mut self: Pin<&mut Self>, id: Uuid) {
+        let ended = self.as_mut().rust_mut().transfers.edits.end_deleted(id);
+        self.report_ended(ended);
+    }
+
+    fn report_ended(mut self: Pin<&mut Self>, ended: Vec<Edit>) {
+        if ended.is_empty() {
+            return;
+        }
+        self.as_mut().publish_edit_names();
+        for edit in ended {
+            self.as_mut().edit_ended(
+                &QString::from(edit.id.to_string()),
+                &QString::from(edit.local.to_string_lossy().as_ref()),
+                &QString::from(edit.name),
+            );
+        }
     }
 
     fn publish_edit_names(self: Pin<&mut Self>) {

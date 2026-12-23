@@ -8,7 +8,7 @@ Item {
     width: 600
     height: 500
 
-    QuitDialog { id: quitPrompt; names: ["a.txt"]; running: true }
+    QuitDialog { id: quitPrompt }
     SignalSpy { id: confirmed; target: quitPrompt; signalName: "accepted" }
     ClearPrivateData { id: dialog }
     ConnectionBrowser { id: unavailable }
@@ -30,19 +30,15 @@ Item {
             }
             return null;
         }
-        function test_quitCancelDoesNotApproveDiscard() {
+        function test_quitCancelDoesNotConfirm() {
             quitPrompt.open();
             tryCompare(quitPrompt, "opened", true);
-            verify(quitPrompt.contentItem.text.includes("a.txt"));
             verify(quitPrompt.contentItem.text.includes("Waiting jobs"));
             quitPrompt.reject();
             tryCompare(quitPrompt, "visible", false);
             compare(confirmed.count, 0);
-            quitPrompt.names = ["b.txt"];
-            quitPrompt.running = false;
             quitPrompt.open();
             tryCompare(quitPrompt, "opened", true);
-            verify(quitPrompt.contentItem.text.includes("b.txt"));
             quitPrompt.accept();
             compare(confirmed.count, 1);
         }

@@ -237,6 +237,9 @@ impl ffi::ConnectionBrowser {
             let published = matches!(result, Ok(TransferResult::Published(_)));
             let conflict = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
                 Some(TransferIssue::DestinationExists | TransferIssue::ReplacementUnavailable)));
+            let deleted_edit = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
+                Some(TransferIssue::EditedFileDeleted)))
+                .then_some(job.conflict.edit_session).flatten();
             // Both sides' size and time, for conditional overwrites and the prompt.
             let stamps = if conflict { Some(session.stamps(&job.paths).await) } else { None };
 
@@ -265,6 +268,9 @@ impl ffi::ConnectionBrowser {
                 if let Err(error) = saved {
                     object.storage_error(error.context("Could not save the transfer outcome. Review the destination after reopening"));
                     return;
+                }
+                if let Some(edit) = deleted_edit {
+                    object.as_mut().end_deleted_edit(edit);
                 }
                 // Consume successful edits before automatic queue removal, even if the tab closed.
                 if published {

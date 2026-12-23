@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls as Controls
 import QtTest
 import FileClaw.Bridge
 import FileClaw.Testing
@@ -203,6 +204,89 @@ Item {
             localList.focusList();
             keyClick(Qt.Key_L, Qt.ControlModifier);
             verify(localBar.field.activeFocus);
+        }
+
+        // Editing a remote file, through every question, up to quitting with unsent changes.
+        function test_4_editing() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            const folder = root.scratch + "/remote";
+            const remote = folder + "/notes.txt";
+            const entry = name => {
+                for (let row = 0; row < remoteList.model.count; ++row)
+                    if (remoteList.model.entry(row).name === name) return remoteList.model.entry(row).entryId;
+                return "";
+            };
+            // The "editor" only notes which file it was given.
+            const script = root.scratch + "/editor.sh";
+            verify(files.write(script, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '" + root.scratch + "/opened'\n"));
+            verify(files.makeExecutable(script));
+            const opened = () => files.read(root.scratch + "/opened").split("\n").filter(line => line);
+            const settings = findChild(app, "desktopSettings");
+            settings.editorMode = 2;
+            settings.customEditor = '"' + script + '"';
+            settings.useAssociations = false;
+            settings.watchEdits = true;
+
+            verify(files.write(remote, "first"));
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && !browser.busy && entry("notes.txt") !== "", 20000);
+            app.editRemote([entry("notes.txt")]);
+            tryVerify(() => opened().length === 1, 20000);
+            const local = opened()[0];
+            compare(files.read(local), "first");
+
+            // Yes uploads.
+            const changed = findChild(app, "editChangedDialog");
+            verify(files.write(local, "second"));
+            tryCompare(changed, "opened", true);
+            compare(changed.entry.remote, remote);
+            mouseClick(findChild(changed.footer, "confirmUpload"));
+            tryVerify(() => files.read(remote) === "second", 20000);
+            tryVerify(() => !browser.busy && entry("notes.txt") !== "");
+
+            // Opening it again asks, and reopening keeps the same copy.
+            const already = findChild(app, "alreadyEditingDialog");
+            const ask = choice => {
+                tryVerify(() => {
+                    if (!already.visible && !browser.busy) app.editRemote([entry("notes.txt")]);
+                    return already.opened && already.entry.canDiscard;
+                }, 10000);
+                mouseClick(findChild(already.contentItem, choice));
+                mouseClick(already.footer.standardButton(Controls.Dialog.Ok));
+            };
+            ask("reopenLocal");
+            tryVerify(() => opened().length === 2, 10000);
+            compare(opened()[1], local);
+            tryCompare(already, "visible", false);
+
+            // Editing it anew replaces the copy.
+            ask("editAnew");
+            tryVerify(() => opened().length === 3, 20000);
+            const fresh = opened()[2];
+            verify(fresh !== local && !files.exists(local));
+            compare(files.read(fresh), "second");
+
+            // Deleted from the server while the question is open: the question goes too.
+            verify(files.write(fresh, "third"));
+            tryCompare(changed, "opened", true);
+            verify(files.remove(remote));
+            browser.refresh();
+            tryCompare(changed, "visible", false);
+            verify(browser.messageLog.includes("notes.txt is no longer on the server"));
+            verify(!files.exists(remote));
+
+            // Quitting with unsent changes asks nothing.
+            verify(files.write(remote, "back"));
+            browser.refresh();
+            tryVerify(() => !browser.busy && entry("notes.txt") !== "");
+            app.editRemote([entry("notes.txt")]);
+            tryVerify(() => opened().length === 4, 20000);
+            verify(files.write(opened()[3], "unsent"));
+            tryCompare(changed, "opened", true);
+            app.close();
+            tryCompare(app, "visible", false);
+            compare(files.read(remote), "back");
         }
     }
 }

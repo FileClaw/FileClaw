@@ -13,7 +13,7 @@ Item {
     height: 600
 
     TestFiles { id: files }
-    QuitDialog { id: quitPrompt; parent: root; names: ["a.txt"]; running: true }
+    QuitDialog { id: quitPrompt; parent: root }
     ClearPrivateData { id: clearPrompt; parent: root }
     DialogButtons { id: box; width: 700 }
 

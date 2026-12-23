@@ -320,6 +320,22 @@ mod ffi {
         #[qsignal]
         #[cxx_name = "discardEdit"]
         fn discard_edit(self: Pin<&mut ConnectionBrowser>, path: &QString);
+        /// The file is gone from the server, so changes to its local copy are no longer offered.
+        #[qsignal]
+        #[cxx_name = "editEnded"]
+        fn edit_ended(
+            self: Pin<&mut ConnectionBrowser>,
+            edit: &QString,
+            path: &QString,
+            name: &QString,
+        );
+        /// A remote folder was read successfully.
+        #[qsignal]
+        #[cxx_name = "remoteListed"]
+        fn remote_listed(self: Pin<&mut ConnectionBrowser>);
+        /// Ends the edits of files that the folder `tab` has just read no longer contains.
+        #[qinvokable]
+        unsafe fn end_deleted_edits(self: Pin<&mut ConnectionBrowser>, tab: *mut ConnectionBrowser);
         #[qsignal]
         #[cxx_name = "editPromptReady"]
         fn edit_prompt_ready(self: Pin<&mut ConnectionBrowser>);
@@ -334,8 +350,6 @@ mod ffi {
         #[qinvokable]
         fn edited_file_changed(self: Pin<&mut ConnectionBrowser>, path: &QString);
         #[qinvokable]
-        fn unuploaded_edit_names(self: &ConnectionBrowser) -> QStringList;
-        #[qinvokable]
         fn edit_prompt(self: &ConnectionBrowser) -> QVariant;
         #[qinvokable]
         fn upload_edited_file(
@@ -343,8 +357,23 @@ mod ffi {
             edit: &QString,
             finish: bool,
         ) -> QString;
+        /// Leaves a change on the local copy, or with `finish` ends the edit and deletes the copy.
         #[qinvokable]
         fn decline_edit(self: Pin<&mut ConnectionBrowser>, edit: &QString, finish: bool);
+        /// The edit that a remote file already has, or nothing.
+        #[qinvokable]
+        unsafe fn existing_edit(
+            self: &ConnectionBrowser,
+            tab: *mut ConnectionBrowser,
+            id: &QString,
+        ) -> QVariant;
+        /// Discards an edit's local copy and downloads the file into `directory` to edit it anew.
+        #[qinvokable]
+        fn edit_again(
+            self: Pin<&mut ConnectionBrowser>,
+            edit: &QString,
+            directory: &QString,
+        ) -> bool;
         #[qinvokable]
         fn current_site(self: &ConnectionBrowser) -> QVariant;
         #[qinvokable]
@@ -709,6 +738,8 @@ pub struct ConnectionBrowserRust {
     /// The server rejected the remembered password it was sent.
     remembered_rejected: bool,
     current_path: RemotePath,
+    /// When the listing on its way, or the last one, was requested.
+    listing_requested: std::time::Instant,
     entries: Snapshot<RemotePath>,
     // Available only while dispatching the explicit activation, never for rename/delete.
     active_link: Option<(QString, LinkTarget)>,
@@ -820,6 +851,7 @@ impl Default for ConnectionBrowserRust {
             log_timestamps: false,
             dial_options: DialOptions::default(),
             key_preferences: KeyPreferences::default(),
+            listing_requested: std::time::Instant::now(),
             remote_path: QString::default(),
             host_prompt: QString::default(),
             saved_host_fingerprint: QString::default(),

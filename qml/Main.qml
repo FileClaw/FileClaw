@@ -66,8 +66,8 @@ Kirigami.ApplicationWindow {
             });
             return;
         }
-        if (!exiting) exitDialog.names = queueOwner.unuploaded_edit_names();
-        if (queueOwner.transfersRunning || (!exiting && exitDialog.names.length)) {
+        // Local copies of edited files are deleted without asking.
+        if (queueOwner.transfersRunning) {
             close.accepted = false;
             if (!exiting) exitDialog.open();
             return;
@@ -518,6 +518,12 @@ Kirigami.ApplicationWindow {
         }
         onDiscardEdit: path => window.fileEditor.discard(path)
         onEditPromptReady: Qt.callLater(window.showNextChange)
+        onEditEnded: (edit, path, name) => {
+            window.fileEditor.unwatch(path);
+            if (editChangedDialog.visible && editChangedDialog.entry.edit === edit) editChangedDialog.close();
+            browser.log_local_message(qsTr("%1 is no longer on the server, so changes to it can no longer be uploaded. The local copy stays at %2 until you quit.")
+                                      .arg(name).arg(path), false);
+        }
         onDestinationChanged: (remote, serial, folder) => {
             for (const tab of window.sessions) {
                 if (remote && tab.serial === serial && tab.net.connected && tab.net.remotePath === folder)
@@ -573,6 +579,7 @@ Kirigami.ApplicationWindow {
                 session.remoteHistory = session.remember(session.remoteHistory, remotePath);
             }
             onBusyChanged: if (!busy) session.remoteVisits.pending = -1
+            onRemoteListed: queueOwner.end_deleted_edits(session.net)
             onConnectedChanged: {
                 if (connected) {
                     queueOwner.attach_session(session.net, session.serial);
@@ -787,8 +794,6 @@ Kirigami.ApplicationWindow {
     QuitDialog {
         id: exitDialog
         parent: Controls.Overlay.overlay
-        names: []
-        running: queueOwner.transfersRunning
         onAccepted: {
             window.exiting = true;
             queueOwner.stop_transfers();
@@ -1369,18 +1374,27 @@ Kirigami.ApplicationWindow {
         }
     }
     function editRemote(entryIds) {
+        const open = [];
         for (const id of entryIds) {
-            const directory = fileEditor.newDirectory();
-            if (!directory) {
-                logError(qsTr("Could not make a folder for the edited file."));
-                break;
-            }
-            const reply = queueOwner.edit_remote_file(browser, id, directory);
-            if (!reply) fileEditor.discard(directory + "/-");
+            const existing = queueOwner.existing_edit(browser, id);
+            if (existing?.downloaded) open.push(existing);
+            // One still downloading opens by itself.
+            else if (!existing && !downloadEdit(directory => queueOwner.edit_remote_file(browser, id, directory))) break;
         }
+        alreadyEditingDialog.ask(open);
+    }
+    // Returns false when there is no folder to download into.
+    function downloadEdit(start) {
+        const directory = fileEditor.newDirectory();
+        if (!directory) {
+            logError(qsTr("Could not make a folder for the edited file."));
+            return false;
+        }
+        if (!start(directory)) fileEditor.discard(directory + "/-");
+        return true;
     }
     function showNextChange() {
-        if (editChangedDialog.visible) return;
+        if (editChangedDialog.visible || alreadyEditingDialog.visible) return;
         const entry = queueOwner.edit_prompt();
         if (!entry) return;
         editChangedDialog.entry = entry;
@@ -1398,7 +1412,13 @@ Kirigami.ApplicationWindow {
     EditChangedDialog {
         id: editChangedDialog
         owner: queueOwner
-        onDecided: Qt.callLater(window.showNextChange)
+        onClosed: Qt.callLater(window.showNextChange)
+    }
+    AlreadyEditingDialog {
+        id: alreadyEditingDialog
+        onReopen: entry => window.editLocal([entry.local])
+        onEditAnew: entry => window.downloadEdit(directory => queueOwner.edit_again(entry.edit, directory))
+        onFinished: Qt.callLater(window.showNextChange)
     }
     ClearPrivateData {
         id: clearPrivateData

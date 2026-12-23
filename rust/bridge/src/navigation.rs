@@ -187,6 +187,7 @@ impl ffi::ConnectionBrowser {
         let path = self.rust().current_path.clone();
         let keep_links = self.rust().keep_link_paths;
         let qt_thread = self.qt_thread();
+        self.as_mut().rust_mut().listing_requested = std::time::Instant::now();
         self.as_mut().set_mutating(true);
         self.as_mut().set_busy(true);
         self.as_mut()
@@ -248,6 +249,7 @@ impl ffi::ConnectionBrowser {
         self.as_mut().set_busy(true);
         self.as_mut()
             .set_status(QString::from("Reading remote directory…"));
+        self.as_mut().rust_mut().listing_requested = std::time::Instant::now();
         let request = self.rust().request;
         let keep_links = self.rust().keep_link_paths;
         let qt_thread = self.qt_thread();
@@ -340,9 +342,10 @@ impl ffi::ConnectionBrowser {
         self.as_mut().publish_rows();
         self.as_mut().publish_tree();
         self.as_mut().finish_request();
-        self.report(
+        self.as_mut().report(
             operation.map_or_else(|| messages::listed(&path, count), |(message, _)| message),
         );
+        self.remote_listed();
     }
 
     pub(super) fn publish_rows(mut self: Pin<&mut Self>) {
@@ -364,7 +367,7 @@ impl ffi::ConnectionBrowser {
     }
 }
 
-fn visible_name(name: &RemotePath, show_hidden: bool) -> bool {
+pub(crate) fn visible_name(name: &RemotePath, show_hidden: bool) -> bool {
     let bytes = name.as_bytes();
     is_basename(bytes) && (show_hidden || !bytes.starts_with(b"."))
 }

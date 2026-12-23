@@ -15,6 +15,7 @@ const QML: &[&str] = &[
     "qml/DialogButtons.qml",
     "qml/DialogGroup.qml",
     "qml/DialogTree.qml",
+    "qml/AlreadyEditingDialog.qml",
     "qml/EditChangedDialog.qml",
     "qml/EditorDialog.qml",
     "qml/FileList.qml",

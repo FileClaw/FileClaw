@@ -219,6 +219,8 @@ pub enum TransferIssue {
     Cancelled,
     ConnectionInterrupted,
     DestinationExists,
+    /// The file opened for editing is no longer on the server.
+    EditedFileDeleted,
     ReplacementUnavailable,
     PublicationUncertain {
         partial: RemotePath,
@@ -243,6 +245,7 @@ impl fmt::Display for TransferIssue {
                 out,
                 "A file with this name already exists at the destination"
             ),
+            Self::EditedFileDeleted => write!(out, "The file is no longer on the server"),
             Self::ReplacementUnavailable => write!(
                 out,
                 "The server cannot safely replace the destination. Choose another name or skip."
@@ -597,6 +600,9 @@ async fn upload_attempt(
     {
         return Err(TransferIssue::DestinationExists.into());
     }
+    if matches!(policy, DestinationPolicy::Edited(_)) {
+        require_edited_file(sftp, destination).await?;
+    }
     let source_path = source.to_owned();
     let mut input = tokio::task::spawn_blocking(move || {
         let fd = rustix::fs::open(
@@ -831,6 +837,7 @@ async fn upload_attempt(
         );
         if let DestinationPolicy::Edited(expected) = policy {
             // Complete staging, permission changes and the durable journal write first.
+            require_edited_file(sftp, destination).await?;
             if remote_digest(sftp, destination, control).await?.1 != expected {
                 return Err(TransferIssue::DestinationExists.into());
             }
@@ -873,6 +880,16 @@ async fn upload_attempt(
         }
     }
     result
+}
+
+/// An edit goes back only to a file that is still there. It never brings a deleted one back.
+async fn require_edited_file(sftp: &SftpSession, path: &RemotePath) -> Result<()> {
+    match sftp.symlink_metadata(path).await {
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+            Err(TransferIssue::EditedFileDeleted.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn remote_digest(

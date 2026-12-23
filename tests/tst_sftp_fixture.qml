@@ -154,9 +154,11 @@ Item {
             onEditReady: path => editTest.readyPaths.push(path)
             onDiscardEdit: path => editTest.discardedPaths.push(path)
             onEditUploaded: name => editTest.uploadedNames.push(name)
+            onEditEnded: (edit, path, name) => editTest.endedEdits.push(edit)
         }
         ConnectionBrowser {
             id: editTab
+            onRemoteListed: editQueue.end_deleted_edits(editTab)
             onConnectedChanged: if (connected) editQueue.attach_session(editTab, 1)
             onHostPromptChanged: if (hostPrompt) accept_host(true, false)
         }
@@ -179,6 +181,7 @@ Item {
         property var readyPaths: []
         property var discardedPaths: []
         property var uploadedNames: []
+        property var endedEdits: []
 
         function init() { if (!root.ready) skip(root.skipReason); }
 
@@ -276,7 +279,6 @@ Item {
             compare(readyPaths, [reply.local], "the editor receives the complete path");
             compare(files.read(reply.local), "first line\n");
 
-            compare(editQueue.unuploaded_edit_names().length, 0, "reading a copy needs no quit warning");
 
             // Open with the association and watch, as Main.qml does after the download.
             editor.watch(reply.local);
@@ -287,27 +289,52 @@ Item {
             compare(modified.signalArguments[0][0], reply.local);
             compare(files.read(reply.local), "first line\nedited in \"two words\"\n", "the program got the file and the quoted argument");
 
-            compare(editQueue.unuploaded_edit_names()[0], "edit me\there.txt", "warn even before the change is reported");
 
-            // Yes on "File has changed" with Finish editing ticked.
+            // No drops only this change: the next save asks again.
+            editQueue.edited_file_changed(reply.local);
+            editQueue.decline_edit(editQueue.edit_prompt().edit, false);
+            verify(!editQueue.edit_prompt());
             editQueue.edited_file_changed(reply.local);
             compare(editQueue.edit_prompt().edit, reply.edit, "the change belongs to this edit");
-            const upload = editQueue.upload_edited_file(reply.edit, true);
+            const upload = editQueue.upload_edited_file(reply.edit, false);
             verify(upload, "the upload is queued");
             tryVerify(() => completed.count === 2 && completed.signalArguments[1][0] === "upload"
                       && completed.signalArguments[1][1] === 1 && completed.signalArguments[1][2] === upload, 20000,
                       "the upload finishes and names this tab");
             compare(files.read(remoteFile), files.read(reply.local), "the server has the edited file");
-            verify(uploadedNames.length === 1 && discardedPaths.length === 1 && discardedPaths[0] === reply.local
-                   && editQueue.editedNames.length === 0, "only a published upload finishes the edit");
+            verify(uploadedNames.length === 1 && discardedPaths.length === 0
+                   && editQueue.editedNames.length === 1, "the copy stays open for more changes");
             tryVerify(() => !editQueue.queueSaving && !editQueue.transfersWorking && editQueue.transfersRunning);
             verify(!files.exists(root.fixture + "/remote/" + paused));
             editQueue.stop_and_remove_all();
             tryVerify(() => !editQueue.queueSaving && !editQueue.transfersRunning && !editQueue.transferRows.length, 10000);
             verify(editQueue.apply_transfer_options(false, 64, 1, 0, "_", false));
-            editor.discard(discardedPaths[0]);
-            verify(!files.exists(directory), "finishing removes the copy and its folder");
-            compare(editQueue.upload_edited_file(reply.edit, false), "", "a finished edit cannot be uploaded again");
+
+            // The file is known as already open, and starting anew drops the unsent changes.
+            verify(files.write(reply.local, "unsent"));
+            editQueue.edited_file_changed(reply.local);
+            const known = editQueue.existing_edit(editTab, root.entryId(editRemote, "edit me\there.txt"));
+            compare(known.edit, reply.edit);
+            verify(known.downloaded && known.canReopen && known.canDiscard);
+            const anew = editor.newDirectory();
+            verify(editQueue.edit_again(reply.edit, anew));
+            compare(discardedPaths, [reply.local]);
+            const copyPath = anew + "/edit me\there.txt";
+            tryVerify(() => readyPaths.includes(copyPath), 10000);
+            compare(files.read(copyPath), files.read(remoteFile));
+            verify(!editQueue.edit_prompt() && editQueue.editedNames.length === 1);
+            verify(!editQueue.edit_again(reply.edit, anew), "the old edit is over");
+
+            // Finish editing, without uploading.
+            verify(files.write(copyPath, "unsent"));
+            editQueue.edited_file_changed(copyPath);
+            editQueue.decline_edit(editQueue.edit_prompt().edit, true);
+            verify(discardedPaths.includes(copyPath) && !editQueue.editedNames.length);
+            verify(!editQueue.existing_edit(editTab, root.entryId(editRemote, "edit me\there.txt")));
+            editor.discard(copyPath);
+            readyPaths = readyPaths.slice(0, 1);
+            editor.discard(reply.local);
+            verify(!files.exists(directory), "discarding removes the copy and its folder");
 
             // Same-size remote changes still need explicit conflict resolution.
             const next = editQueue.edit_remote_file(editTab, root.entryId(editRemote, "edit me\there.txt"), editor.newDirectory());
@@ -316,7 +343,7 @@ Item {
             verify(files.write(remoteFile, external));
             verify(files.write(next.local, "my revision"));
             editQueue.edited_file_changed(next.local);
-            verify(editQueue.upload_edited_file(next.edit, true));
+            verify(editQueue.upload_edited_file(next.edit, false));
             tryVerify(() => editQueue.transferRows[0]?.canResolve, 10000);
             compare(files.read(remoteFile), external);
             compare(files.read(next.local), "my revision");
@@ -341,14 +368,55 @@ Item {
             verify(files.write(next.local, revision));
             editQueue.edited_file_changed(next.local);
             compare(editQueue.edit_prompt().name, copy);
-            const last = editQueue.upload_edited_file(next.edit, true);
+            const last = editQueue.upload_edited_file(next.edit, false);
             verify(last);
             tryVerify(() => editQueue.progressRows[last]?.status === "Transferring" && !editQueue.processing, 10000);
-            tryVerify(() => !editQueue.queueSaving && discardedPaths.includes(next.local), 10000);
+            tryVerify(() => !editQueue.queueSaving && uploadedNames.filter(name => name === copy).length === 2, 10000);
             compare(files.read(renamed), revision);
             compare(files.read(remoteFile), external);
-            editor.discard(next.local);
+
+            // Deleted elsewhere: the next refresh ends the edit, without asking about its changes.
+            verify(files.write(next.local, "unsent"));
+            editQueue.edited_file_changed(next.local);
+            editTab.refresh();
+            tryVerify(() => !editTab.busy);
+            compare(endedEdits, [], "the file is still there");
             verify(files.remove(renamed));
+            editTab.refresh();
+            tryCompare(endedEdits, "length", 1);
+            compare(endedEdits[0], next.edit);
+            verify(!editQueue.edit_prompt() && !editQueue.upload_edited_file(next.edit, false));
+            compare(files.read(next.local), "unsent");
+            editor.discard(next.local);
+
+            // Deleted elsewhere and not refreshed: the upload finds out, and does not bring it back.
+            const names = [root.randomName("gone-"), root.randomName("gone-")];
+            for (const name of names) verify(files.write(root.fixture + "/remote/" + name, "short lived"));
+            editTab.refresh();
+            tryVerify(() => names.every(name => root.entryId(editRemote, name) !== ""), 10000);
+            const opened = [];
+            for (const name of names) {
+                const count = readyPaths.length;
+                opened.push(editQueue.edit_remote_file(editTab, root.entryId(editRemote, name), editor.newDirectory()));
+                tryVerify(() => readyPaths.length === count + 1, 10000);
+            }
+            verify(files.remove(root.fixture + "/remote/" + names[0]));
+            verify(files.write(opened[0].local, "unsent"));
+            const late = editQueue.upload_edited_file(opened[0].edit, false);
+            verify(late);
+            tryCompare(endedEdits, "length", 2, 10000);
+            compare(endedEdits[1], opened[0].edit);
+            verify(!files.exists(root.fixture + "/remote/" + names[0]));
+            compare(files.entries(root.fixture + "/remote").filter(name => name.includes("fileclaw") || name.includes(".part")), []);
+
+            // Deleted in FileClaw.
+            verify(files.write(opened[1].local, "unsent"));
+            editQueue.edited_file_changed(opened[1].local);
+            editTab.delete_entries([root.entryId(editRemote, names[1])]);
+            tryCompare(endedEdits, "length", 3, 10000);
+            compare(endedEdits[2], opened[1].edit);
+            verify(!editQueue.edit_prompt());
+            tryVerify(() => !editTab.busy);
             root.checkLinks(this, disk, diskModel, root.fixture + "/local", id => disk.file_path(id) !== "", localLinks);
             root.checkLinks(this, editTab, editRemote, root.fixture + "/remote",
                             id => { const r = editQueue.edit_remote_file(editTab, id, scratch); return r !== undefined && r !== null; },

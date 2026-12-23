@@ -1149,6 +1149,7 @@ impl BrowserSession {
                         Some(
                             TransferIssue::Cancelled
                                 | TransferIssue::DestinationExists
+                                | TransferIssue::EditedFileDeleted
                                 | TransferIssue::ReplacementUnavailable
                         )
                     )
@@ -1174,6 +1175,7 @@ impl BrowserSession {
                         Some(
                             TransferIssue::Cancelled
                                 | TransferIssue::DestinationExists
+                                | TransferIssue::EditedFileDeleted
                                 | TransferIssue::ReplacementUnavailable
                         )
                     )

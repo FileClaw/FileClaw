@@ -8,11 +8,11 @@ use fileclaw_sftp::files::is_basename;
 use fileclaw_sftp::transfer::{DestinationPolicy, TransferPaths};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use uuid::Uuid;
 
 pub struct Edit {
     remote_digest: Option<[u8; 32]>,
-    synced: Option<LocalVersion>,
     uploading: Option<LocalVersion>,
     pub id: Uuid,
     pub site: SiteIdentity,
@@ -21,9 +21,23 @@ pub struct Edit {
     pub name: String,
     job: Option<Uuid>,
     downloaded: bool,
+    /// Delete the local copy once its upload succeeds.
     finish: bool,
     busy: bool,
     saving: bool,
+    /// When the server was last known to have the file at `remote`.
+    confirmed: Instant,
+}
+
+impl Edit {
+    pub fn downloaded(&self) -> bool {
+        self.downloaded
+    }
+
+    /// Whether the local copy can go: no transfer is reading or writing it.
+    pub fn can_discard(&self) -> bool {
+        self.downloaded && !self.busy
+    }
 }
 
 #[derive(Default)]
@@ -107,17 +121,6 @@ impl Registry {
         self.edits.iter().map(|edit| edit.name.as_str())
     }
 
-    /// Recheck on close, even if the watcher has not polled since the last save.
-    pub fn unuploaded_names(&self) -> impl Iterator<Item = &str> {
-        self.edits
-            .iter()
-            .filter(|edit| {
-                edit.downloaded
-                    && (edit.synced.is_none() || edit.synced != local_version(&edit.local))
-            })
-            .map(|edit| edit.name.as_str())
-    }
-
     pub fn prepare_download(
         &mut self,
         site: SiteIdentity,
@@ -144,7 +147,6 @@ impl Registry {
         );
         self.edits.push(Edit {
             remote_digest: None,
-            synced: None,
             uploading: None,
             id,
             site,
@@ -156,6 +158,7 @@ impl Registry {
             downloaded: false,
             finish: false,
             busy: true,
+            confirmed: Instant::now(),
         });
         Ok((id, job, local))
     }
@@ -236,17 +239,84 @@ impl Registry {
         self.commit(store, job)
     }
 
+    /// Leaves this change on the local copy, and the next save asks again. With `finish` the
+    /// edit ends instead, and its local copy is returned to be deleted.
     pub fn decline(&mut self, id: Uuid, finish: bool) -> Option<PathBuf> {
+        self.changed.retain(|entry| *entry != id);
         let position = self
             .edits
             .iter()
-            .position(|e| e.id == id && e.downloaded && !e.busy)?;
-        self.changed.retain(|entry| *entry != id);
-        finish.then(|| self.edits.remove(position).local)
+            .position(|e| finish && e.id == id && e.downloaded && !e.busy)?;
+        Some(self.edits.remove(position).local)
     }
 
-    // Follow retries by job ID, even after a failure. Never discard newer changes
-    // observed while uploading. A removed download has no usable local copy.
+    /// The edit a remote file already has. A download that failed left nothing to reopen,
+    /// so it does not count.
+    pub fn existing(&self, site: &SiteIdentity, remote: &RemotePath) -> Option<&Edit> {
+        self.edits.iter().find(|edit| {
+            edit.site == *site && edit.remote == *remote && (edit.downloaded || edit.busy)
+        })
+    }
+
+    /// Ends an edit and downloads its file again. Returns the old local copy, to be deleted.
+    pub fn prepare_again(&mut self, id: Uuid, directory: &Path) -> Result<(Job, PathBuf)> {
+        let position = self
+            .edits
+            .iter()
+            .position(|edit| edit.id == id)
+            .context("It is no longer being edited")?;
+        let edit = &self.edits[position];
+        ensure!(edit.can_discard(), "An edit transfer is already pending");
+        let (site, remote) = (edit.site.clone(), edit.remote.clone());
+        let name = remote.as_bytes().rsplit(|b| *b == b'/').next();
+        let name = name.unwrap_or_default().to_owned();
+        let (_, job, _) = self.prepare_download(site, remote, directory, &name)?;
+        self.changed.retain(|entry| *entry != id);
+        Ok((job, self.edits.remove(position).local))
+    }
+
+    /// Ends the edits whose file a folder listing no longer shows. `listed` answers for a
+    /// name in `folder`, or `None` when the listing cannot tell. A listing requested before
+    /// the file was last confirmed is too old to judge it.
+    pub fn end_unlisted(
+        &mut self,
+        site: &SiteIdentity,
+        folder: &RemotePath,
+        requested: Instant,
+        listed: impl Fn(&RemotePath) -> Option<bool>,
+    ) -> Vec<Edit> {
+        self.end(|edit| {
+            edit.downloaded
+                && !edit.busy
+                && edit.site == *site
+                && edit.confirmed < requested
+                && edit
+                    .remote
+                    .as_bytes()
+                    .rsplit(|byte| *byte == b'/')
+                    .next()
+                    .and_then(|name| std::str::from_utf8(name).ok())
+                    .map(RemotePath::from)
+                    .is_some_and(|name| {
+                        folder.join(&name) == edit.remote && listed(&name) == Some(false)
+                    })
+        })
+    }
+
+    /// Ends the edit whose upload found its file gone from the server.
+    pub fn end_deleted(&mut self, id: Uuid) -> Vec<Edit> {
+        self.end(|edit| edit.id == id)
+    }
+
+    fn end(&mut self, gone: impl Fn(&Edit) -> bool) -> Vec<Edit> {
+        let ended: Vec<_> = self.edits.extract_if(.., |edit| gone(edit)).collect();
+        self.changed
+            .retain(|id| !ended.iter().any(|edit| edit.id == *id));
+        ended
+    }
+
+    // Follow retries by job ID, even after a failure. Changes saved while uploading
+    // ask again. A removed download has no usable local copy.
     pub fn reconcile(&mut self, jobs: IndexedJobs<'_>) -> Vec<Event> {
         let mut events = Vec::new();
         self.edits.retain_mut(|edit| {
@@ -266,6 +336,7 @@ impl Registry {
                 }
                 Some(State::Succeeded { .. }) => {
                     edit.job = None;
+                    edit.confirmed = Instant::now();
                     edit.remote_digest = job.and_then(|j| j.conflict.edit_digest);
                     if edit.downloaded {
                         if let Some(Job {
@@ -278,9 +349,9 @@ impl Registry {
                                 edit.name = String::from_utf8_lossy(name).into_owned();
                             }
                         }
-                        edit.synced = edit.uploading.take();
                         let unchanged = edit
-                            .synced
+                            .uploading
+                            .take()
                             .is_some_and(|v| Some(v) == local_version(&edit.local));
                         if !unchanged && !self.changed.contains(&edit.id) {
                             self.changed.push_back(edit.id);
@@ -298,7 +369,6 @@ impl Registry {
                         {
                             edit.local.clone_from(local);
                         }
-                        edit.synced = local_version(&edit.local);
                         edit.downloaded = true;
                         events.push(Event::Open(edit.local.clone()));
                     }
@@ -354,34 +424,176 @@ mod tests {
     }
 
     #[test]
-    fn quit_warns_only_for_unsynced_copies_even_between_polls() -> Result<()> {
+    fn declining_waits_for_the_next_save() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("queue"))?;
         let mut edits = Registry::default();
         let (id, download, path) =
             edits.download(&store, site("a"), RemotePath::from("/a"), dir.path(), b"a")?;
-        assert_eq!(edits.unuploaded_names().count(), 0);
         std::fs::write(&path, "a")?;
         set_state(&store, download, State::Succeeded { bytes: 1 });
         store.with_index(|jobs| edits.reconcile(jobs));
-        assert_eq!(std::fs::read(&path)?, b"a");
-        assert_eq!(edits.unuploaded_names().count(), 0);
         std::fs::write(&path, "ab")?;
-        assert_eq!(edits.unuploaded_names().next(), Some("a"));
         edits.modified(&path);
-        edits.decline(id, false);
-        assert_eq!(edits.unuploaded_names().next(), Some("a"));
+        assert_eq!(edits.prompt().unwrap().id, id);
+        assert!(edits.decline(id, false).is_none());
+        store.with_index(|jobs| edits.reconcile(jobs));
+        assert!(edits.prompt().is_none());
+        assert_eq!(std::fs::read(&path)?, b"ab");
+        edits.modified(&path);
+        assert_eq!(edits.prompt().unwrap().id, id);
         let upload = edits.upload(&store, id, false)?;
-        assert_eq!(edits.unuploaded_names().next(), Some("a"));
         set_state(&store, upload, State::Succeeded { bytes: 2 });
         store.with_index(|jobs| edits.reconcile(jobs));
-        assert_eq!(edits.unuploaded_names().count(), 0);
-        std::fs::write(&path, "abc")?;
-        let upload = edits.upload(&store, id, false)?;
-        std::fs::write(&path, "abcd")?;
-        set_state(&store, upload, State::Succeeded { bytes: 3 });
+        assert!(edits.prompt().is_none());
+        assert_eq!(edits.names().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn finishing_deletes_the_copy_unless_it_changed_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("queue"))?;
+        let mut edits = Registry::default();
+        let (id, download, path) =
+            edits.download(&store, site("a"), RemotePath::from("/a"), dir.path(), b"a")?;
+        std::fs::write(&path, "a")?;
+        assert!(edits.decline(id, true).is_none(), "still downloading");
+        set_state(&store, download, State::Succeeded { bytes: 1 });
         store.with_index(|jobs| edits.reconcile(jobs));
-        assert_eq!(edits.unuploaded_names().next(), Some("a"));
+
+        let upload = edits.upload(&store, id, true)?;
+        assert!(edits.decline(id, true).is_none(), "still uploading");
+        std::fs::write(&path, "changed again")?;
+        set_state(&store, upload, State::Succeeded { bytes: 1 });
+        assert!(matches!(
+            store.with_index(|jobs| edits.reconcile(jobs)).as_slice(),
+            [Event::Uploaded(_)]
+        ));
+        assert_eq!(edits.prompt().unwrap().id, id);
+
+        let upload = edits.upload(&store, id, true)?;
+        set_state(&store, upload, State::Succeeded { bytes: 1 });
+        assert!(matches!(
+            store.with_index(|jobs| edits.reconcile(jobs)).as_slice(),
+            [Event::Uploaded(_), Event::Discard(p)] if *p == path
+        ));
+        assert!(edits.is_empty());
+
+        let other = tempfile::tempdir()?;
+        let (id, download, path) = edits.download(
+            &store,
+            site("a"),
+            RemotePath::from("/a"),
+            other.path(),
+            b"a",
+        )?;
+        set_state(&store, download, State::Succeeded { bytes: 1 });
+        store.with_index(|jobs| edits.reconcile(jobs));
+        assert_eq!(edits.decline(id, true), Some(path));
+        assert!(edits.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn editing_anew_replaces_the_copy_of_the_same_file_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let again = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("queue"))?;
+        let mut edits = Registry::default();
+        let remote = RemotePath::from("/www/a");
+        let (id, download, path) =
+            edits.download(&store, site("one"), remote.clone(), dir.path(), b"a")?;
+        let found = edits.existing(&site("one"), &remote).unwrap();
+        assert!(!found.downloaded() && !found.can_discard());
+        assert!(edits.existing(&site("two"), &remote).is_none());
+        assert!(
+            edits
+                .existing(&site("one"), &RemotePath::from("/a"))
+                .is_none()
+        );
+        // Nothing to reopen after a failed download, so opening the file starts over.
+        set_state(&store, download, State::Failed("offline".into()));
+        store.with_index(|jobs| edits.reconcile(jobs));
+        assert!(edits.existing(&site("one"), &remote).is_none());
+        store.change_job(download, Job::retry)?;
+        set_state(&store, download, State::Succeeded { bytes: 1 });
+        store.with_index(|jobs| edits.reconcile(jobs));
+
+        let upload = edits.upload(&store, id, false)?;
+        assert!(!edits.existing(&site("one"), &remote).unwrap().can_discard());
+        assert!(edits.prepare_again(id, again.path()).is_err());
+        set_state(&store, upload, State::Failed("offline".into()));
+        store.with_index(|jobs| edits.reconcile(jobs));
+
+        edits.modified(&path);
+        assert!(edits.prepare_again(id, Path::new("relative")).is_err());
+        assert_eq!(edits.prompt().unwrap().id, id, "a refusal changes nothing");
+        let (job, old) = edits.prepare_again(id, again.path())?;
+        assert_eq!(old, path);
+        assert!(
+            matches!(&job.paths, TransferPaths::Download { remote: from, local }
+                if *from == remote && *local == again.path().join("a"))
+        );
+        assert!(edits.prompt().is_none());
+        assert_eq!(edits.names().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_gone_from_its_folder_ends_only_its_own_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("queue"))?;
+        let mut edits = Registry::default();
+        let before = Instant::now();
+        let mut open = |host, remote: &str| -> Result<(Uuid, PathBuf)> {
+            let folder = dir.path().join(Uuid::new_v4().to_string());
+            std::fs::create_dir(&folder)?;
+            let (id, download, path) =
+                edits.download(&store, site(host), RemotePath::from(remote), &folder, b"a")?;
+            std::fs::write(&path, "a")?;
+            set_state(&store, download, State::Succeeded { bytes: 1 });
+            store.with_index(|jobs| edits.reconcile(jobs));
+            Ok((id, path))
+        };
+        let (id, path) = open("one", "/www/a")?;
+        let (elsewhere, _) = open("one", "/other/a")?;
+        let (other_site, _) = open("two", "/www/a")?;
+        std::fs::write(&path, "changed")?;
+        edits.modified(&path);
+
+        let here = site("one");
+        let folder = RemotePath::from("/www");
+        let after = Instant::now();
+        // An old listing, a hidden name and a file still there end nothing.
+        assert!(
+            edits
+                .end_unlisted(&here, &folder, before, |_| Some(false))
+                .is_empty()
+        );
+        for answer in [None, Some(true)] {
+            assert!(
+                edits
+                    .end_unlisted(&here, &folder, after, |_| answer)
+                    .is_empty()
+            );
+        }
+        let ended = edits.end_unlisted(&here, &folder, after, |_| Some(false));
+        assert_eq!(ended.iter().map(|e| e.id).collect::<Vec<_>>(), [id]);
+        assert!(edits.prompt().is_none());
+        assert!(path.exists(), "the local copy is left alone");
+        edits.modified(&path);
+        assert!(edits.prompt().is_none() && edits.upload(&store, id, false).is_err());
+
+        // An upload in progress decides for itself.
+        edits.upload(&store, elsewhere, false)?;
+        assert!(
+            edits
+                .end_unlisted(&here, &RemotePath::from("/other"), after, |_| Some(false))
+                .is_empty()
+        );
+        assert_eq!(edits.end_deleted(elsewhere).len(), 1);
+        assert_eq!(edits.edits[0].id, other_site);
         Ok(())
     }
 
@@ -426,7 +638,7 @@ mod tests {
                 edits.download(&store, site("a"), RemotePath::from("/a"), dir.path(), b"a")?;
             set_state(&store, download, State::Succeeded { bytes: 1 });
             store.with_index(|jobs| edits.reconcile(jobs));
-            let save = edits.upload(&store, id, true)?;
+            let save = edits.upload(&store, id, false)?;
             set_state(&store, save, state);
         }
         let (_, pending, _) =
@@ -494,7 +706,7 @@ mod tests {
         store.with_index(|jobs| edits.reconcile(jobs));
         edits.modified(&path);
         store.change_job(first, Job::retry)?;
-        assert!(edits.upload(&store, id, true).is_err());
+        assert!(edits.upload(&store, id, false).is_err());
         store.with_index(|jobs| edits.reconcile(jobs));
         assert!(edits.prompt().is_none());
         assert_eq!(store.jobs().len(), 2);
@@ -518,11 +730,11 @@ mod tests {
         store.with_index(|jobs| edits.reconcile(jobs));
         std::fs::write(&path, "new save")?;
         edits.modified(&path);
-        let second = edits.upload(&store, id, true)?;
+        let second = edits.upload(&store, id, false)?;
         set_state(&store, second, State::Succeeded { bytes: 8 });
         assert!(matches!(
             store.with_index(|jobs| edits.reconcile(jobs)).as_slice(),
-            [Event::Uploaded(_), Event::Discard(_)]
+            [Event::Uploaded(_)]
         ));
         assert!(store.change_job(first, Job::retry).is_err());
         Ok(())
@@ -535,33 +747,32 @@ mod tests {
         let mut edits = Registry::default();
         let (id, download, path) =
             edits.download(&store, site("a"), RemotePath::from("/a"), dir.path(), b"a")?;
-        assert!(edits.upload(&store, id, true).is_err());
+        assert!(edits.upload(&store, id, false).is_err());
         set_state(&store, download, State::Succeeded { bytes: 1 });
         assert!(
             matches!(store.with_index(|jobs| edits.reconcile(jobs)).as_slice(), [Event::Open(p)] if p == &path)
         );
         std::fs::write(&path, "edited")?;
         edits.modified(&path);
-        let upload = edits.upload(&store, id, true)?;
-        assert!(edits.upload(&store, id, true).is_err());
+        let upload = edits.upload(&store, id, false)?;
+        assert!(edits.upload(&store, id, false).is_err());
         set_state(&store, upload, State::Failed("offline".into()));
         assert!(store.with_index(|jobs| edits.reconcile(jobs)).is_empty());
         assert_eq!(edits.names().collect::<Vec<_>>(), ["a"]);
         store.change_job(upload, Job::retry)?;
         store.with_index(|jobs| edits.reconcile(jobs));
-        assert!(edits.decline(id, true).is_none());
         set_state(&store, upload, State::Succeeded { bytes: 2 });
         assert!(
             matches!(store.with_index(|jobs| edits.reconcile(jobs)).as_slice(),
-            [Event::Uploaded(name), Event::Discard(p)] if name=="a" && p==&path)
+            [Event::Uploaded(name)] if name=="a")
         );
         assert!(store.with_index(|jobs| edits.reconcile(jobs)).is_empty());
-        assert_eq!(edits.names().count(), 0);
+        assert_eq!(edits.names().collect::<Vec<_>>(), ["a"]);
         Ok(())
     }
 
     #[test]
-    fn atomic_save_between_polls_survives_finish() -> Result<()> {
+    fn atomic_save_between_polls_asks_again() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("queue"))?;
         let mut edits = Registry::default();
@@ -575,7 +786,7 @@ mod tests {
         std::fs::write(&path, "old")?;
         set_state(&store, download, State::Succeeded { bytes: 3 });
         store.with_index(|jobs| edits.reconcile(jobs));
-        let upload = edits.upload(&store, id, true)?;
+        let upload = edits.upload(&store, id, false)?;
         let replacement = dir.path().join("replacement");
         std::fs::write(&replacement, "new")?;
         std::fs::rename(replacement, &path)?;
@@ -616,7 +827,7 @@ mod tests {
         edits.modified(&right);
         edits.modified(&left);
         assert_eq!(edits.prompt().unwrap().id, b);
-        let upload = edits.upload(&store, b, true)?;
+        let upload = edits.upload(&store, b, false)?;
         let jobs = store.jobs();
         let job = jobs.iter().find(|job| job.id == upload).unwrap();
         assert!(job.site == site("two"));
@@ -625,7 +836,7 @@ mod tests {
         );
         edits.modified(&right);
         assert_eq!(edits.prompt().unwrap().id, a);
-        assert_eq!(edits.decline(a, true), Some(left));
+        edits.decline(a, false);
         assert!(edits.prompt().is_none());
         set_state(&store, upload, State::Succeeded { bytes: 1 });
         assert!(matches!(
@@ -633,7 +844,7 @@ mod tests {
             [Event::Uploaded(_)]
         ));
         assert_eq!(edits.prompt().unwrap().id, b);
-        assert_eq!(edits.decline(b, true), Some(right));
+        edits.decline(b, false);
         assert!(edits.prompt().is_none());
         Ok(())
     }
