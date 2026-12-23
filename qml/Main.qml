@@ -913,6 +913,7 @@ Kirigami.ApplicationWindow {
         function open() { load().open(); }
         function copyConnection() { load().copyConnection(); }
         function importSites() { load().importSites(); }
+        function exportSites() { load().exportSites(); }
     }
     Loader {
         id: siteManagerLoader
@@ -923,6 +924,7 @@ Kirigami.ApplicationWindow {
     Component {
         id: siteManagerComponent
         SiteManager {
+            onSitesExported: window.showPassiveNotification(qsTr("Saved sites and bookmarks exported."))
             privateKeyFiles: window.privateKeyFiles
             transfers: queueOwner
             currentLocalPath: local.treePath
@@ -1245,6 +1247,11 @@ Kirigami.ApplicationWindow {
             Controls.MenuItem { action: closeTab }
             Controls.MenuSeparator {}
             Controls.MenuItem { text: qsTr("Import…"); onTriggered: siteManager.importSites() }
+            Controls.MenuItem {
+                text: qsTr("Export sites…")
+                enabled: browser.sitesReady && (siteManager.entries.length > 0 || browser.bookmarkRows.length > 0)
+                onTriggered: siteManager.exportSites()
+            }
             Controls.MenuSeparator {}
             Controls.MenuItem { text: qsTr("Quit"); onTriggered: window.quit() }
         }

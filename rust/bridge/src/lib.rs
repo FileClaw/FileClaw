@@ -216,6 +216,8 @@ mod ffi {
         #[qinvokable]
         fn review_host_keys(self: &ConnectionBrowser, directory: &QString) -> QVariant;
         #[qinvokable]
+        fn export_sites(self: Pin<&mut ConnectionBrowser>, file: &QUrl) -> bool;
+        #[qinvokable]
         fn preview_import(self: Pin<&mut ConnectionBrowser>, file: &QUrl) -> QStringList;
         #[qinvokable]
         fn commit_import(self: Pin<&mut ConnectionBrowser>, copies: bool) -> QString;

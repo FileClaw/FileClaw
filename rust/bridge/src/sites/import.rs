@@ -1,6 +1,30 @@
 use super::*;
 use fileclaw_core::sites::import::{parse, read_export};
 impl ffi::ConnectionBrowser {
+    pub(crate) fn export_sites(mut self: Pin<&mut Self>, file: &QUrl) -> bool {
+        let result = (|| {
+            let path = self
+                .rust()
+                .site_file
+                .as_deref()
+                .context("Site Manager unavailable")?;
+            let destination = PathBuf::from(
+                file.to_local_file()
+                    .context("Choose a local export")?
+                    .to_string(),
+            );
+            fileclaw_core::sites::import::export_sites(path, &destination)
+        })();
+        let ok = result.is_ok();
+        self.as_mut().set_site_error(
+            result
+                .err()
+                .map(|error| QString::from(format!("Could not export sites · {error:#}")))
+                .unwrap_or_default(),
+        );
+        ok
+    }
+
     pub(crate) fn preview_import(mut self: Pin<&mut Self>, file: &QUrl) -> QStringList {
         self.as_mut().rust_mut().import = None;
         let mut lines = QStringList::default();
@@ -41,7 +65,7 @@ impl ffi::ConnectionBrowser {
         self.edit_site(|book| {
             preview
                 .apply(book, copies)?
-                .context("No new SFTP sites to import")
+                .context("No new sites, folders or bookmarks to import")
         })
     }
 }

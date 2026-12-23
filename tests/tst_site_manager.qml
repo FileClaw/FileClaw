@@ -343,6 +343,27 @@ Item {
             return null;
         }
 
+        function test_nativeSiteExportAndImport() {
+            const path = files.scratch() + "/FileClaw-sites.json";
+            verify(!button("Export…").enabled);
+            const work = folder("Work");
+            const old = site("Build", work);
+            verify(browser.save_bookmark("", old, "Logs", "", "/var/log").length);
+            verify(button("Export…").enabled);
+            verify(!browser.export_sites("file://" + file));
+            verify(browser.export_sites("file://" + path), browser.siteError);
+            browser.clear_sites();
+            const lines = Array.from(browser.preview_import("file://" + path));
+            verify(lines.some(l => l.includes("Work › Build")), browser.siteError);
+            verify(lines.some(l => l.includes("Logs")));
+            compare(rows().length, 0);
+            const id = browser.commit_import(false);
+            verify(id.length && id !== old, browser.siteError);
+            compare(row(id).parent, named("Work").id);
+            compare(browser.bookmarkRows[0].site, id);
+            compare(browser.bookmarkRows[0].remotePath, "/var/log");
+        }
+
         function test_winScpImport() {
             const path = files.scratch() + "/WinSCP.ini";
             verify(files.write(path, "[Sessions\\Work/Build%20server]\r\nHostName=example.test\r\nUserName=alice\r\nPasswordPlain=discard-me\r\n"));

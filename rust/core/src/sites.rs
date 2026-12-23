@@ -297,6 +297,24 @@ impl Book {
         Ok(book)
     }
 
+    fn validate_bookmark(name: &str, local: &str, remote: &str) -> Result<()> {
+        ensure!(
+            !name.is_empty() && !name.chars().any(char::is_control),
+            "Enter a bookmark name"
+        );
+        ensure!(
+            !local.is_empty() || !remote.is_empty(),
+            "Choose a local or remote folder"
+        );
+        for path in [local, remote] {
+            ensure!(
+                path.is_empty() || (path.starts_with('/') && !path.contains('\0')),
+                "Folder paths must be absolute"
+            );
+        }
+        Ok(())
+    }
+
     pub fn save_bookmark(
         &mut self,
         id: Option<Uuid>,
@@ -306,20 +324,7 @@ impl Book {
         remote: String,
     ) -> Result<Uuid> {
         let name = name.trim();
-        ensure!(
-            !name.is_empty() && !name.chars().any(char::is_control),
-            "Enter a bookmark name"
-        );
-        ensure!(
-            !local.is_empty() || !remote.is_empty(),
-            "Choose a local or remote folder"
-        );
-        for path in [&local, &remote] {
-            ensure!(
-                path.is_empty() || (path.starts_with('/') && !path.contains('\0')),
-                "Folder paths must be absolute"
-            );
-        }
+        Self::validate_bookmark(name, &local, &remote)?;
         if let Some(site) = site {
             ensure!(
                 self.entry(site)?.connection.is_some(),

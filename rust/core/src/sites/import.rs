@@ -1,4 +1,6 @@
+mod native;
 mod winscp;
+pub use native::export_sites;
 
 use super::*;
 use roxmltree::{Document, Node, ParsingOptions};
@@ -10,6 +12,7 @@ const MAX_ENTRIES: usize = 2000;
 
 pub struct Preview {
     sites: Vec<Candidate>,
+    native: Option<native::Archive>,
     pub lines: Vec<String>,
 }
 
@@ -25,10 +28,7 @@ pub fn read_export(path: &Path) -> Result<String> {
         .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
         .open(path)
         .context("Open a regular site export")?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Choose a regular XML or INI file"
-    );
+    ensure!(file.metadata()?.is_file(), "Choose a regular site export");
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "Export exceeds 4 MiB");
@@ -163,11 +163,15 @@ fn imported_connection(
 
 pub fn parse(text: &str, book: &Book) -> Result<Preview> {
     let text = text.trim_start_matches('\u{feff}');
+    if text.trim_start().starts_with('{') {
+        return native::preview(text, book);
+    }
     let mut import = Import {
         book,
         seen: HashSet::new(),
         preview: Preview {
             sites: vec![],
+            native: None,
             lines: vec![],
         },
     };
@@ -178,7 +182,7 @@ pub fn parse(text: &str, book: &Book) -> Result<Preview> {
     }
     ensure!(
         !import.preview.lines.is_empty(),
-        "No sites found. Choose a FileZilla XML or WinSCP INI export"
+        "No sites found. Choose a FileClaw JSON, FileZilla XML or WinSCP INI export"
     );
     Ok(import.preview)
 }
@@ -329,6 +333,9 @@ fn valid_name(name: &str) -> bool {
 
 impl Preview {
     pub fn apply(self, book: &mut Book, copies: bool) -> Result<Option<Uuid>> {
+        if let Some(archive) = self.native {
+            return archive.apply(book, copies);
+        }
         let mut first = None;
         let mut suffixes = HashMap::new();
         'sites: for site in self.sites {

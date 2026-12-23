@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtCore
 import QtQuick.Controls as Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
@@ -9,6 +10,7 @@ import org.kde.kirigami as Kirigami
 EditorDialog {
     id: manager
 
+    signal sitesExported()
     required property var bridge
     required property var transfers
     required property var privateKeyFiles
@@ -54,6 +56,12 @@ EditorDialog {
 
     function importSites() {
         open();
+        importPicker.open();
+    }
+
+    function exportSites() {
+        if (!visible) open();
+        exportPicker.selectedFile = exportPicker.currentFolder + "/FileClaw-sites.json";
         exportPicker.open();
     }
 
@@ -194,9 +202,19 @@ EditorDialog {
 
     FileDialog {
         id: exportPicker
+        title: qsTr("Export saved sites and bookmarks")
+        currentFolder: StandardPaths.writableLocation(StandardPaths.HomeLocation)
+        fileMode: FileDialog.SaveFile
+        defaultSuffix: "json"
+        nameFilters: [qsTr("FileClaw sites (*.json)")]
+        onAccepted: if (manager.bridge.export_sites(selectedFile)) manager.sitesExported()
+    }
+
+    FileDialog {
+        id: importPicker
         title: qsTr("Choose a site export")
-        nameFilters: [qsTr("FileZilla and WinSCP sites (*.xml *.XML *.ini *.INI)"),
-                      qsTr("FileZilla XML (*.xml *.XML)"), qsTr("WinSCP INI (*.ini *.INI)")]
+        nameFilters: [qsTr("Site exports (*.json *.JSON *.xml *.XML *.ini *.INI)"),
+                      qsTr("FileClaw sites (*.json *.JSON)"), qsTr("FileZilla XML (*.xml *.XML)"), qsTr("WinSCP INI (*.ini *.INI)")]
         onAccepted: {
             preview.lines = Array.from(manager.bridge.preview_import(selectedFile));
             if (preview.lines.length) preview.open();
@@ -214,13 +232,13 @@ EditorDialog {
         title: qsTr("Import sites")
         footer: DialogButtons { standardButtons: Controls.Dialog.Ok | Controls.Dialog.Cancel }
         onOpened: {
-            standardButton(Controls.Dialog.Ok).text = qsTr("Import SFTP sites");
+            standardButton(Controls.Dialog.Ok).text = qsTr("Import");
             duplicates.currentIndex = 0;
             sites.positionViewAtBeginning();
         }
         onAccepted: {
             const id = manager.bridge.commit_import(duplicates.currentIndex === 1);
-            if (id) manager.populate(manager.entries.find(row => row.id === id));
+            if (id) manager.populate(manager.entries.find(row => row.id === id) || manager.selected || null);
         }
 
         contentItem: ColumnLayout {
@@ -251,10 +269,10 @@ EditorDialog {
                 }
             }
             RowLayout {
-                Controls.Label { text: qsTr("Same name in the same folder") }
+                Controls.Label { text: qsTr("Duplicate sites and bookmarks") }
                 Controls.ComboBox {
                     id: duplicates
-                    Accessible.name: qsTr("Duplicate sites")
+                    Accessible.name: qsTr("Duplicate sites and bookmarks")
                     model: [qsTr("Skip duplicates"), qsTr("Keep numbered copies")]
                 }
             }
@@ -334,6 +352,7 @@ EditorDialog {
                     onClicked: manager.duplicate()
                 }
                 TreeButton {
+                    Layout.columnSpan: 2
                     text: qsTr("Delete")
                     icon.name: "edit-delete"
                     enabled: entriesView.selectionVisible && Boolean(manager.selected)
@@ -342,8 +361,16 @@ EditorDialog {
                 TreeButton {
                     text: qsTr("Import…")
                     icon.name: "document-import"
-                    Accessible.name: qsTr("Import sites from FileZilla or WinSCP…")
-                    onClicked: exportPicker.open()
+                    Accessible.name: qsTr("Import sites from FileClaw, FileZilla or WinSCP…")
+                    onClicked: importPicker.open()
+                }
+                TreeButton {
+                    text: qsTr("Export…")
+                    icon.name: "document-export"
+                    enabled: manager.entries.length > 0 || manager.bridge.bookmarkRows.length > 0
+                    onClicked: manager.exportSites()
+                    Controls.ToolTip.visible: hovered
+                    Controls.ToolTip.text: qsTr("Export all saved sites, notes, folders and bookmarks. Passwords and private key contents are excluded.")
                 }
                 TreeButton {
                     text: qsTr("Move up")
