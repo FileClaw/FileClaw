@@ -47,6 +47,12 @@ Kirigami.ApplicationWindow {
     property int normalHeight: 760
     onWidthChanged: if (visibility === Window.Windowed) normalWidth = width
     onHeightChanged: if (visibility === Window.Windowed) normalHeight = height
+    // Hide and minimize lose the current visibility before a later launch
+    // or tray click asks us to restore the window.
+    onVisibilityChanged: {
+        if (visibility === Window.Windowed || visibility === Window.Maximized)
+            desktopSettings.maximized = visibility === Window.Maximized;
+    }
     onClosing: close => {
         if (!lifecycle.mayClose(window.exiting)) {
             close.accepted = false;
@@ -63,7 +69,6 @@ Kirigami.ApplicationWindow {
         })));
         desktopSettings.windowWidth = normalWidth;
         desktopSettings.windowHeight = normalHeight;
-        desktopSettings.maximized = visibility === Window.Maximized;
         desktopSettings.sync();
     }
 
@@ -353,6 +358,10 @@ Kirigami.ApplicationWindow {
         trayEnabled: desktopSettings.trayIcon
         maximized: desktopSettings.maximized
         saving: queueOwner.queueSaving
+    }
+    function restoreWindow() {
+        startupDelay.stop();
+        lifecycle.restoreWindow();
     }
     function quit() { lifecycle.quit(); }
 

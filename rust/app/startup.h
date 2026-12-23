@@ -10,6 +10,8 @@
 #include "fileclaw_bridge/src/local_filesystem.cxxqt.h"
 #include "fileclaw_bridge/src/secret_store.cxxqt.h"
 #include "fileclaw_bridge/src/tray_icon.cxxqt.h"
+#include <KDBusService>
+#include <KWindowSystem>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
 #include <QtGui/QIcon>
@@ -56,6 +58,13 @@ inline void
 load_main(QQmlApplicationEngine& engine, const QVariantMap& values)
 {
     auto* app = QCoreApplication::instance();
+    // Register before Main.qml can open the queue. A second launch forwards
+    // its activation token and exits here. Snapshots need their own window.
+    KDBusService* service = nullptr;
+    if (qEnvironmentVariableIsEmpty("FILECLAW_SNAPSHOT")) {
+        // Without a session bus the queue lock still protects the data.
+        service = new KDBusService(KDBusService::Unique | KDBusService::NoExitOnFailure, app);
+    }
     auto* filesystem = new LocalFilesystem(app);
     filesystem->setShowHidden(false);
     auto properties = values;
@@ -67,6 +76,15 @@ load_main(QQmlApplicationEngine& engine, const QVariantMap& values)
     properties.insert(QStringLiteral("filesystem"), QVariant::fromValue(static_cast<QObject*>(filesystem)));
     engine.setInitialProperties(properties);
     engine.loadFromModule("FileClaw.App", "Main");
+    if (service && service->isRegistered() && !engine.rootObjects().isEmpty()) {
+        auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+        QObject::connect(service, &KDBusService::activateRequested, window, [window] {
+            QMetaObject::invokeMethod(window, "restoreWindow");
+            KWindowSystem::updateStartupId(window);
+            window->raise();
+            KWindowSystem::activateWindow(window);
+        });
+    }
 }
 
 // Saves the window as an image after `delay` milliseconds and quits: 0 when

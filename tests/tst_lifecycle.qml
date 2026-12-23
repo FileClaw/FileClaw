@@ -13,6 +13,9 @@ TestCase {
     QtObject {
         id: app
         property bool visible: true
+        property int visibility: Window.Windowed
+        function showNormal() { visibility = Window.Windowed; }
+        function showMaximized() { visibility = Window.Maximized; }
         property int closes: 0
         function close() { if (lifecycle.mayClose(false)) ++closes; }
         function hide() { visible = false; }
@@ -54,6 +57,18 @@ TestCase {
         lifecycle.scheduleCompletion(() => calls++);
         tryCompare(lifecycle, "completion", null);
         compare(calls, 1);
+    }
+    function test_restoreWindow() {
+        app.visibility = Window.Minimized;
+        lifecycle.restoreWindow();
+        compare(app.visibility, Window.Windowed);
+        lifecycle.maximized = true;
+        app.visibility = Window.Hidden;
+        lifecycle.restoreWindow();
+        compare(app.visibility, Window.Maximized);
+        lifecycle.maximized = false;
+        lifecycle.restoreWindow();
+        compare(app.visibility, Window.Maximized);
     }
     function test_quitWaitsForDurableQueue() {
         lifecycle.saving = true;

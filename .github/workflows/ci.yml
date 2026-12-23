@@ -35,7 +35,7 @@ jobs:
           # under several locales, so allow them and generate those.
           sed -i '/^NoExtract/d' /etc/pacman.conf
           pacman -Syu --noconfirm --needed \
-            python python-yaml cargo-audit gcc git kio kirigami kservice pkgconf \
+            python python-yaml cargo-audit gcc git kdbusaddons kio kirigami kservice kwindowsystem pkgconf \
             qt6-base qt6-declarative rust shellcheck ttf-dejavu
           pacman -S --noconfirm glibc
           printf '%s UTF-8\n' en_US.UTF-8 da_DK.UTF-8 en_DK.UTF-8 tr_TR.UTF-8 >/etc/locale.gen
@@ -122,7 +122,7 @@ jobs:
     steps:
       - name: Install test dependencies
         run: |
-          pacman -Syu --noconfirm --needed gcc git kio kirigami kservice pkgconf qt6-base qt6-declarative rust ttf-dejavu openssh python python-dbus python-gobject dbus gnome-keyring
+          pacman -Syu --noconfirm --needed gcc git kdbusaddons kio kirigami kservice kwindowsystem pkgconf qt6-base qt6-declarative rust ttf-dejavu openssh python python-dbus python-gobject dbus gnome-keyring
           useradd -m fixture
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

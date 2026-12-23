@@ -46,9 +46,12 @@ QtObject {
         if (!appWindow.visible) showWindow();
         appWindow.close();
     }
-    function showWindow() {
+    function restoreWindow() {
         if (appWindow.visibility === Window.Hidden || appWindow.visibility === Window.Minimized)
             maximized ? appWindow.showMaximized() : appWindow.showNormal();
+    }
+    function showWindow() {
+        restoreWindow();
         appWindow.raise();
         appWindow.requestActivate();
     }

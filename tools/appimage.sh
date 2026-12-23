@@ -43,7 +43,7 @@ install_deps() {
     "${apt[@]}" install -y --no-install-recommends \
         build-essential ca-certificates curl file git pkgconf rustup \
         qmake6 qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools \
-        libkf6coreaddons-dev libkf6kio-dev libkf6service-dev \
+        libkf6coreaddons-dev libkf6dbusaddons-dev libkf6kio-dev libkf6service-dev libkf6windowsystem-dev \
         qt6-wayland qt6-svg-plugins qt6-image-formats-plugins \
         qml6-module-qtcore qml6-module-qtqml-models qml6-module-qtqml-workerscript \
         qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs \
@@ -108,6 +108,7 @@ package() {
     # libraries they need.
     copy_from_qt "$qt_qml/org/kde/desktop" "$appdir/usr/qml/org/kde/desktop"
     copy_from_qt "$qt_qml/org/kde/qqc2desktopstyle" "$appdir/usr/qml/org/kde/qqc2desktopstyle"
+    copy_from_qt "$qt_plugins/kf6/kwindowsystem" "$appdir/usr/plugins/kf6/kwindowsystem"
     copy_from_qt "$qt_plugins/kf6/kirigami" "$appdir/usr/plugins/kf6/kirigami"
     copy_from_qt "$qt_plugins/platformthemes/KDEPlasmaPlatformTheme6.so" \
         "$appdir/usr/plugins/platformthemes/KDEPlasmaPlatformTheme6.so"

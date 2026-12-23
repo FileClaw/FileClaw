@@ -56,10 +56,20 @@ fn main() {
     unsafe {
         builder.cc_builder(|build| {
             // The bridge's headers include these.
-            for library in ["KService", "KCoreAddons", "KIOCore", "KIOGui", "KIO"] {
+            for library in [
+                "KService",
+                "KCoreAddons",
+                "KIOCore",
+                "KIOGui",
+                "KIO",
+                "KDBusAddons",
+                "KWindowSystem",
+            ] {
                 build.include(kf6.join(library));
             }
         })
     }
     .build();
+    println!("cargo::rustc-link-lib=KF6DBusAddons");
+    println!("cargo::rustc-link-lib=KF6WindowSystem");
 }
