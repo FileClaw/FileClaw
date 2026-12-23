@@ -115,6 +115,63 @@ Item {
             fail("Missing choice " + text);
         }
 
+        function shown() { return manager.treeView.visibleRows.map(item => item.row.name); }
+
+        function test_search() {
+            const work = folder("Work"), alpha = site("Alpha"), beta = site("Béta", work), gamma = site("Gamma", work);
+            select(alpha);
+            const field = manager.searchField;
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(field.activeFocus);
+
+            // Names without regard to case and accents, with the folders that lead there.
+            for (const letter of "beta") keyClick(letter);
+            compare(shown(), ["My Sites", "Work", "Béta"]);
+            compare(manager.entryId, alpha, "typing opens nothing");
+            verify(!manager.canMoveUp && !manager.canMoveDown && !button("Delete").enabled);
+            keyClick(Qt.Key_Return);
+            compare(manager.entryId, beta);
+            verify(manager.treeView.contentItem.activeFocus && button("Delete").enabled);
+
+            // A folder's name finds what it holds. Host and user count too.
+            field.text = "work gam";
+            compare(shown(), ["My Sites", "Work", "Gamma"]);
+            field.text = "example.test";
+            compare(shown().length, 5);
+            field.text = "nothing";
+            compare(shown(), []);
+
+            // Escape clears the search first, then closes.
+            field.forceActiveFocus();
+            keyClick(Qt.Key_Escape);
+            compare(field.text, "");
+            verify(manager.opened);
+            compare(shown().length, 5);
+
+            // What was just made is never hidden.
+            field.text = "alpha";
+            newFolder("Later");
+            compare(field.text, "");
+            verify(shown().includes("Later"));
+
+            field.text = "alpha";
+            manager.close();
+            tryCompare(manager, "visible", false);
+            manager.open();
+            tryCompare(manager, "opened", true);
+            compare(field.text, "");
+        }
+
+        function test_searchIsLevelWithTheTabs() {
+            select(site("Alpha"));
+            waitForRendering(manager.contentItem);
+            const field = manager.searchField;
+            const tab = findItem(manager.contentItem, item => item.text === "General" && item.checked !== undefined);
+            const y = item => item.mapToItem(root, 0, 0).y;
+            compare(y(field), y(tab));
+            compare(y(field) + field.height, y(tab) + tab.height);
+        }
+
         function test_unsavedSiteSwitch() {
             const a = site("Alpha"), b = site("Bravo");
             select(a);

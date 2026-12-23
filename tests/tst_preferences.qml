@@ -487,6 +487,9 @@ Item {
             const shown = () => list.model.map(item => item.row.id);
             compare(dialog.matchingPages, null);
             compare(shown().length, dialog.pages.length);
+            list.forceActiveFocus();
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(search.activeFocus, "Ctrl+F");
 
             // A page's own name matches, and its parent stays in view.
             search.text = "SFTP";

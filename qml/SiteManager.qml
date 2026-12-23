@@ -35,8 +35,38 @@ EditorDialog {
     // The selected entry's place among the entries of its folder.
     readonly property var siblings: selected ? entries.filter(row => row.parent === selected.parent) : []
     readonly property int siblingIndex: siblings.findIndex(row => row.id === entryId)
-    readonly property bool canMoveUp: bridge.sitesReady && siblingIndex > 0
-    readonly property bool canMoveDown: bridge.sitesReady && siblingIndex >= 0 && siblingIndex < siblings.length - 1
+    // Entries move among neighbours a search may hide, so not while it does.
+    readonly property bool canMoveUp: bridge.sitesReady && !entriesView.filtering && siblingIndex > 0
+    readonly property bool canMoveDown: bridge.sitesReady && !entriesView.filtering && siblingIndex >= 0 && siblingIndex < siblings.length - 1
+    readonly property alias searchField: search
+    // The entries whose name, host, user or folders contain every word, or null without a search.
+    readonly property var matchingEntries: {
+        const words = searchable(search.text).split(/\s+/).filter(word => word.length > 0);
+        if (!words.length) return null;
+        const texts = {};
+        const result = [];
+        // A folder comes before what it holds, so its text is ready for them.
+        for (const row of entries) {
+            const folder = (texts[row.parent] ?? "") + "\n" + searchable(row.name);
+            if (row.isFolder) texts[row.id] = folder;
+            const text = row.isFolder ? folder : [folder, searchable(row.host), searchable(row.user)].join("\n");
+            if (words.every(word => text.includes(word))) result.push(row.id);
+        }
+        return result;
+    }
+    // Case and accents do not matter, as in the settings search.
+    function searchable(text) {
+        return String(text ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase();
+    }
+    // Enter opens the first match, unless the open entry is one.
+    function openMatch() {
+        if (matchingEntries?.length && !matchingEntries.includes(entryId)) choose(matchingEntries[0]);
+        entriesView.contentItem.forceActiveFocus();
+    }
+    // A new entry must not start out hidden by a search it does not match.
+    function showNew() {
+        if (matchingEntries && !matchingEntries.includes(entryId)) search.clear();
+    }
     // Compare the values we would save, including drafts without an entry ID.
     readonly property var siteFields: [
         entryName.text.trim(), hostField.text, userField.text, portField.text,
@@ -222,6 +252,7 @@ EditorDialog {
         const id = bridge.save_site_folder("", parent, name);
         if (!id.length) return;
         populate(entries.find(row => row.id === id));
+        showNew();
         rename();
     }
 
@@ -234,7 +265,9 @@ EditorDialog {
     function duplicate() {
         beforeLeaving(() => {
             const id = bridge.duplicate_site(entryId);
-            if (id.length) populate(entries.find(row => row.id === id));
+            if (!id.length) return;
+            populate(entries.find(row => row.id === id));
+            showNew();
         });
     }
 
@@ -263,16 +296,19 @@ EditorDialog {
     }
 
     function save() {
+        const added = !entryId;
         const parent = parentField.currentValue || "";
         const id = editingFolder
                    ? bridge.save_site_folder(entryId, parent, entryName.text)
                    : bridge.save_site(entryId, parent, siteFields, keyFile, authField.currentIndex, siteLimit.value);
         if (!id.length) return false;
         populate(entries.find(row => row.id === id));
+        if (added) showNew();
         return true;
     }
 
     onAboutToShow: {
+        search.clear();
         populate(selected || entries[0] || null);
     }
 
@@ -320,7 +356,9 @@ EditorDialog {
         }
         onAccepted: {
             const id = manager.bridge.commit_import(duplicates.currentIndex === 1);
-            if (id) manager.populate(manager.entries.find(row => row.id === id) || manager.selected || null);
+            if (!id) return;
+            manager.populate(manager.entries.find(row => row.id === id) || manager.selected || null);
+            manager.showNew();
         }
 
         contentItem: ColumnLayout {
@@ -394,13 +432,31 @@ EditorDialog {
             Layout.fillHeight: true
             spacing: 8
 
-            Controls.Label { text: qsTr("Select entry:") }
+            // Level with the tabs beside it. Ctrl+F comes with the control.
+            Kirigami.SearchField {
+                id: search
+                objectName: "siteSearch"
+                Layout.fillWidth: true
+                Layout.preferredHeight: sections.implicitHeight
+                placeholderText: qsTr("Search sites…")
+                Accessible.name: qsTr("Search sites")
+                Keys.onDownPressed: entriesView.contentItem.forceActiveFocus()
+                Keys.onReturnPressed: manager.openMatch()
+                Keys.onEnterPressed: manager.openMatch()
+                Keys.onEscapePressed: event => {
+                    // The first Escape clears the search; the next one closes the dialog.
+                    if (text) clear();
+                    else event.accepted = false;
+                }
+            }
             DialogTree {
                 id: entriesView
                 description: qsTr("Saved sites and folders")
                 rows: manager.treeRows
+                filterIds: manager.matchingEntries
+                emptyText: qsTr("No sites match the search.")
                 selectedId: manager.entryId
-                movable: manager.bridge.sitesReady
+                movable: manager.bridge.sitesReady && !filtering
                 markSelected: manager.dirty && Boolean(manager.selected)
                 onChosen: key => manager.choose(key)
                 onMoveRequested: (key, parent, index) => manager.moveEntry(key, parent, index)

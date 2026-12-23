@@ -417,6 +417,7 @@ EditorDialog {
         ColumnLayout {
             Layout.preferredWidth: 218
             Layout.fillHeight: true
+            // Ctrl+F comes with the control. A second shortcut for it would block both.
             Kirigami.SearchField {
                 id: pageSearch
                 Layout.fillWidth: true
@@ -430,11 +431,6 @@ EditorDialog {
                     if (text) clear();
                     else event.accepted = false;
                 }
-            }
-            Shortcut {
-                sequences: [StandardKey.Find]
-                enabled: dialog.opened
-                onActivated: pageSearch.forceActiveFocus()
             }
             DialogTree {
                 id: tree
