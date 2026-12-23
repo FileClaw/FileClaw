@@ -41,6 +41,12 @@ mod ffi {
         #[qinvokable]
         #[cxx_name = "makeExecutable"]
         fn make_executable(self: &TestFiles, path: &QString) -> bool;
+        /// The permissions at `path` as "0644", following a link; empty when there is nothing.
+        #[qinvokable]
+        fn mode(self: &TestFiles, path: &QString) -> QString;
+        #[qinvokable]
+        #[cxx_name = "setMode"]
+        fn set_mode(self: &TestFiles, path: &QString, mode: i32) -> bool;
         /// A new file of `bytes` zero bytes.
         #[qinvokable]
         #[cxx_name = "makeFile"]
@@ -124,6 +130,18 @@ impl ffi::TestFiles {
             let mut permissions = metadata.permissions();
             permissions.set_mode(permissions.mode() | 0o700);
             std::fs::set_permissions(&file, permissions).is_ok()
+        })
+    }
+
+    fn mode(&self, file: &QString) -> QString {
+        std::fs::metadata(path(file))
+            .map(|metadata| QString::from(format!("{:04o}", metadata.mode() & 0o7777)))
+            .unwrap_or_default()
+    }
+
+    fn set_mode(&self, file: &QString, mode: i32) -> bool {
+        u32::try_from(mode).is_ok_and(|mode| {
+            std::fs::set_permissions(path(file), std::fs::Permissions::from_mode(mode)).is_ok()
         })
     }
 

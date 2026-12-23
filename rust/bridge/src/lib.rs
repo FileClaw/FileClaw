@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use cxx_qt::{CxxQtType, Threading};
@@ -30,6 +31,7 @@ mod desktop_session;
 mod file_editor;
 mod file_list;
 mod file_list_model;
+mod file_mode;
 mod local;
 mod local_filesystem;
 mod messages;
@@ -85,6 +87,8 @@ mod ffi {
         #[qproperty(QStringList, wallet_cleanup, cxx_name = "walletCleanup")]
         #[qproperty(bool, busy)]
         #[qproperty(bool, mutating)]
+        /// A change is running that `cancel` can end early.
+        #[qproperty(bool, stoppable)]
         #[qproperty(bool, connected)]
         #[qproperty(bool, can_reconnect, cxx_name = "canReconnect")]
         #[qproperty(QString, listing)]
@@ -462,6 +466,28 @@ mod ffi {
         fn rename_entry(self: Pin<&mut ConnectionBrowser>, entry_id: &QString, name: &QString);
         #[qinvokable]
         fn delete_entries(self: Pin<&mut ConnectionBrowser>, entry_ids: &QStringList);
+        /// The chmod text for what the entries' permissions have in common, empty when that
+        /// is nothing. Keeps the entries for `change_permissions`, so the folder can refresh
+        /// while the user decides.
+        #[qinvokable]
+        fn choose_permissions(
+            self: Pin<&mut ConnectionBrowser>,
+            entry_ids: &QStringList,
+        ) -> QString;
+        /// Applies chmod text to the entries given to `choose_permissions`. With `recurse`,
+        /// folders' contents change too, and `files` and `folders` say which kinds do.
+        #[qinvokable]
+        fn change_permissions(
+            self: Pin<&mut ConnectionBrowser>,
+            mode: &QString,
+            recurse: bool,
+            files: bool,
+            folders: bool,
+        );
+        /// The entries whose permissions were to change, as the new listing has them.
+        #[qsignal]
+        #[cxx_name = "permissionsChanged"]
+        fn permissions_changed(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
         #[qinvokable]
         fn refresh(self: Pin<&mut ConnectionBrowser>);
         #[qinvokable]
@@ -710,6 +736,9 @@ pub struct ConnectionBrowserRust {
     wallet_cleanup: QStringList,
     busy: bool,
     mutating: bool,
+    stoppable: bool,
+    /// Ends the running change early.
+    stop: Arc<AtomicBool>,
     connected: bool,
     can_reconnect: bool,
     listing: QString,
@@ -739,6 +768,8 @@ pub struct ConnectionBrowserRust {
     /// When the listing on its way, or the last one, was requested.
     listing_requested: std::time::Instant,
     entries: Snapshot<RemotePath>,
+    /// The folder and entries the permissions dialog is open for.
+    permission_targets: Option<(RemotePath, Vec<RemotePath>)>,
     // Available only while dispatching the explicit activation, never for rename/delete.
     active_link: Option<(QString, LinkTarget)>,
     tree: RemoteTree,
@@ -862,6 +893,8 @@ impl Default for ConnectionBrowserRust {
             wallet_cleanup: QStringList::default(),
             busy: false,
             mutating: false,
+            stoppable: false,
+            stop: Arc::default(),
             connected: false,
             can_reconnect: false,
             listing: QString::default(),
@@ -883,6 +916,7 @@ impl Default for ConnectionBrowserRust {
             remembered_rejected: false,
             current_path,
             entries,
+            permission_targets: None,
             active_link: None,
             tree,
             tree_reads: Arc::new(Semaphore::new(2)),
@@ -1170,6 +1204,11 @@ impl ffi::ConnectionBrowser {
 
     fn cancel(mut self: Pin<&mut Self>) {
         if *self.mutating() {
+            if *self.stoppable() {
+                self.stop.store(true, Ordering::Relaxed);
+                self.as_mut().set_stoppable(false);
+                self.set_status(QString::from("Stopping…"));
+            }
             return;
         }
         self.as_mut().abort_request();

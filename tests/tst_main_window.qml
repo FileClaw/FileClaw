@@ -225,6 +225,80 @@ Item {
             verify(localBar.field.activeFocus);
         }
 
+        // File permissions, from the context menu to the server and back into the list.
+        function test_3_remotePermissions() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            const folder = root.scratch + "/remote/attributes";
+            verify(files.makeDirectory(folder + "/work/sub"));
+            for (const [name, mode] of [["one.txt", 0o644], ["two.txt", 0o600], ["work/inner.txt", 0o644], ["work/sub/deep.txt", 0o4644]])
+                verify(files.write(folder + "/" + name, name) && files.setMode(folder + "/" + name, mode));
+            for (const name of ["work", "work/sub"]) verify(files.setMode(folder + "/" + name, 0o755));
+            verify(files.symlink("two.txt", folder + "/link"));
+            verify(files.symlink("../two.txt", folder + "/work/outward"));
+            const modes = (...names) => names.map(name => files.mode(folder + "/" + name)).join(" ");
+            const entry = name => remoteList.orderedEntries().find(row => row.name === name);
+            const selected = () => remoteList.selected.map(row => row.name).sort().join(" ");
+            const part = name => findChild(remoteList.permissionsDialog.contentItem, name);
+            const choose = (names, shared) => {
+                remoteList.restoreSelection(names.map(name => entry(name).entryId));
+                remoteList.showPermissionsDialog();
+                tryCompare(remoteList.permissionsDialog, "opened", true);
+                compare(part("modeField").text, shared);
+            };
+            const enter = text => {
+                part("modeField").selectAll();
+                type(text);
+                keyClick(Qt.Key_Return);
+                tryVerify(() => !remoteList.dialogOpen && !browser.busy, 20000);
+            };
+            const reports = text => verify(browser.messageLog.trim().endsWith(text), browser.messageLog.slice(-300));
+
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && !browser.busy && entry("one.txt"), 20000);
+            choose(["one.txt"], "00644");
+            enter("755");
+            compare(modes("one.txt"), "0755");
+            compare(entry("one.txt").permissions, "0755");
+            reports('Changed permissions of "one.txt" to 0755');
+            tryVerify(() => selected() === "one.txt", 5000, "the entry stays selected");
+
+            // A link shows and changes its target's permissions, not its own rwxrwxrwx.
+            choose(["link"], "00600");
+            enter("u+x");
+            compare(modes("two.txt"), "0700");
+
+            // Only what is typed changes when the entries differ.
+            choose(["one.txt", "two.txt"], "u=rwx,g-ws,o-wt");
+            enter("g+w");
+            compare(modes("one.txt", "two.txt"), "0775 0720");
+            tryVerify(() => selected() === "one.txt two.txt", 5000);
+
+            // Files inside the folder only; what a link in there leads to is left alone.
+            choose(["work"], "00755");
+            mouseClick(part("recurse"));
+            mouseClick(part("applyFiles"));
+            part("modeField").forceActiveFocus();
+            enter("600");
+            compare(modes("work", "work/sub", "work/inner.txt", "work/sub/deep.txt", "two.txt"), "0755 0755 0600 4600 0720");
+            reports("Changed permissions of 2 entries · Skipped 1 symbolic link");
+
+            // The list refreshing meanwhile, as after an upload, does not lose the change.
+            choose(["one.txt"], "00775");
+            browser.refresh();
+            tryVerify(() => !browser.busy, 20000);
+            verify(remoteList.dialogOpen);
+            enter("640");
+            compare(modes("one.txt"), "0640");
+
+            // Refused by the server: reported, and the list still matches it.
+            choose(["two.txt"], "00720");
+            verify(files.remove(folder + "/two.txt"));
+            enter("600");
+            reports('two.txt": No such file');
+            verify(!entry("two.txt"));
+        }
+
         // Editing a remote file, through every question, up to quitting with unsent changes.
         function test_4_editing() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");

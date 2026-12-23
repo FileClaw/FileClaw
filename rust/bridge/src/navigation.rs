@@ -1,6 +1,14 @@
 //! Remote navigation, listing publication and file operations.
 use super::*;
-use fileclaw_sftp::{browser::folder_warning, error_message};
+use fileclaw_sftp::browser::{PermissionChange, folder_warning};
+use fileclaw_sftp::error_message;
+use fileclaw_sftp::permissions::ModeChange;
+
+/// A change to the server that ends by listing the folder again.
+enum Work {
+    Files(FileChange<RemotePath>),
+    Permissions(PermissionChange),
+}
 
 impl ffi::ConnectionBrowser {
     pub(super) fn navigate(self: Pin<&mut Self>, path: &QString) {
@@ -169,51 +177,119 @@ impl ffi::ConnectionBrowser {
         self.change(change);
     }
 
-    pub(super) fn change(mut self: Pin<&mut Self>, change: anyhow::Result<FileChange<RemotePath>>) {
+    pub(super) fn choose_permissions(mut self: Pin<&mut Self>, entry_ids: &QStringList) -> QString {
+        match self.rust().entries.permissions(entry_ids) {
+            Ok((names, modes)) => {
+                let directory = self.rust().current_path.clone();
+                self.as_mut().rust_mut().permission_targets = Some((directory, names));
+                QString::from(ModeChange::common(modes).to_string())
+            }
+            Err(error) => {
+                self.as_mut().rust_mut().permission_targets = None;
+                self.report(format!("Error · {}", error_message(&error)));
+                QString::default()
+            }
+        }
+    }
+
+    pub(super) fn change_permissions(
+        mut self: Pin<&mut Self>,
+        mode: &QString,
+        recurse: bool,
+        files: bool,
+        folders: bool,
+    ) {
         if *self.busy() {
             return;
         }
+        let Some((directory, names)) = self.as_mut().rust_mut().permission_targets.take() else {
+            return;
+        };
+        let Some(mode) = ModeChange::parse(&mode.to_string()) else {
+            self.report("Error · The entered chmod is invalid");
+            return;
+        };
+        self.run(Work::Permissions(PermissionChange {
+            directory,
+            names,
+            mode,
+            recurse,
+            files,
+            folders,
+        }));
+    }
+
+    pub(super) fn change(self: Pin<&mut Self>, change: anyhow::Result<FileChange<RemotePath>>) {
+        if *self.busy() || self.rust().session.is_none() {
+            return;
+        }
+        match change {
+            Ok(change) => self.run(Work::Files(change)),
+            Err(error) => self.report(format!("Error · {}", error_message(&error))),
+        }
+    }
+
+    fn run(mut self: Pin<&mut Self>, work: Work) {
         let Some(session) = self.rust().session.clone() else {
             return;
         };
         let Ok(runtime) = runtime() else { return };
-        let change = match change {
-            Ok(change) => change,
-            Err(error) => {
-                self.report(format!("Error · {}", error_message(&error)));
-                return;
-            }
-        };
         let path = self.rust().current_path.clone();
         let keep_links = self.rust().keep_link_paths;
         let qt_thread = self.qt_thread();
         self.as_mut().rust_mut().listing_requested = std::time::Instant::now();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.as_mut().rust_mut().stop = stop.clone();
         self.as_mut().set_mutating(true);
-        self.as_mut().set_busy(true);
+        // Only this can take long enough to be worth ending.
         self.as_mut()
-            .set_status(QString::from("Updating remote directory…"));
+            .set_stoppable(matches!(&work, Work::Permissions(change) if change.recurse));
+        self.as_mut().set_busy(true);
+        self.as_mut().set_status(QString::from(match &work {
+            Work::Files(_) => "Updating remote directory…",
+            Work::Permissions(_) => "Changing permissions…",
+        }));
         let task = runtime.spawn(async move {
-            let result = session.change(&path, &change).await;
-            let listing = session.directory(path, keep_links).await;
-            let message = match &result {
-                Ok(()) => change.success_message(),
-                Err(error) => format!("Error · {}", error_message(error)),
+            let result = match &work {
+                Work::Files(change) => session
+                    .change(&path, change)
+                    .await
+                    .map(|()| change.success_message()),
+                Work::Permissions(change) => session.change_permissions(change, &stop).await,
             };
-            let warning = match (&result, &listing) {
-                (Ok(()), Ok((directory, entries))) => folder_warning(&change, directory, entries),
+            let listing = session.directory(path, keep_links).await;
+            let warning = match (&work, &result, &listing) {
+                (Work::Files(change), Ok(_), Ok((directory, entries))) => {
+                    folder_warning(change, directory, entries)
+                }
                 _ => None,
             };
+            let succeeded = result.is_ok();
+            let message =
+                result.unwrap_or_else(|error| format!("Error · {}", error_message(&error)));
             let _ = qt_thread.queue(move |mut object| {
                 object.as_mut().set_mutating(false);
-                let changed = result.is_ok() && listing.is_ok();
+                object.as_mut().set_stoppable(false);
+                let listed = listing.is_ok();
                 object
                     .as_mut()
-                    .apply_listing(listing, Some((message, result.is_ok())));
+                    .apply_listing(listing, Some((message, succeeded)));
                 if let Some(warning) = warning {
                     object.as_mut().report(format!("Warning · {warning}"));
                 }
-                if changed && let Some(id) = object.rust().entries.changed_id(&change) {
-                    object.connection_entry_changed(&id);
+                if !listed {
+                    return;
+                }
+                match work {
+                    Work::Files(change) => {
+                        if succeeded && let Some(id) = object.rust().entries.changed_id(&change) {
+                            object.connection_entry_changed(&id);
+                        }
+                    }
+                    Work::Permissions(change) => {
+                        let ids = object.rust().entries.ids(&change.names);
+                        object.permissions_changed(&ids);
+                    }
                 }
             });
         });

@@ -22,6 +22,7 @@ fn main() {
         .file("src/desktop_services.rs")
         .file("src/local_filesystem.rs")
         .file("src/file_editor.rs")
+        .file("src/file_mode.rs")
         .file("src/tray_icon.rs")
         .file("src/qt.rs");
     // SAFETY: only adds header folders to the C++ compiler's search path.

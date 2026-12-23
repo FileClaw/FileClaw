@@ -101,6 +101,38 @@ impl<Name: Clone> Snapshot<Name> {
         Ok(FileChange::Delete(selected))
     }
 
+    /// The names of the entries, and the permissions of each: for a link, those of what it
+    /// points to.
+    pub fn permissions(&self, ids: &QStringList) -> Result<(Vec<Name>, Vec<u32>)> {
+        ensure!(!ids.is_empty(), "Select entries to change");
+        let mut names = Vec::new();
+        let mut modes = Vec::new();
+        for id in ids.iter() {
+            let entry = self.entry(id)?;
+            names.push(entry.name.clone());
+            modes.extend(match entry.kind {
+                EntryKind::Link => entry.details.target_permissions,
+                _ => entry.details.permissions,
+            });
+        }
+        Ok((names, modes))
+    }
+
+    /// The current IDs of the entries with these names.
+    pub fn ids(&self, names: &[Name]) -> QStringList
+    where
+        Name: Ord,
+    {
+        let names: std::collections::BTreeSet<_> = names.iter().collect();
+        let mut ids = QList::<QString>::default();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if names.contains(&entry.name) {
+                ids.append(self.entry_id(index));
+            }
+        }
+        QStringList::from(&ids)
+    }
+
     fn require_revision(&self, revision: &str) -> Result<()> {
         ensure!(
             revision.parse::<u64>().ok() == Some(self.revision),

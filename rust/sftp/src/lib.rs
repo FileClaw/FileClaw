@@ -19,6 +19,7 @@ pub use errors::error_message;
 pub mod files;
 pub mod local;
 pub mod local_names;
+pub mod permissions;
 pub mod proxy;
 pub mod throttle;
 pub mod trace;
@@ -262,9 +263,7 @@ async fn list_at(sftp: &SftpSession, path: SftpString) -> Result<Vec<RemoteEntry
         .map(|entry| remote_entry(entry.file_name(), &entry.metadata(), None))
         .collect();
     Ok(finish_listing(&path, entries, |path| async move {
-        sftp.metadata(path)
-            .await
-            .is_ok_and(|attrs| attrs.file_type().is_dir())
+        sftp.metadata(path).await.ok()
     })
     .await)
 }
@@ -279,6 +278,7 @@ pub(crate) fn remote_entry(
             link_to_directory: false,
             modified: attrs.mtime.map(i64::from),
             permissions: attrs.permissions,
+            target_permissions: None,
             owner: attrs.uid.zip(attrs.gid),
             owner_names,
             items: None,
@@ -289,11 +289,11 @@ pub(crate) fn remote_entry(
     }
 }
 
-/// Marks links to folders and sorts the entries by name. `is_folder` follows a link.
-pub(crate) async fn finish_listing<F: Future<Output = bool>>(
+/// Adds what links point to and sorts the entries by name. `target` follows a link.
+pub(crate) async fn finish_listing<F: Future<Output = Option<FileAttributes>>>(
     path: &SftpString,
     mut entries: Vec<RemoteEntry>,
-    is_folder: impl Fn(SftpString) -> F,
+    target: impl Fn(SftpString) -> F,
 ) -> Vec<RemoteEntry> {
     // READDIR describes the link itself. Ask only for target metadata, in parallel,
     // with a shared deadline so a slow or broken link cannot block the listing.
@@ -305,13 +305,16 @@ pub(crate) async fn finish_listing<F: Future<Output = bool>>(
         .collect();
     let mut lookups = stream::iter(links)
         .map(|(index, path)| {
-            let folder = is_folder(path);
-            async move { (index, folder.await) }
+            let found = target(path);
+            async move { (index, found.await) }
         })
         .buffer_unordered(12);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while let Ok(Some((index, folder))) = tokio::time::timeout_at(deadline, lookups.next()).await {
-        entries[index].details.link_to_directory = folder;
+    while let Ok(Some((index, found))) = tokio::time::timeout_at(deadline, lookups.next()).await {
+        if let Some(attrs) = found {
+            entries[index].details.link_to_directory = attrs.file_type().is_dir();
+            entries[index].details.target_permissions = attrs.permissions;
+        }
     }
     entries.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
     entries

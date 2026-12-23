@@ -2,6 +2,8 @@ mod helpers;
 pub(crate) use helpers::{Helper, KeyMismatch};
 mod keys;
 pub use keys::{KeyPreferences, inspect_private_key};
+mod permissions;
+pub use permissions::PermissionChange;
 use std::fs;
 use std::io::{self, Write};
 use std::net::Ipv6Addr;
@@ -1257,9 +1259,7 @@ impl BrowserSession {
                     .collect();
                 let sftp = &self.sftp;
                 let rows = finish_listing(&actual, entries, |path| async move {
-                    sftp.stat(path)
-                        .await
-                        .is_ok_and(|found| found.attrs.file_type().is_dir())
+                    sftp.stat(path).await.ok().map(|found| found.attrs)
                 })
                 .await;
                 trace.log(Level::Info, "Response:", || {

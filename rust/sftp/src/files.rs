@@ -17,6 +17,9 @@ pub struct FileDetails {
     pub items: Option<u64>,
     pub modified: Option<i64>,
     pub permissions: Option<u32>,
+    /// For a remote link, the permissions of what it points to: changing a link's
+    /// permissions changes those.
+    pub target_permissions: Option<u32>,
     pub owner: Option<(u32, u32)>,
     /// Owner and group names from the server's `ls -l` style line, when it has one.
     pub owner_names: Option<(String, String)>,

@@ -569,6 +569,12 @@ Kirigami.ApplicationWindow {
                 session.remoteSelection = [entryId];
                 if (window.currentTab === session) remoteFiles.revealEntry(entryId);
             }
+            onPermissionsChanged: ids => {
+                session.remoteSelection = ids;
+                Qt.callLater(() => {
+                    if (window.currentTab === session) remoteFiles.restoreSelection(ids);
+                });
+            }
             onRemotePathChanged: {
                 const child = session.childToward(remotePath, session.lastRemotePath);
                 session.lastRemotePath = remotePath;
@@ -971,7 +977,7 @@ Kirigami.ApplicationWindow {
         id: cancelAction
         text: qsTr("Cancel")
         icon.name: "process-stop"
-        enabled: remoteBusy.shown && !browser.mutating
+        enabled: remoteBusy.shown && (!browser.mutating || browser.stoppable)
         onTriggered: if (browser.busy) browser.cancel()
     }
 
@@ -2163,6 +2169,8 @@ Kirigami.ApplicationWindow {
                                     onCreateFile: (revision, name) => browser.create_file(revision, name)
                                     onRenameEntry: (entryId, name) => browser.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => browser.delete_entries(entryIds)
+                                    choosePermissions: entryIds => browser.choose_permissions(entryIds)
+                                    onChangePermissions: (mode, recurse, files, folders) => browser.change_permissions(mode, recurse, files, folders)
                                     onRefreshRequested: refreshAction.trigger()
                                     onDropFailed: message => window.logError(message)
                                     dropPath: key => browser.drop_path(key)

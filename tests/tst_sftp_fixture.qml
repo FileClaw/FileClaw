@@ -544,6 +544,43 @@ Item {
     // Queue actions: priorities, conflict actions, requeueing, automatic
     // removal and stopping, against an isolated remote folder.
     TestCase {
+        name: "SftpPermissions"
+        ConnectionBrowser {
+            id: modeTab
+            onHostPromptChanged: if (hostPrompt) accept_host(true, false)
+        }
+        FileListModel { id: modeRows; listing: modeTab.listing }
+
+        // Changing a large folder's contents can be stopped, unlike the short changes.
+        function test_cancelStopsRecursion() {
+            if (!root.ready) skip(root.skipReason);
+            const folder = root.fixture + "/remote/" + root.randomName("modes-");
+            verify(files.makeDirectory(folder + "/big") && files.fill(folder + "/big", 3000, 0));
+            root.connect(modeTab, files.scratch());
+            tryVerify(() => modeTab.connected && !modeTab.busy, 20000);
+            modeTab.navigate(folder);
+            tryVerify(() => !modeTab.busy && root.entryId(modeRows, "big") !== "", 20000);
+            const change = recurse => {
+                modeTab.choose_permissions([root.entryId(modeRows, "big")]);
+                modeTab.change_permissions("u+x", recurse, true, true);
+                verify(modeTab.mutating);
+                compare(modeTab.stoppable, recurse);
+                modeTab.cancel();
+                tryVerify(() => !modeTab.busy && !modeTab.mutating, 20000);
+                verify(!modeTab.stoppable);
+            };
+            change(true);
+            const changed = /^Stopped · Changed permissions of (\d+) entr/.exec(modeTab.status);
+            verify(changed && Number(changed[1]) < 3000, modeTab.status);
+            compare(files.mode(folder + "/big/f2999.txt").slice(0, 2), "06");
+            change(false);
+            verify(modeTab.status.startsWith('Changed permissions of "big" to 07'), modeTab.status);
+            modeTab.disconnect();
+            files.remove(folder);
+        }
+    }
+
+    TestCase {
         name: "SftpQueue"
 
         ConnectionBrowser { id: queue }

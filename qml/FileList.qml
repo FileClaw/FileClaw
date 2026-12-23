@@ -127,6 +127,10 @@ ColumnLayout {
     signal createFile(string revision, string name)
     signal renameEntry(string entryId, string name)
     signal deleteEntries(var entryIds)
+    // ids => the chmod text for the permissions those entries share. They are the entries
+    // the next changePermissions is about.
+    property var choosePermissions: null
+    signal changePermissions(string mode, bool recurse, bool files, bool folders)
     // Refresh, as F5 does.
     signal refreshRequested()
     signal transferEntries(var entryIds, bool start)
@@ -160,6 +164,7 @@ ColumnLayout {
         return text || qsTr("Empty directory");
     }
     readonly property bool dialogOpen: deleteDialog.visible || folderDialog.visible
+                                       || permissionsDialog?.visible === true
     readonly property bool canEdit: available && !working && !sorting
     // Double-click on a file: 0 transfer, 1 add to queue, 2 nothing.
     property int fileActivation: 0
@@ -222,6 +227,8 @@ ColumnLayout {
     }
 
     onCanEditChanged: if (!canEdit) folderDialog.close()
+    // A refresh leaves the permissions dialog open: it is about the entries it opened for.
+    onAvailableChanged: if (!available) permissionsDialog?.close()
 
     // The Rust model and the table, for tests and benchmarks.
     readonly property alias model: listModel
@@ -435,6 +442,24 @@ ColumnLayout {
         deleteDialog.open();
     }
 
+    // Built when first opened, as the context menu is.
+    property PermissionsDialog permissionsDialog: null
+    Component {
+        id: permissionsComponent
+        PermissionsDialog {
+            ready: fileList.canEdit
+            onChosen: (mode, recurse, files, folders) => fileList.changePermissions(mode, recurse, files, folders)
+            onClosed: fileList.focusList()
+        }
+    }
+    function showPermissionsDialog() {
+        const entries = selected;
+        const folders = entries.filter(displaysAsFolder).length;
+        const mode = choosePermissions(entries.map(row => row.entryId));
+        if (!permissionsDialog) permissionsDialog = permissionsComponent.createObject(fileList);
+        permissionsDialog.choose(entries.length - folders, folders, entries[0].name, mode);
+    }
+
     spacing: 0
 
     Controls.Action {
@@ -460,6 +485,12 @@ ColumnLayout {
         text: qsTr("Delete")
         enabled: fileList.canEdit && fileList.selected.length > 0
         onTriggered: fileList.showDeleteDialog()
+    }
+    Controls.Action {
+        id: permissionsAction
+        text: qsTr("File permissions…")
+        enabled: fileList.remote && fileList.canEdit && fileList.selected.length > 0
+        onTriggered: fileList.showPermissionsDialog()
     }
     Controls.Action {
         id: transferAction
@@ -518,6 +549,12 @@ ColumnLayout {
             FileMenuItem { action: newFileAction }
             FileMenuItem { action: renameAction }
             FileMenuItem { action: deleteAction }
+            FileMenuItem {
+                action: permissionsAction
+                // As in FileZilla, only for files on the server.
+                visible: fileList.remote
+                height: visible ? implicitHeight : 0
+            }
         }
     }
 
