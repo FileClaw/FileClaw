@@ -889,7 +889,7 @@ impl ffi::ConnectionBrowser {
             downloads,
         };
         if let Err(error) = limits.validate() {
-            self.report(format!("Could not set transfer limits · {error:#}"));
+            self.report(format!("Error · Could not set transfer limits · {error:#}"));
             return;
         }
         let defaults = (|| {
@@ -901,7 +901,9 @@ impl ffi::ConnectionBrowser {
         let defaults = match defaults {
             Ok(defaults) => defaults,
             Err(error) => {
-                self.report(format!("Could not set file exists actions · {error:#}"));
+                self.report(format!(
+                    "Error · Could not set file exists actions · {error:#}"
+                ));
                 return;
             }
         };
@@ -964,7 +966,9 @@ impl ffi::ConnectionBrowser {
                 true
             }
             Err(error) => {
-                self.report(format!("Could not set transfer options · {error:#}"));
+                self.report(format!(
+                    "Error · Could not set transfer options · {error:#}"
+                ));
                 false
             }
         }

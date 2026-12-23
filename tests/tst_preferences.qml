@@ -318,7 +318,7 @@ Item {
             verify(!menu.checked && !raw.checked);
             compare(level.currentIndex, 0);
             compare(level.model, ["0 - None", "1 - Warning", "2 - Info", "3 - Verbose", "4 - Debug"]);
-            verify(findText(dialog.contentItem, "Shows nothing beyond the usual status and error messages.").visible);
+            verify(findText(dialog.contentItem, "Shows nothing beyond the usual status, warning and error messages.").visible);
             level.currentIndex = 3;
             verify(findText(dialog.contentItem, "Adds details such as the TCP addresses, resolved paths and transfer channels.").visible);
             menu.checked = true;

@@ -101,7 +101,7 @@ async fn try_agent(ssh: &mut Session, user: &str, socket: &Path) -> Result<bool>
             }
         })
         .await
-        .context("SSH agent authentication timed out")??;
+        .context("SSH agent authentication timed out after 30 seconds")??;
         if result.success() {
             return Ok(true);
         }
@@ -147,7 +147,7 @@ pub(super) async fn authenticate_file(
         ),
     )
     .await
-    .context("Authentication timed out")??;
+    .context("Authentication timed out after 20 seconds")??;
     Ok(Some(result))
 }
 

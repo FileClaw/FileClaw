@@ -30,6 +30,8 @@ Item {
             status.message = "Reading remote directory…";
             compare(status.width, width);
             status.busy = false;
+            status.message = "Warning · Unexpected entry type";
+            verify(status.warning && !status.failed);
             status.message = "Error · " + "A long message ".repeat(30);
             status.location = "/folder";
             verify(status.failed);

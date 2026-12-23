@@ -60,8 +60,8 @@ impl Recovery {
         let token = name
             .strip_prefix(b".fileclaw-")
             .and_then(|name| name.strip_suffix(b".part"))
-            .context("The saved partial does not have an app-generated name")?;
-        Uuid::try_parse_ascii(token).context("The saved partial has an invalid ID")?;
+            .context("The incomplete file does not have an app-generated name")?;
+        Uuid::try_parse_ascii(token).context("The incomplete file has an invalid ID")?;
         ensure!(
             self.offset > 0 && self.offset <= self.size,
             "The saved offset is out of range"
@@ -108,7 +108,7 @@ impl Checkpoints {
         if let Some(saved) = &control.recovery {
             ensure!(
                 saved.partial == record.partial && saved.size == identity.size,
-                "The source or saved partial location changed"
+                "The source or incomplete file location changed"
             );
             match saved.identity {
                 Some(previous) => ensure!(
@@ -122,7 +122,7 @@ impl Checkpoints {
                     input.rewind().await?;
                     ensure!(
                         size == saved.size && source == saved.source,
-                        "The source or saved partial location changed"
+                        "The source or incomplete file location changed"
                     );
                     // The resumed transfer goes on checking the old way.
                     record.identity = None;
@@ -151,7 +151,7 @@ impl Checkpoints {
         );
         ensure!(
             (saved.offset..=saved.size).contains(&length),
-            "The partial length is outside the saved range"
+            "The incomplete file has an unexpected size"
         );
         // Size and mtime can survive replacement. Compare the current source
         // with the partial before allowing any more writes to it.
@@ -164,22 +164,25 @@ impl Checkpoints {
             output
                 .read_exact(&mut buffer[..n])
                 .await
-                .context("Reading the saved partial")?;
+                .context("Reading the incomplete file")?;
             if saved.identity.is_some() {
                 input
                     .read_exact(&mut source[..n])
                     .await
-                    .context("Reading the source prefix")?;
+                    .context("Reading the start of the source file")?;
                 ensure!(
                     source[..n] == buffer[..n],
-                    "The source prefix differs from the saved partial"
+                    "The incomplete file no longer matches the source"
                 );
             }
             self.digest.update(&buffer[..n]);
             remaining -= n as u64;
         }
         let actual: [u8; 32] = self.digest.clone().finalize().into();
-        ensure!(actual == saved.prefix, "The saved partial content changed");
+        ensure!(
+            actual == saved.prefix,
+            "The incomplete file content changed"
+        );
         input.seek(SeekFrom::Start(saved.offset)).await?;
         output.seek(SeekFrom::Start(saved.offset)).await?;
         self.record = Recovery {
@@ -250,7 +253,7 @@ impl Checkpoints {
         let (size, digest) = hash_contents(output, control).await?;
         ensure!(
             size == self.record.size && digest == self.record.source,
-            "The completed partial does not match the verified source"
+            "The transferred file does not match the source"
         );
         Ok(())
     }
@@ -328,7 +331,10 @@ mod tests {
             .restore(&mut source, &mut partial, 1, &saved, &control)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("source prefix"));
+        assert_eq!(
+            error.to_string(),
+            "The incomplete file no longer matches the source"
+        );
         Ok(())
     }
 

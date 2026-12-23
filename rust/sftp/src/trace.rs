@@ -67,8 +67,14 @@ impl Trace {
         Self { inner: Some(inner) }
     }
 
-    pub(crate) async fn scope<F: Future>(&self, future: F) -> F::Output {
-        CURRENT.scope(self.clone(), future).await
+    pub(crate) async fn scope<T>(
+        &self,
+        future: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        CURRENT
+            .scope(self.clone(), future)
+            .await
+            .inspect_err(|error| crate::errors::trace_status(self, error))
     }
     /// 0 shows nothing, up to 4 for [`Level::Debug`].
     pub fn set_level(&self, level: u8) {

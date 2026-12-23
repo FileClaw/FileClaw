@@ -550,7 +550,13 @@ impl DialOptions {
                             tokio::net::TcpStream::connect((proxy.host(), proxy.port())),
                         )
                         .await
-                        .with_context(|| format!("The SSH proxy at {} timed out", proxy.address()))?
+                        .with_context(|| {
+                            format!(
+                                "The SSH proxy at {} timed out after {} seconds",
+                                proxy.address(),
+                                self.timeout.as_secs()
+                            )
+                        })?
                         .with_context(|| {
                             format!("Could not reach the proxy at {}", proxy.address())
                         })
@@ -572,7 +578,13 @@ impl DialOptions {
                     });
                     tokio::time::timeout(self.timeout, proxy.connect(&endpoint.host, endpoint.port))
                         .await
-                        .with_context(|| format!("The proxy at {} timed out", proxy.address()))?
+                        .with_context(|| {
+                            format!(
+                                "The proxy at {} timed out after {} seconds",
+                                proxy.address(),
+                                self.timeout.as_secs()
+                            )
+                        })?
                 })
                 .await
                 .map(|stream| Dialed {
@@ -590,8 +602,19 @@ impl DialOptions {
                         tokio::net::TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
                     )
                     .await
-                    .context("Connection timed out")?
-                    .context("Could not reach the SFTP server")
+                    .with_context(|| {
+                        format!(
+                            "Connection to {} timed out after {} seconds",
+                            endpoint.address(),
+                            self.timeout.as_secs()
+                        )
+                    })?
+                    .inspect_err(|error| {
+                        trace.log(Level::Debug, "Debug:", || {
+                            format!("TCP connection failed: {error:?}")
+                        });
+                    })
+                    .with_context(|| format!("Could not connect to {}", endpoint.address()))
                 })
                 .await
                 .map(|stream| {
@@ -814,9 +837,39 @@ pub async fn resolve_link(sftp: &RawSftpSession, path: RemotePath) -> Result<Lin
     .context("Resolving the symbolic link timed out")?
 }
 
+/// Compare the successful mkdir with its refresh before hidden entries are filtered.
+/// Missing entries or unknown attributes do not establish a different type.
+pub fn folder_warning(
+    change: &FileChange<RemotePath>,
+    directory: &RemotePath,
+    entries: &[RemoteEntry],
+) -> Option<String> {
+    if let FileChange::CreateDirectory(name) = change
+        && let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.name.as_bytes() == name.as_bytes())
+    {
+        let kind = if entry.kind.is_symlink() {
+            "a symbolic link"
+        } else if entry.kind.is_file() {
+            "a regular file"
+        } else {
+            return None;
+        };
+        return Some(format!(
+            "The server lists {:?} as {kind}.",
+            directory.join(name)
+        ));
+    }
+    None
+}
+
 impl BrowserSession {
     pub async fn resolve_link(&self, path: RemotePath) -> Result<LinkTarget> {
-        resolve_link(&self.sftp, path).await
+        self.trace
+            .trace()
+            .scope(resolve_link(&self.sftp, path))
+            .await
     }
 
     pub async fn connect(
@@ -883,7 +936,9 @@ impl BrowserSession {
                     client::connect_stream(Arc::new(config), stream, verifier),
                 )
                 .await
-                .context("SSH handshake or host verification timed out")??;
+                .context(
+                    "Connecting or verifying the server identity timed out after 150 seconds",
+                )??;
                 if let Some(key) = accepted.get() {
                     trace.trace().log(Level::Info, "Trace:", || {
                         format!(
@@ -946,7 +1001,7 @@ impl BrowserSession {
                                 ssh.authenticate_password(&endpoint.user, secret.value.as_str()),
                             )
                             .await
-                            .context("Authentication timed out")??;
+                            .context("Authentication timed out after 20 seconds")??;
                             if result.success() || !secret.from_wallet || retry {
                                 break result.success();
                             }
@@ -959,13 +1014,17 @@ impl BrowserSession {
                             .is_some_and(|r| r.success())
                     }
                 };
-                ensure!(authenticated, "The server did not accept the credentials");
+                ensure!(
+                    authenticated,
+                    "Authentication failed for {:?}. The server did not accept the credentials",
+                    endpoint.user
+                );
                 trace.trace().log(Level::Info, "Trace:", || {
                     "Authenticated; opening the SFTP channel".to_owned()
                 });
                 let sftp = tokio::time::timeout(Duration::from_secs(15), open_raw_session(&ssh))
                     .await
-                    .context("SFTP session setup timed out")??;
+                    .context("Opening the SFTP session timed out after 15 seconds")??;
                 let fingerprint = accepted
                     .get()
                     .context("The SSH session has no verified host key")?
@@ -1081,7 +1140,7 @@ impl BrowserSession {
                         })
                     }
                     Err(error) => trace.log(Level::Warning, "Warning:", || {
-                        format!("Transfer stopped · {error:#}")
+                        format!("Transfer stopped · {}", crate::error_message(error))
                     }),
                 }
                 if let Err(error) = &result
@@ -1146,7 +1205,7 @@ impl BrowserSession {
                         Some(logical) => logical,
                         None => canonicalize(&self.sftp, path.clone())
                             .await
-                            .context("Resolving the remote path")?,
+                            .with_context(|| format!("Could not resolve remote path {path:?}"))?,
                     };
                     if actual.as_bytes() != path.as_bytes() {
                         trace.log(Level::Verbose, "Trace:", || {
@@ -1157,7 +1216,7 @@ impl BrowserSession {
                     let files = ListingBudget::new()
                         .read(&self.sftp, &actual)
                         .await
-                        .context("Reading the remote directory")?;
+                        .with_context(|| format!("Could not read remote folder {actual:?}"))?;
                     trace.log(Level::Debug, "Debug:", || {
                         format!(
                             "SFTP READDIR · {} entries in {} µs",
@@ -1168,12 +1227,12 @@ impl BrowserSession {
                     Ok((actual, files))
                 })
                 .await
-                .context("Directory listing timed out")?;
+                .context("Reading the remote folder timed out after 20 seconds")?;
                 let (actual, files) = match listing {
                     Ok(listing) => listing,
                     Err(error) => {
                         trace.log(Level::Warning, "Warning:", || {
-                            format!("Listing failed · {error:#}")
+                            format!("Listing failed · {}", crate::error_message(&error))
                         });
                         return Err(error);
                     }
@@ -1246,7 +1305,9 @@ impl BrowserSession {
                         self.sftp
                             .mkdir(directory.join(name), FileAttributes::empty())
                             .await
-                            .context("Creating the remote folder")?;
+                            .with_context(|| {
+                                format!("Could not create folder {:?}", directory.join(name))
+                            })?;
                     }
                     FileChange::CreateFile(name) => {
                         require_basename(name.as_bytes())?;
@@ -1262,12 +1323,13 @@ impl BrowserSession {
                                 FileAttributes::empty(),
                             )
                             .await
-                            .context("Creating the remote file")?
+                            .with_context(|| {
+                                format!("Could not create file {:?}", directory.join(name))
+                            })?
                             .handle;
-                        self.sftp
-                            .close(handle)
-                            .await
-                            .context("Creating the remote file")?;
+                        self.sftp.close(handle).await.with_context(|| {
+                            format!("Could not close file {:?}", directory.join(name))
+                        })?;
                     }
                     FileChange::Rename {
                         source,
@@ -1286,7 +1348,13 @@ impl BrowserSession {
                         self.sftp
                             .rename(directory.join(source), directory.join(destination))
                             .await
-                            .context("Renaming the remote entry")?;
+                            .with_context(|| {
+                                format!(
+                                    "Could not rename {:?} to {:?}",
+                                    directory.join(source),
+                                    directory.join(destination)
+                                )
+                            })?;
                     }
                     FileChange::Delete(entries) => {
                         for (completed, (name, kind)) in entries.iter().enumerate() {
@@ -1306,10 +1374,7 @@ impl BrowserSession {
                                 self.sftp.remove(path).await
                             };
                             result.with_context(|| {
-                                format!(
-                                    "Deleting {name} ({completed} of {} entries deleted)",
-                                    entries.len()
-                                )
+                                kind.delete_context(directory.join(name), completed, entries.len())
                             })?;
                         }
                     }
@@ -1604,6 +1669,43 @@ mod tests {
     use super::*;
     use russh::client::Handler;
     use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    #[test]
+    fn delete_names_the_entry_and_reports_partial_progress_only_for_batches() {
+        let path = RemotePath::from("/remote/New folder");
+        assert_eq!(
+            EntryKind::Link.delete_context(&path, 0, 1),
+            r#"Could not delete symbolic link "/remote/New folder""#
+        );
+        assert_eq!(
+            EntryKind::Directory.delete_context(&path, 2, 4),
+            r#"Could not delete folder "/remote/New folder" (2 of 4 entries deleted)"#
+        );
+    }
+
+    #[test]
+    fn folder_confirmation_uses_the_exact_listing_entry_and_its_own_type() {
+        use russh_sftp::protocol::FileType;
+        let parent = RemotePath::from("/remote");
+        let change = FileChange::CreateDirectory(".New folder".into());
+        let mut row = remote_entry(".New folder".into(), &FileAttributes::empty(), None);
+        let message =
+            |row: &RemoteEntry| folder_warning(&change, &parent, std::slice::from_ref(row));
+        assert_eq!(message(&row), None);
+        row.kind = FileType::Dir;
+        assert_eq!(message(&row), None);
+        row.kind = FileType::File;
+        assert!(message(&row).unwrap().contains("a regular file"));
+        row.kind = FileType::Symlink;
+        row.details.link_to_directory = true;
+        assert_eq!(
+            message(&row).unwrap(),
+            r#"The server lists "/remote/.New folder" as a symbolic link."#
+        );
+        row.name = ".new folder".into();
+        assert_eq!(message(&row), None);
+        assert_eq!(folder_warning(&change, &parent, &[]), None);
+    }
 
     #[test]
     fn logical_paths_keep_links_and_resolve_dots_by_name() {

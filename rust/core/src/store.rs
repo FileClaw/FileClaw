@@ -677,7 +677,7 @@ impl Store {
                 let partial = attempt.partial.take();
                 job.state = if attempt.publishing {
                     State::Uncertain {
-                        reason: "Publication was interrupted. Check the destination before transferring it again.".into(),
+                        reason: "The transfer was interrupted while finalizing the destination file. Check the destination before transferring it again.".into(),
                         partial,
                     }
                 } else {

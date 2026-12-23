@@ -272,10 +272,13 @@ async fn verifies_host_rotation_and_password_authentication_over_loopback() -> R
                 .is_err()
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(
-            attempt(&endpoint, trust.path(), None, Some(Some("wrong")))
-                .await
-                .is_err()
+        let Err(rejected) = attempt(&endpoint, trust.path(), None, Some(Some("wrong"))).await
+        else {
+            panic!("invalid password was accepted");
+        };
+        assert_eq!(
+            fileclaw_sftp::error_message(&rejected),
+            r#"Authentication failed for "fixture-user". The server did not accept the credentials"#
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 

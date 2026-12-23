@@ -7,10 +7,11 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
+use fileclaw_sftp::error_message;
 use fileclaw_sftp::files::{Entry, EntryKind, FileChange};
 use fileclaw_sftp::local::{LocalDirectory, LocalLinkTarget};
 
-use crate::{ffi, file_list::Snapshot, runtime};
+use crate::{ffi, file_list::Snapshot, messages, runtime};
 
 pub struct LocalBrowserRust {
     pub(super) path: QString,
@@ -107,25 +108,26 @@ impl ffi::LocalBrowser {
         let name = entry.name.clone();
         let id = id.to_string();
         let Ok(runtime) = runtime() else {
-            self.local_link_message(&QString::from("Error · Cannot start symbolic link lookup"));
+            if !preview {
+                self.report_local("Error · Cannot start symbolic link lookup".into());
+            }
             return;
         };
         if !preview {
             self.as_mut().set_busy(true);
             self.as_mut()
-                .set_status(QString::from("Resolving local link…"));
+                .set_status(QString::from("Resolving symbolic link…"));
         }
         let qt_thread = self.qt_thread();
         runtime.spawn_blocking(move || {
             let result = directory.resolve_link(&name);
             let path = directory.path().join(name);
             let message = match &result {
-                Ok(target) => format!(
-                    "Local symbolic link · {} → {}",
-                    path.display(),
-                    target.path.display()
+                Ok(target) => messages::link_message(&path, &target.path, preview),
+                Err(error) => format!(
+                    "Error · Cannot follow symbolic link {path:?}: {}",
+                    error_message(error)
                 ),
-                Err(error) => format!("Error · Cannot follow {}: {error:#}", path.display()),
             };
             let _ = qt_thread.queue(move |mut object| {
                 let id = QString::from(id);
@@ -137,7 +139,7 @@ impl ffi::LocalBrowser {
                 if object.transfer_entry(&id).is_err() {
                     return;
                 }
-                object.as_mut().local_link_message(&message);
+                object.as_mut().local_log_message(&message, preview);
                 if !preview && let Ok(target) = result {
                     let folder = target.kind == EntryKind::Directory;
                     object.as_mut().rust_mut().active_link = Some((id.clone(), target));
@@ -237,11 +239,17 @@ impl ffi::LocalBrowser {
         self.change(change);
     }
 
+    fn report_local(mut self: Pin<&mut Self>, message: String) {
+        let message = QString::from(message);
+        self.as_mut().set_status(message.clone());
+        self.local_log_message(&message, false);
+    }
+
     fn change(self: Pin<&mut Self>, change: Result<FileChange<OsString>>) {
         if let Some(directory) = self.rust().directory.clone() {
             match change {
                 Ok(change) => self.read(move || Ok(directory), Some(change)),
-                Err(error) => self.set_status(QString::from(format!("Error · {error:#}"))),
+                Err(error) => self.report_local(format!("Error · {}", error_message(&error))),
             }
         }
     }
@@ -257,9 +265,7 @@ impl ffi::LocalBrowser {
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(error) => {
-                self.set_status(QString::from(format!(
-                    "Could not start background work: {error}"
-                )));
+                self.report_local(format!("Error · Could not start background work: {error}"));
                 return;
             }
         };
@@ -269,25 +275,29 @@ impl ffi::LocalBrowser {
         self.as_mut()
             .set_status(QString::from("Reading local directory…"));
         runtime.spawn_blocking(move || {
-            let mut message = String::new();
+            let mut operation = None;
             let mut changed = false;
             let listing = open().and_then(|directory| {
                 if let Some(change) = &change {
-                    message = match directory.change(change) {
+                    operation = Some(match directory.change(change) {
                         Ok(()) => {
                             changed = true;
                             change.success_message()
                         }
-                        Err(error) => format!("Error · {error:#}"),
-                    };
+                        Err(error) => format!("Error · {}", error_message(&error)),
+                    });
                 }
-                let entries = directory.panel_entries(show_hidden)?;
+                let entries = directory.panel_entries(show_hidden).with_context(|| {
+                    format!("Could not read local folder {:?}", directory.path())
+                })?;
                 Ok((directory, entries))
             });
             let _ = qt_thread.queue(move |mut object| {
                 let mut changed_id = None;
-                match listing {
+                let message = match listing {
                     Ok((directory, entries)) => {
+                        let message = operation
+                            .unwrap_or_else(|| messages::listed(directory.path(), entries.len()));
                         let path = QString::from(directory.path().to_string_lossy().as_ref());
                         let tree_path =
                             QString::from(directory.path().to_str().unwrap_or_default());
@@ -301,19 +311,22 @@ impl ffi::LocalBrowser {
                         object.as_mut().set_path(path);
                         object.as_mut().set_tree_path(tree_path);
                         object.as_mut().publish_rows();
+                        message
                     }
                     Err(error) => {
-                        if change.is_some() {
+                        if let Some(operation) = operation {
                             object.as_mut().rust_mut().entries.replace(Vec::new());
                             object.as_mut().publish_rows();
+                            object
+                                .as_mut()
+                                .local_log_message(&QString::from(operation), false);
+                            messages::refresh_failed(changed, &error_message(&error))
+                        } else {
+                            format!("Error · {}", error_message(&error))
                         }
-                        if !message.is_empty() {
-                            message.push_str(" · ");
-                        }
-                        message.push_str(&format!("Error · {error:#}"));
                     }
-                }
-                object.as_mut().set_status(QString::from(message));
+                };
+                object.as_mut().report_local(message);
                 object.as_mut().set_busy(false);
                 if let Some(id) = changed_id {
                     object.local_entry_changed(&id);

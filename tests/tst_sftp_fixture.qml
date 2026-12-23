@@ -92,9 +92,11 @@ Item {
         for (const entry of entries(model).filter(entry => entry.kind === "Link"))
             test.compare(!!entry.linkToDirectory, entry.name === "folder", "only the folder link gets a folder icon: " + entry.name);
 
+        test.compare(browser.status, 'Listed "' + folder + '" · 6 entries');
         resolvedSpy.clear();
         browser.resolve_link(entryId(model, "file.txt", "Link"), false);
         resolvedSpy.wait(20000);
+        test.compare(browser.status, 'Following symbolic link "' + folder + '/file.txt" → "' + target + '"');
         test.verify(!resolvedSpy.signalArguments[0][1], "the file link resolves to a file");
         test.verify(!canEdit(resolvedSpy.signalArguments[0][0]), "a resolved link cannot be used for View/Edit");
         test.tryVerify(idle, 20000);
@@ -127,11 +129,16 @@ Item {
         for (const [name, destination] of links) {
             browser.rename_entry(entryId(model, name, "Link"), "renamed-" + name);
             test.tryVerify(() => idle() && entryId(model, "renamed-" + name, "Link") !== "", 20000);
+            test.compare(browser.status, 'Renamed "' + name + '" to "renamed-' + name + '"');
             test.compare(files.linkTarget(folder + "/renamed-" + name), destination, "rename moved only the link");
             test.verify(!files.exists(folder + "/" + name));
         }
-        browser.delete_entries(links.map(([name]) => entryId(model, "renamed-" + name, "Link")));
+        browser.delete_entries([entryId(model, "renamed-file.txt", "Link")]);
+        test.tryVerify(() => idle() && files.entries(folder).length === 5, 20000);
+        test.compare(browser.status, 'Deleted symbolic link "renamed-file.txt"');
+        browser.delete_entries(links.slice(1).map(([name]) => entryId(model, "renamed-" + name, "Link")));
         test.tryVerify(() => idle() && files.entries(folder).length === 1, 20000);
+        test.compare(browser.status, "Deleted 4 entries");
         test.compare(files.entries(folder), ["target"], "batch delete removed only the links");
         test.compare(files.read(target), "preserve", "the nested target file is intact");
         files.remove(folder);
@@ -534,6 +541,8 @@ Item {
         function test_debugLog() {
             const scratch = files.scratch();
             files.remove(root.fixture + "/remote/made by debug test");
+            const preview = root.fixture + "/remote/preview-link";
+            verify(files.symlink("download.txt", preview));
             debugTab.set_debug_options(3, true);
             root.connect(debugTab, scratch);
             tryVerify(() => has("^Response: \\d+ entries in \\d+ ms$"), 20000, "a listing is logged with its result");
@@ -554,8 +563,19 @@ Item {
             compare(row.ownerNames, files.ownerNames(download), "rows have the owner and group names");
             compare(row.owner, files.ownerIds(download), "rows have the numeric IDs");
 
+            const previewId = root.entryId(debugRemote, "preview-link", "Link");
+            verify(previewId !== "");
+            const beforePreview = debugTab.status;
+            debugTab.resolve_link(previewId, true);
+            wait(150);
+            compare(debugTab.status, beforePreview);
+            verify(!debugTab.messageLog.includes("Previewing symbolic link"));
             // Session-specific SFTP messages at Debug; the agent client and raw packet traces never appear.
             debugTab.set_debug_options(4, false);
+            debugTab.resolve_link(previewId, true);
+            tryVerify(() => has("^Debug:    Previewing symbolic link "), 10000);
+            compare(debugTab.status, beforePreview);
+            files.remove(preview);
             const before = count("\n");
             debugTab.create_directory(debugTab.revision, "made by debug test");
             tryVerify(() => has("^Command:  mkdir \".*/made by debug test\"$"), 20000, "folder commands are logged");
@@ -569,11 +589,14 @@ Item {
             verify(files.exists(root.fixture + "/remote/made by debug test.txt"), "the empty file is on the server");
             compare(files.read(root.fixture + "/remote/made by debug test.txt"), "");
 
+            verify(debugTab.messageLog.includes('Status:   Created folder "made by debug test"'));
+            verify(debugTab.messageLog.includes('Status:   Created file "made by debug test.txt"'));
+            verify(!debugTab.diagnosticLog.includes("made by debug test"));
             // Back to None: new commands are not logged, earlier lines stay until cleared.
             debugTab.set_debug_options(0, false);
             const commands = count("Command:");
             debugTab.refresh();
-            tryVerify(() => has("^Status:   Connected · \\d+ remote entries$") && count("Status:   Connected ·") >= 2, 20000,
+            tryVerify(() => has("^Status:   Listed \".*/remote\" · \\d+ entries$") && count("Status:   Listed ") >= 2, 20000,
                       "the refresh finishes");
             compare(count("Command:"), commands, "None adds no debug lines");
             debugTab.clear_message_log();

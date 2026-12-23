@@ -1,6 +1,7 @@
 use crate::store::{ConflictAction, ConflictHandling, Job, Limits, State};
 use anyhow::{Result, ensure};
 use fileclaw_sftp::browser::SiteIdentity;
+use fileclaw_sftp::error_message;
 use fileclaw_sftp::transfer::{DestinationPolicy, FileStamp, TransferIssue, TransferPaths};
 use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -259,7 +260,7 @@ pub fn transfer_failure(error: anyhow::Error) -> State {
         Some(TransferIssue::Cancelled) => State::Cancelled,
         Some(TransferIssue::ConnectionInterrupted | TransferIssue::ResumeRejected) => {
             State::Interrupted {
-                reason: Some(format!("{error:#}")),
+                reason: Some(error_message(&error)),
                 partial: None,
                 checkpoint: None,
             }
@@ -278,10 +279,13 @@ pub fn transfer_failure(error: anyhow::Error) -> State {
             TransferIssue::PublicationUncertain { .. }
             | TransferIssue::LocalPublicationUncertain { .. },
         ) => State::Uncertain {
-            reason: format!("{error:#} · Check the destination before transferring it again"),
+            reason: format!(
+                "{} · Check the destination before transferring it again",
+                error_message(&error)
+            ),
             partial: None,
         },
-        _ => State::Failed(format!("{error:#}")),
+        _ => State::Failed(error_message(&error)),
     }
 }
 

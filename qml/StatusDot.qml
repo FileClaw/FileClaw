@@ -9,9 +9,10 @@ Item {
     required property string location
     required property bool available
     required property bool busy
+    readonly property bool warning: !busy && message.startsWith("Warning · ")
     readonly property bool failed: !busy && message.startsWith("Error")
     readonly property string detail: message || (available ? qsTr("Ready") : qsTr("Disconnected"))
-    readonly property color accent: busy ? Kirigami.Theme.neutralTextColor
+    readonly property color accent: busy || warning ? Kirigami.Theme.neutralTextColor
         : failed ? Kirigami.Theme.negativeTextColor
         : available ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.disabledTextColor
 

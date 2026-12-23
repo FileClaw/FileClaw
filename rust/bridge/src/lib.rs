@@ -31,6 +31,7 @@ mod file_list;
 mod file_list_model;
 mod local;
 mod local_filesystem;
+mod messages;
 mod navigation;
 mod qt;
 mod remote_tree;
@@ -387,7 +388,7 @@ mod ffi {
         #[qinvokable]
         fn resolve_link(self: Pin<&mut ConnectionBrowser>, id: &QString, preview: bool);
         #[qinvokable]
-        fn log_local_message(self: Pin<&mut ConnectionBrowser>, message: &QString);
+        fn log_local_message(self: Pin<&mut ConnectionBrowser>, message: &QString, debug: bool);
         #[qsignal]
         #[cxx_name = "linkResolved"]
         fn link_resolved(self: Pin<&mut ConnectionBrowser>, id: &QString, folder: bool);
@@ -529,8 +530,8 @@ mod ffi {
         #[cxx_name = "linkResolved"]
         fn local_link_resolved(self: Pin<&mut LocalBrowser>, id: &QString, folder: bool);
         #[qsignal]
-        #[cxx_name = "linkMessage"]
-        fn local_link_message(self: Pin<&mut LocalBrowser>, message: &QString);
+        #[cxx_name = "logMessage"]
+        fn local_log_message(self: Pin<&mut LocalBrowser>, message: &QString, debug: bool);
         #[qinvokable]
         fn resolve_link(self: Pin<&mut LocalBrowser>, id: &QString, preview: bool);
 
@@ -1080,7 +1081,7 @@ impl ffi::ConnectionBrowser {
 
                         object.load(options.remote_start);
                     }
-                    Err(error) => object.report(format!("Error · {error:#}")),
+                    Err(error) => object.report(format!("Error · {}", fileclaw_sftp::error_message(&error))),
                 }
             });
         });
@@ -1158,8 +1159,17 @@ impl ffi::ConnectionBrowser {
         self.set_busy(false);
     }
 
-    fn log_local_message(self: Pin<&mut Self>, message: &QString) {
-        self.append_message(message.to_string());
+    fn log_local_message(mut self: Pin<&mut Self>, message: &QString, debug: bool) {
+        if debug {
+            self.as_mut()
+                .trace()
+                .log(Level::Debug, "Debug:", || format!("Local · {message}"));
+            return;
+        }
+        let message = message.to_string();
+        let (_, text) = messages::split(&message);
+        let prefix = &message[..message.len() - text.len()];
+        self.append_message(format!("{prefix}Local · {text}"));
     }
 
     fn report(mut self: Pin<&mut Self>, message: impl Into<String>) {
@@ -1473,10 +1483,8 @@ impl ffi::ConnectionBrowser {
                 log.push(format(time, &format!("{label:<10}{message}")));
                 continue;
             }
-            let line = match message.strip_prefix("Error · ") {
-                Some(reason) => format!("Error:    {reason}"),
-                None => format!("Status:   {message}"),
-            };
+            let (category, text) = messages::split(message);
+            let line = format!("{category:<10}{text}");
             log.push(format(time, &line));
             // Copy only fixed diagnostic messages. Raw logs can contain addresses, paths and filenames.
             let summary = match message.as_str() {
@@ -1498,7 +1506,9 @@ impl ffi::ConnectionBrowser {
                     "Connecting to an SFTP server through a proxy"
                 }
                 message if message.starts_with("Connecting to ") => "Connecting to an SFTP server",
-                message if message.starts_with("Connected · ") => "Remote directory listed",
+                message if message.starts_with("Listed ") => "Remote directory listed",
+                message if message.starts_with("Local · Listed ") => "Local directory listed",
+                message if message.starts_with("Warning · ") => "An operation raised a warning",
                 message if message.starts_with("Error · ") => "An operation failed",
                 _ => continue,
             };

@@ -35,7 +35,13 @@ Item {
     DesktopServices { id: services }
     LocalBrowser { id: typedLocal }
     LocalBrowser { id: plainLocal }
-    LocalBrowser { id: creator; property string changed; onEntryChanged: id => changed = id }
+    ConnectionBrowser { id: logTab }
+    LocalBrowser {
+        id: creator
+        property string changed
+        onEntryChanged: id => changed = id
+        onLogMessage: (message, debug) => logTab.log_local_message(message, debug)
+    }
     FileList {
         id: typed
         width: 300; height: 200; visible: false
@@ -64,14 +70,19 @@ Item {
             verify(testFiles.write(scratch + "/kept.txt", "keep me"));
             creator.navigate(scratch);
             tryVerify(() => !creator.busy && creator.revision.length > 0, 10000);
+            compare(creator.status, 'Listed "' + scratch + '" · 1 entry');
             creator.create_file(creator.revision, "notes.txt");
             tryVerify(() => !creator.busy && creator.changed.length > 0, 10000, "the new file is reported");
             verify(testFiles.exists(scratch + "/notes.txt"));
             compare(testFiles.read(scratch + "/notes.txt"), "");
-            verify(creator.status.includes("File created"), creator.status);
+            compare(creator.status, 'Created file "notes.txt"');
+            verify(logTab.messageLog.includes('Status:   Local · Created file "notes.txt"'));
+            verify(!logTab.diagnosticLog.includes(scratch));
+            verify(!logTab.diagnosticLog.includes("notes.txt"));
             // An existing name is an error and the file keeps its contents.
             creator.create_file(creator.revision, "kept.txt");
             tryVerify(() => !creator.busy && creator.status.startsWith("Error"), 10000, creator.status);
+            verify(logTab.messageLog.includes('Error:    Local · Could not create file "' + scratch + '/kept.txt"'));
             compare(testFiles.read(scratch + "/kept.txt"), "keep me");
             creator.create_file(creator.revision, "../outside.txt");
             tryVerify(() => !creator.busy && creator.status.startsWith("Error"), 10000);

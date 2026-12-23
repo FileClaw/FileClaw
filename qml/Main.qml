@@ -602,7 +602,7 @@ Kirigami.ApplicationWindow {
             keepLinkPaths: desktopSettings.keepLinkPaths
             property int fileAction: 0
             property int folderAction: 0
-            onLinkMessage: message => session.net.log_local_message(message)
+            onLogMessage: (message, debug) => session.net.log_local_message(message, debug)
             onLinkResolved: (id, folder) => {
                 if (window.currentTab === session)
                     localFiles.activateLink(id, folder, fileAction, folderAction);

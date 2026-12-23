@@ -323,6 +323,13 @@ Item {
             compare(editRequested.count, 0);
             pane.fileActivation = 0;
             pane.folderActivation = 0;
+            pane.showDeleteDialog();
+            const prompt = findChild(pane, "deleteDialog");
+            tryCompare(prompt, "opened", true);
+            compare(prompt.title, data.remote ? "Delete remote symbolic link?" : "Delete local symbolic link?");
+            verify(findChild(pane, "deleteLinkNotice").visible);
+            prompt.reject();
+            tryCompare(prompt, "visible", false);
             pane.rows = originalRows;
         }
 

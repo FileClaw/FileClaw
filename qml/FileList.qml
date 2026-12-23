@@ -430,6 +430,7 @@ ColumnLayout {
     }
 
     function showDeleteDialog() {
+        deleteDialog.linkCount = selected.filter(row => row.kind === "Link").length;
         deleteDialog.entryIds = selected.map(row => row.entryId);
         deleteDialog.entryNames = selected.slice(0, 5).map(row => row.name).join("\n");
         deleteDialog.open();
@@ -984,7 +985,11 @@ ColumnLayout {
         width: Math.min(420, parent.width - 32)
         modal: true
         objectName: "deleteDialog"
-        title: fileList.remote ? qsTr("Delete remote entries permanently?") : qsTr("Delete local entries permanently?")
+        property int linkCount: 0
+        readonly property bool singleLink: linkCount === 1 && entryIds.length === 1
+        title: singleLink
+            ? (fileList.remote ? qsTr("Delete remote symbolic link?") : qsTr("Delete local symbolic link?"))
+            : (fileList.remote ? qsTr("Delete remote entries permanently?") : qsTr("Delete local entries permanently?"))
         property var entryIds: []
         property string entryNames
         function confirm() {
@@ -1005,6 +1010,15 @@ ColumnLayout {
                 Layout.fillWidth: true
                 visible: deleteDialog.entryIds.length > 5
                 text: visible ? qsTr("And %1 more").arg(deleteDialog.entryIds.length - 5) : ""
+            }
+            Controls.Label {
+                objectName: "deleteLinkNotice"
+                Layout.fillWidth: true
+                visible: deleteDialog.linkCount > 0
+                wrapMode: Text.Wrap
+                text: deleteDialog.singleLink
+                    ? qsTr("Only the symbolic link will be deleted. Its target will remain untouched.")
+                    : qsTr("Deleting a symbolic link leaves its target untouched unless you also selected the target.")
             }
             RowLayout {
                 Layout.alignment: Qt.AlignRight

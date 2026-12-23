@@ -134,6 +134,15 @@ impl Queue {
         let cancelling = active.is_some_and(|active| active.cancelling);
         let publishing = active.is_some_and(|active| active.control.is_publishing());
         let paused = active.is_some_and(|active| active.control.is_paused());
+        let can_resume = matching_site
+            && matches!(
+                job.state,
+                State::Interrupted {
+                    checkpoint: Some(_),
+                    ..
+                }
+            );
+        let interrupted;
         let scan_status;
         let mut phase = None;
         let (category, status) = match &job.state {
@@ -165,15 +174,23 @@ impl Queue {
             ),
             State::Succeeded { .. } => ("successful", "Completed"),
             State::Failed(reason) | State::Uncertain { reason, .. } => ("failed", reason.as_str()),
-            State::Interrupted { reason, .. } => (
-                "failed",
-                reason
+            State::Interrupted { reason, .. } => {
+                let reason = reason
                     .as_deref()
-                    .unwrap_or("Interrupted before publication"),
-            ),
+                    .unwrap_or("Transfer interrupted before the destination file was finalized");
+                if can_resume {
+                    interrupted = format!("{reason} · Resume available");
+                    ("failed", interrupted.as_str())
+                } else {
+                    ("failed", reason)
+                }
+            }
             State::Cancelled => ("failed", "Cancelled"),
             State::Skipped => ("failed", "Skipped"),
-            State::Conflict { replace: true, .. } => ("failed", "Destination already exists"),
+            State::Conflict { replace: true, .. } => (
+                "failed",
+                "A file with this name already exists at the destination",
+            ),
             State::Conflict { replace: false, .. } => {
                 ("failed", "The server cannot safely replace the destination")
             }
@@ -295,17 +312,7 @@ impl Queue {
             ),
             ("canRequeue", can_requeue(job)),
             ("canRetry", matching_site && job.state.restartable()),
-            (
-                "canResume",
-                matching_site
-                    && matches!(
-                        job.state,
-                        State::Interrupted {
-                            checkpoint: Some(_),
-                            ..
-                        }
-                    ),
-            ),
+            ("canResume", can_resume),
             (
                 "canPrioritize",
                 folder.is_some_and(|group| group.can_prioritize)

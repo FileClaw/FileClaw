@@ -232,7 +232,10 @@ async fn check_pool(
     {
         Ok(f) => f,
         Err(e) => {
-            session.log_upload(format!("Cannot create upload probe, using one writer: {e}"));
+            session.log_upload(format!(
+                "Cannot create upload probe, using one writer: {}",
+                crate::errors::client_message(&e)
+            ));
             return Ok(None);
         }
     };
@@ -250,7 +253,10 @@ async fn check_pool(
             Ok(Some(pool))
         }
         Err(e) => {
-            session.log_upload(format!("Upload probe failed, using one writer: {e:#}"));
+            session.log_upload(format!(
+                "Upload probe failed, using one writer: {}",
+                crate::error_message(&e)
+            ));
             Ok(None)
         }
     }

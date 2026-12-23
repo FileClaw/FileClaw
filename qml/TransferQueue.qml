@@ -380,7 +380,7 @@ ColumnLayout {
                         font: zoom.rowFont
                         visible: job.modelData.partials.length > 0
                         width: parent.width
-                        text: qsTr("Possible partial files\n%1").arg(job.modelData.partials)
+                        text: qsTr("Possible incomplete files\n%1").arg(job.modelData.partials)
                         textFormat: Text.PlainText
                         wrapMode: Text.WrapAnywhere
                     }
@@ -761,7 +761,7 @@ ColumnLayout {
         contentItem: ColumnLayout {
             Controls.Label {
                 Layout.fillWidth: true
-                text: qsTr("The transfer will start from byte zero. Any partial file from the earlier attempt will stay available for review.")
+                text: qsTr("The transfer will start over. Any incomplete file from the earlier attempt will stay available for review.")
                 wrapMode: Text.Wrap
             }
         }

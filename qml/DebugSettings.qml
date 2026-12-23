@@ -31,11 +31,11 @@ DialogGroup {
             }
         }
         Hint {
-            text: [qsTr("Shows nothing beyond the usual status and error messages."),
+            text: [qsTr("Shows nothing beyond the usual status, warning and error messages."),
                    qsTr("Adds failed connection attempts, failed listings and transfers, and warnings from the SSH library."),
                    qsTr("Adds each step of connecting and the commands sent: listings, transfers, folders created, renamed and deleted, with how long they took."),
                    qsTr("Adds details such as the TCP addresses, resolved paths and transfer channels."),
-                   qsTr("Adds SFTP timings and SSH and SFTP library messages that can be traced to this tab.")][debugLevel.currentIndex] ?? ""
+                   qsTr("Adds symbolic link previews, SFTP response codes, timings and SSH and SFTP library messages for this tab.")][debugLevel.currentIndex] ?? ""
         }
         Hint {
             text: qsTr("The higher the debug level, the more information will be displayed in the message log. Displaying debug information has a negative impact on performance.")

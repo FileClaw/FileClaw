@@ -234,30 +234,32 @@ pub enum TransferIssue {
 impl fmt::Display for TransferIssue {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ResumeRejected => write!(out, "Could not resume the saved partial"),
+            Self::ResumeRejected => write!(out, "Could not resume the incomplete transfer"),
             Self::Cancelled => write!(out, "Transfer cancelled"),
             Self::ConnectionInterrupted => {
-                write!(out, "The transfer channel disconnected before publication")
+                write!(out, "Connection lost before the transfer finished")
             }
-            Self::DestinationExists => write!(out, "A destination with this name already exists"),
+            Self::DestinationExists => write!(
+                out,
+                "A file with this name already exists at the destination"
+            ),
             Self::ReplacementUnavailable => write!(
                 out,
                 "The server cannot safely replace the destination. Choose another name or skip."
             ),
             Self::PublicationUncertain {
-                partial,
-                destination,
-                cause,
+                destination, cause, ..
             } => {
                 write!(
                     out,
-                    "Could not confirm publication of {partial:?} at {destination:?}: {cause}"
+                    "Could not confirm that the upload to {destination:?} finished: {}",
+                    crate::errors::client_message(cause)
                 )
             }
             Self::LocalPublicationUncertain { destination, cause } => {
                 write!(
                     out,
-                    "Could not sync the directory after publishing {destination:?}: {cause}"
+                    "The download to {destination:?} finished, but saving the folder changes failed: {cause}"
                 )
             }
         }
@@ -501,7 +503,7 @@ impl TransferControl {
                 }
                 State::Paused => state.changed().await?,
                 State::Cancelled => return Err(TransferIssue::Cancelled.into()),
-                State::Publishing => anyhow::bail!("This transfer has already entered publication"),
+                State::Publishing => anyhow::bail!("This transfer is already being finalized"),
             }
         }
     }
@@ -555,7 +557,7 @@ async fn upload_from(
     {
         let (session, _) = control.upload.as_ref().unwrap();
         session.log_upload(format!(
-            "Parallel writes could not be confirmed, restarting with a fresh sequential partial: {error:#}"
+            "Parallel writes could not be confirmed, restarting with a fresh sequential partial: {}", crate::error_message(error)
         ));
         control.connections(1, "Unconfirmed writes, restarting sequentially");
         let mut retry = control.clone();
@@ -641,7 +643,9 @@ async fn upload_attempt(
             &partial,
             &input,
             control,
-            checkpoints.as_mut().context("Missing recovery journal")?,
+            checkpoints
+                .as_mut()
+                .context("Transfer recovery information is missing")?,
         )
         .await?;
         Some((partial.clone(), stamp))
@@ -671,10 +675,10 @@ async fn upload_attempt(
         let attributes = sftp
             .symlink_metadata(&partial)
             .await
-            .context("Inspecting the saved remote partial")?;
+            .context("Inspecting the incomplete upload")?;
         ensure!(
             attributes.file_type().is_file(),
-            "The saved remote partial must be a regular file"
+            "The incomplete upload must be a regular file"
         );
         tree::verify_remote_path(sftp, &partial).await?;
         OpenFlags::READ | OpenFlags::WRITE
@@ -688,17 +692,17 @@ async fn upload_attempt(
     let mut output = sftp
         .open_with_flags_and_attributes(&partial, flags, attributes)
         .await
-        .with_context(|| format!("Creating remote partial {partial:?}"))?;
+        .with_context(|| format!("Opening temporary upload file {partial:?}"))?;
 
     if let Some(saved) = saved {
         let length = output
             .metadata()
             .await?
             .size
-            .context("The saved remote partial has no size")?;
+            .context("The incomplete upload has no size")?;
         checkpoints
             .as_mut()
-            .context("Missing recovery journal")?
+            .context("Transfer recovery information is missing")?
             .restore(&mut input, &mut output, length, saved, control)
             .await?;
     }
@@ -755,7 +759,7 @@ async fn upload_attempt(
             let mut reader = sftp.open(&partial).await?;
             checkpoints
                 .as_ref()
-                .context("Missing recovery journal")?
+                .context("Transfer recovery information is missing")?
                 .verify_partial(&mut reader, control)
                 .await?;
             reader.shutdown().await?;
@@ -806,7 +810,7 @@ async fn upload_attempt(
     let closed = output
         .shutdown()
         .await
-        .context("Closing the remote partial");
+        .context("Closing the incomplete remote file");
     drop(output);
     let result: Result<u64> = async {
         let (bytes, verified) = prepared?;
@@ -815,7 +819,7 @@ async fn upload_attempt(
             let meta = sftp.symlink_metadata(&partial).await?;
             ensure!(
                 meta.file_type().is_file() && remote_identity(&meta) == Some(stamp),
-                "Remote upload changed before publication"
+                "The uploaded file changed before the transfer finished"
             );
         }
         let current = tokio::fs::symlink_metadata(source)
@@ -823,7 +827,7 @@ async fn upload_attempt(
             .context("Rechecking the upload source")?;
         ensure!(
             current.is_file() && local_metadata(&current) == identity,
-            "The upload source changed before publication"
+            "The source file changed during the upload"
         );
         if let DestinationPolicy::Edited(expected) = policy {
             // Complete staging, permission changes and the durable journal write first.
@@ -851,14 +855,20 @@ async fn upload_attempt(
         if verify_parent && let Err(parent_error) = tree::verify_remote_path(sftp, &directory).await
         {
             return result.with_context(|| {
-                format!("Could not safely remove remote partial {partial:?}: {parent_error:#}")
+                format!(
+                    "Could not safely remove incomplete remote file {partial:?}: {}",
+                    crate::error_message(&parent_error)
+                )
             });
         }
         if let Err(cleanup) = sftp.remove_file(&partial).await
             && !matches!(&cleanup, SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile)
         {
             return result.with_context(|| {
-                format!("Could not remove remote partial {partial:?}: {cleanup}")
+                format!(
+                    "Could not remove incomplete remote file {partial:?}: {}",
+                    crate::errors::client_message(&cleanup)
+                )
             });
         }
     }
@@ -1008,7 +1018,7 @@ async fn download_into(
             let file = std::fs::File::from(fd);
             ensure!(
                 file.metadata()?.is_file(),
-                "The saved local partial must be a regular file"
+                "The incomplete download must be a regular file"
             );
             return Ok::<_, anyhow::Error>((file, None));
         }
@@ -1016,7 +1026,7 @@ async fn download_into(
             .prefix(&partial_name)
             .rand_bytes(0)
             .tempfile_in(temporary_directory)
-            .context("Creating a local partial beside the destination")?;
+            .context("Creating a temporary file in the destination folder")?;
         let (file, path) = temporary.into_parts();
         if let Some(length) = reserve.filter(|length| *length > 0) {
             // Reserve the blocks without changing the size, which recovery reads as the
@@ -1044,7 +1054,7 @@ async fn download_into(
         let length = output.metadata().await?.len();
         checkpoints
             .as_mut()
-            .context("Missing recovery journal")?
+            .context("Transfer recovery information is missing")?
             .restore(&mut input, &mut output, length, saved, control)
             .await?;
     }
@@ -1053,7 +1063,9 @@ async fn download_into(
             pool,
             &mut output,
             control,
-            checkpoints.as_mut().context("Missing recovery journal")?,
+            checkpoints
+                .as_mut()
+                .context("Transfer recovery information is missing")?,
         )
         .await
     } else {
@@ -1085,7 +1097,8 @@ async fn download_into(
                     .is_some_and(|checkpoint| checkpoint.offset() > 0)
                 && let Some(path) = temporary
             {
-                path.keep().context("Keeping the recorded local partial")?;
+                path.keep()
+                    .context("Keeping the incomplete download for later")?;
             }
             return Err(error);
         }
@@ -1094,7 +1107,7 @@ async fn download_into(
         output
             .sync_all()
             .await
-            .context("Syncing the local partial")?;
+            .context("Saving the incomplete download")?;
         ensure!(
             output.metadata().await?.len() == bytes,
             "Incomplete local download"
@@ -1115,7 +1128,8 @@ async fn download_into(
             .is_some_and(|checkpoint| checkpoint.offset() > 0)
             && let Some(path) = temporary
         {
-            path.keep().context("Keeping the recorded local partial")?;
+            path.keep()
+                .context("Keeping the incomplete download for later")?;
         }
         return Err(error);
     }
@@ -1127,7 +1141,7 @@ async fn download_into(
             output.rewind().await?;
             checkpoints
                 .as_ref()
-                .context("Missing recovery journal")?
+                .context("Transfer recovery information is missing")?
                 .verify_partial(&mut output, control)
                 .await?;
         }
@@ -1164,14 +1178,14 @@ async fn download_into(
                 current.is_file()
                     && current.ino() == expected.ino()
                     && current.dev() == expected.dev(),
-                "The saved local partial path changed during the transfer"
+                "The incomplete download moved during the transfer"
             );
             match temporary {
                 Some(temp) => temp,
                 None => tempfile::TempPath::try_from_path(path)?,
             }
         } else {
-            temporary.context("Missing local partial")?
+            temporary.context("The incomplete download is missing")?
         };
         let publication = match policy {
             DestinationPolicy::KeepExisting => partial_path.persist_noclobber(&destination),
@@ -1183,10 +1197,12 @@ async fn download_into(
             {
                 Err(TransferIssue::DestinationExists.into())
             } else {
-                Err(failure.error).context("Publishing the local destination")
+                Err(failure.error).context("Finalizing the download")
             };
             if let Err(cleanup) = failure.path.close() {
-                return result.context(format!("Could not remove the local partial: {cleanup}"));
+                return result.context(format!(
+                    "Could not remove the incomplete local file: {cleanup}"
+                ));
             }
             return result;
         }
@@ -1284,7 +1300,7 @@ async fn copy(
             checkpoint.feed(&buf[..count]);
             if checkpoint.due(bytes) {
                 measure!(flush, output.flush())
-                    .context("Flushing the partial before recording its offset")?;
+                    .context("Saving the incomplete file and transfer progress")?;
                 measure!(journal, checkpoint.record(bytes, control))?;
             }
         }

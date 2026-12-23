@@ -1,5 +1,6 @@
 //! Remote navigation, listing publication and file operations.
 use super::*;
+use fileclaw_sftp::{browser::folder_warning, error_message};
 
 impl ffi::ConnectionBrowser {
     pub(super) fn navigate(self: Pin<&mut Self>, path: &QString) {
@@ -31,13 +32,16 @@ impl ffi::ConnectionBrowser {
         let path = self.rust().current_path.join(&entry.name);
         let id = id.to_string();
         let Ok(runtime) = runtime() else {
-            self.report("Error · Cannot start symbolic link lookup");
+            if !preview {
+                self.report("Error · Cannot start symbolic link lookup");
+            }
             return;
         };
         if !preview {
             self.as_mut().abort_request();
             self.as_mut().set_busy(true);
-            self.as_mut().report(format!("Resolving link · {path}"));
+            self.as_mut()
+                .set_status(QString::from("Resolving symbolic link…"));
         }
         let request = self.rust().request;
         let qt_thread = self.qt_thread();
@@ -54,20 +58,26 @@ impl ffi::ConnectionBrowser {
                 if object.rust().request != request || object.rust().entries.entry(&id).is_err() {
                     return;
                 }
-                match result {
-                    Ok(target) => {
-                        object
-                            .as_mut()
-                            .report(format!("Symbolic link · {path} → {}", target.path));
-                        if preview {
-                            return;
-                        }
-                        let folder = target.kind == EntryKind::Directory;
-                        object.as_mut().rust_mut().active_link = Some((id.clone(), target));
-                        object.as_mut().link_resolved(&id, folder);
-                        object.rust_mut().active_link = None;
-                    }
-                    Err(error) => object.report(format!("Error · Cannot follow {path}: {error:#}")),
+                let message = match &result {
+                    Ok(target) => messages::link_message(&path, &target.path, preview),
+                    Err(error) => format!(
+                        "Error · Cannot follow symbolic link {path:?}: {}",
+                        error_message(error)
+                    ),
+                };
+                if preview {
+                    object
+                        .as_mut()
+                        .trace()
+                        .log(Level::Debug, "Debug:", || message);
+                    return;
+                }
+                object.as_mut().report(message);
+                if let Ok(target) = result {
+                    let folder = target.kind == EntryKind::Directory;
+                    object.as_mut().rust_mut().active_link = Some((id.clone(), target));
+                    object.as_mut().link_resolved(&id, folder);
+                    object.rust_mut().active_link = None;
                 }
             });
         });
@@ -126,7 +136,7 @@ impl ffi::ConnectionBrowser {
                 if object.as_mut().rust_mut().tree.complete_fetch(&path, fetch, children) {
                     object.as_mut().publish_tree();
                     if let Some(error) = error {
-                        object.report(format!("Error · Expanding {path}: {error:#}"));
+                        object.report(format!("Error · {}", error_message(&error)));
                     }
                 }
             });
@@ -170,7 +180,7 @@ impl ffi::ConnectionBrowser {
         let change = match change {
             Ok(change) => change,
             Err(error) => {
-                self.report(format!("Error · {error:#}"));
+                self.report(format!("Error · {}", error_message(&error)));
                 return;
             }
         };
@@ -183,15 +193,24 @@ impl ffi::ConnectionBrowser {
             .set_status(QString::from("Updating remote directory…"));
         let task = runtime.spawn(async move {
             let result = session.change(&path, &change).await;
+            let listing = session.directory(path, keep_links).await;
             let message = match &result {
                 Ok(()) => change.success_message(),
-                Err(error) => format!("Error · {error:#}"),
+                Err(error) => format!("Error · {}", error_message(error)),
             };
-            let listing = session.directory(path, keep_links).await;
+            let warning = match (&result, &listing) {
+                (Ok(()), Ok((directory, entries))) => folder_warning(&change, directory, entries),
+                _ => None,
+            };
             let _ = qt_thread.queue(move |mut object| {
                 object.as_mut().set_mutating(false);
                 let changed = result.is_ok() && listing.is_ok();
-                object.as_mut().apply_listing(listing, Some(message));
+                object
+                    .as_mut()
+                    .apply_listing(listing, Some((message, result.is_ok())));
+                if let Some(warning) = warning {
+                    object.as_mut().report(format!("Warning · {warning}"));
+                }
                 if changed && let Some(id) = object.rust().entries.changed_id(&change) {
                     object.connection_entry_changed(&id);
                 }
@@ -246,18 +265,22 @@ impl ffi::ConnectionBrowser {
     pub(super) fn apply_listing(
         mut self: Pin<&mut Self>,
         listing: anyhow::Result<(RemotePath, Vec<RemoteEntry>)>,
-        message: Option<String>,
+        operation: Option<(String, bool)>,
     ) {
         let (path, entries) = match listing {
             Ok(listing) => listing,
             Err(error) => {
-                if let Some(message) = message {
+                let mut reason = error_message(&error);
+                if let Some((message, changed)) = operation {
                     self.as_mut().rust_mut().entries.replace(Vec::new());
                     self.as_mut().publish_rows();
                     self.as_mut().report(message);
+                    reason = messages::refresh_failed(changed, &reason);
+                } else {
+                    reason = format!("Error · {reason}");
                 }
                 self.as_mut().finish_request();
-                self.report(format!("Error · {error:#}"));
+                self.report(reason);
                 return;
             }
         };
@@ -309,7 +332,9 @@ impl ffi::ConnectionBrowser {
         self.as_mut().publish_rows();
         self.as_mut().publish_tree();
         self.as_mut().finish_request();
-        self.report(message.unwrap_or_else(|| format!("Connected · {count} remote entries")));
+        self.report(
+            operation.map_or_else(|| messages::listed(&path, count), |(message, _)| message),
+        );
     }
 
     pub(super) fn publish_rows(mut self: Pin<&mut Self>) {

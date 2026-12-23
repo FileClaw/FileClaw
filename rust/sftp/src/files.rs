@@ -57,13 +57,43 @@ pub enum FileChange<Name> {
     Delete(Vec<(Name, EntryKind)>),
 }
 
-impl<Name> FileChange<Name> {
+impl EntryKind {
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Directory => "folder",
+            Self::Link => "symbolic link",
+            Self::File => "file",
+            Self::Other => "entry",
+        }
+    }
+
+    pub(crate) fn delete_context(
+        self,
+        path: impl std::fmt::Debug,
+        completed: usize,
+        total: usize,
+    ) -> String {
+        let mut message = format!("Could not delete {} {path:?}", self.noun());
+        if total > 1 {
+            message.push_str(&format!(" ({completed} of {total} entries deleted)"));
+        }
+        message
+    }
+}
+
+impl<Name: std::fmt::Debug> FileChange<Name> {
     pub fn success_message(&self) -> String {
         match self {
-            Self::CreateDirectory(_) => "Folder created".into(),
-            Self::CreateFile(_) => "File created".into(),
-            Self::Rename { .. } => "Entry renamed".into(),
-            Self::Delete(entries) => format!("Deleted {} entries", entries.len()),
+            Self::CreateDirectory(name) => format!("Created folder {name:?}"),
+            Self::CreateFile(name) => format!("Created file {name:?}"),
+            Self::Rename {
+                source,
+                destination,
+            } => format!("Renamed {source:?} to {destination:?}"),
+            Self::Delete(entries) => match entries.as_slice() {
+                [(name, kind)] => format!("Deleted {} {name:?}", kind.noun()),
+                _ => format!("Deleted {} entries", entries.len()),
+            },
         }
     }
 }

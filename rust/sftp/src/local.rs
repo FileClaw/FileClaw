@@ -26,13 +26,15 @@ pub struct LocalDirectory {
 impl LocalDirectory {
     /// Open `path` with every link in it resolved.
     pub fn open(path: &Path) -> Result<Self> {
-        let path = path.canonicalize().context("Resolving the local path")?;
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("Could not resolve path {path:?}"))?;
         let fd = fs::open(
             &path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
-        .context("Opening the local directory")?;
+        .with_context(|| format!("Could not open folder {path:?}"))?;
         Ok(Self {
             real: path.clone(),
             path,
@@ -54,13 +56,13 @@ impl LocalDirectory {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .context("Opening the local directory")?;
+        .with_context(|| format!("Could not open folder {path:?}"))?;
         Self::with_fd(path, fd)
     }
 
     fn with_fd(path: PathBuf, fd: OwnedFd) -> Result<Self> {
         let real = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-            .context("Resolving the local path")?;
+            .with_context(|| format!("Could not resolve path {path:?}"))?;
         Ok(Self { path, real, fd })
     }
 
@@ -146,7 +148,7 @@ impl LocalDirectory {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
         )
-        .context("Opening the selected local folder")?;
+        .with_context(|| format!("Could not open folder {:?}", self.path.join(name)))?;
         Ok(Self {
             path: self.path.join(name),
             real: self.real.join(name),
@@ -258,7 +260,9 @@ impl LocalDirectory {
             FileChange::CreateDirectory(name) => {
                 require_basename(name.as_bytes())?;
                 fs::mkdirat(&self.fd, name.as_str(), Mode::from_bits_truncate(0o777))
-                    .context("Creating the local folder")?;
+                    .with_context(|| {
+                        format!("Could not create folder {:?}", self.path.join(name))
+                    })?;
             }
             FileChange::CreateFile(name) => {
                 require_basename(name.as_bytes())?;
@@ -272,7 +276,7 @@ impl LocalDirectory {
                         | OFlags::CLOEXEC,
                     Mode::from_bits_truncate(0o666),
                 )
-                .context("Creating the local file")?;
+                .with_context(|| format!("Could not create file {:?}", self.path.join(name)))?;
             }
             FileChange::Rename {
                 source,
@@ -287,7 +291,13 @@ impl LocalDirectory {
                     destination.as_str(),
                     RenameFlags::NOREPLACE,
                 )
-                .context("Renaming the local entry")?;
+                .with_context(|| {
+                    format!(
+                        "Could not rename {:?} to {:?}",
+                        self.path.join(source),
+                        self.path.join(destination)
+                    )
+                })?;
             }
             FileChange::Delete(entries) => {
                 for (completed, (name, kind)) in entries.iter().enumerate() {
@@ -298,11 +308,7 @@ impl LocalDirectory {
                         AtFlags::empty()
                     };
                     fs::unlinkat(&self.fd, name, flags).with_context(|| {
-                        format!(
-                            "Deleting {} ({completed} of {} entries deleted)",
-                            name.to_string_lossy(),
-                            entries.len()
-                        )
+                        kind.delete_context(self.path.join(name), completed, entries.len())
                     })?;
                 }
             }
