@@ -10,15 +10,13 @@ import "SizeFormat.js" as SizeFormat
 import "DateFormat.js" as DateFormat
 
 // Quick Search expanded to the folders below: finds files and folders on the server by name.
-// It takes the place of the remote tree and list, or has a window of its own when undocked. Each
-// tab has its own, which keeps its results while the tab shows a folder: when docked, a line
-// below the list then leads back to them.
+// It takes the place of the remote tree and list. Each tab has its own, which keeps its results
+// while the tab shows a folder: a line below the list then leads back to them.
 FocusScope {
     id: pane
 
     required property ConnectionBrowser browser
-    // Where downloads go, and whether they can start now.
-    property string localPath: ""
+    // Whether downloads can start now.
     property bool canDownload: false
     property bool canShow: true
     property bool useFind: true
@@ -32,6 +30,7 @@ FocusScope {
 
     readonly property alias search: search
     readonly property alias listZoom: zoom
+    property alias zoomLevel: zoom.level
     // What the last search was for, and the outcome of the last download from here.
     property string searchedFolder: ""
     property string notice: ""
@@ -43,16 +42,12 @@ FocusScope {
     signal gaveWay()
     // Back to Quick Search, with the name typed here.
     signal shrunk(string text)
-    signal dockToggled()
 
-    // In use: in its window when undocked, as the whole pane when expanded, otherwise as the
-    // line below the list.
+    // In use: as the whole pane when expanded, otherwise as the line below the list.
     property bool active: false
     property bool expanded: false
-    property bool undocked: false
-    readonly property bool full: undocked || expanded
     clip: true
-    implicitHeight: full ? form.implicitHeight : line.implicitHeight
+    implicitHeight: expanded ? form.implicitHeight : line.implicitHeight
 
     // Starts over with the name typed into Quick Search, or returns to the last search.
     function expand(text) {
@@ -67,8 +62,7 @@ FocusScope {
         openSearch();
     }
     // Shows the file list, and a line that leads back here.
-    function leave() { if (!undocked) giveWay(); }
-    function giveWay() {
+    function leave() {
         const focused = activeFocus;
         expanded = false;
         if (focused) gaveWay();
@@ -84,7 +78,7 @@ FocusScope {
     }
     // The tab shows another folder.
     function folderOpened(path) {
-        if (!full || !path) return;
+        if (!expanded || !path) return;
         if (search.running || search.ending) leave();
         else folderField.text = path;
     }
@@ -97,7 +91,7 @@ FocusScope {
     }
     function closeSearch() {
         search.clear();
-        giveWay();
+        leave();
         active = false;
     }
     function focusList() {
@@ -131,7 +125,7 @@ FocusScope {
             if (pane.browser.connected) return;
             // A running search would keep the connection open.
             if (search.running) search.stop();
-            else if (pane.full && !search.count) pane.closeSearch();
+            else if (pane.expanded && !search.count) pane.closeSearch();
         }
     }
 
@@ -223,7 +217,6 @@ FocusScope {
         table.positionViewAtRow(target, TableView.Contain);
     }
 
-    readonly property int buttonDisplay: width < 600 ? Controls.AbstractButton.IconOnly : Controls.AbstractButton.TextBesideIcon
     component BarButton: Controls.ToolButton {
         display: Controls.AbstractButton.IconOnly
         Accessible.name: text
@@ -234,8 +227,8 @@ FocusScope {
     component Progress: Controls.BusyIndicator {
         visible: search.running
         running: visible
-        Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
-        Layout.preferredHeight: width
+        implicitWidth: Kirigami.Units.iconSizes.smallMedium
+        implicitHeight: implicitWidth
     }
 
     // The way back to the results while the list is shown.
@@ -244,7 +237,7 @@ FocusScope {
         objectName: "searchLine"
         anchors.left: parent.left
         anchors.right: parent.right
-        visible: !pane.full
+        visible: !pane.expanded
         spacing: Kirigami.Units.smallSpacing
         Progress { Layout.leftMargin: Kirigami.Units.smallSpacing }
         Controls.Label {
@@ -270,7 +263,7 @@ FocusScope {
     ColumnLayout {
         id: form
         anchors.fill: parent
-        visible: pane.full
+        visible: pane.expanded
         spacing: 0
 
         ColumnHeader {
@@ -473,21 +466,13 @@ FocusScope {
                     }
                 }
                 BarButton {
-                    objectName: "searchDock"
-                    icon.name: pane.undocked ? "window-restore-pip" : "tab-detach"
-                    text: pane.undocked ? qsTr("Move into the main window") : qsTr("Move into its own window")
-                    onClicked: pane.dockToggled()
-                }
-                BarButton {
                     objectName: "searchShrink"
-                    visible: !pane.undocked
                     icon.name: "arrow-up"
                     text: qsTr("Back to the file list")
                     onClicked: pane.shrink()
                 }
                 BarButton {
                     objectName: "searchClose"
-                    visible: !pane.undocked
                     icon.name: "dialog-close"
                     text: qsTr("Close search")
                     onClicked: pane.closeSearch()
@@ -523,33 +508,21 @@ FocusScope {
             }
         }
 
-        RowLayout {
+        // As the file list's status line.
+        Controls.Label {
+            objectName: "searchStatus"
             Layout.fillWidth: true
-            Layout.margins: Kirigami.Units.smallSpacing
-            spacing: Kirigami.Units.smallSpacing
-            Progress {}
-            Controls.Label {
-                objectName: "searchStatus"
-                Layout.fillWidth: true
-                text: pane.notice || pane.statusText
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                Accessible.name: text
-            }
-            Controls.Button {
-                action: showAction
-                display: pane.buttonDisplay
-                Controls.ToolTip.text: text
-                Controls.ToolTip.visible: hovered && display === Controls.AbstractButton.IconOnly
-                Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
-            }
-            Controls.Button {
-                objectName: "searchDownload"
-                action: downloadAction
-                display: pane.buttonDisplay
-                Controls.ToolTip.text: qsTr("Download to %1").arg(pane.localPath)
-                Controls.ToolTip.visible: hovered
-                Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+            padding: Kirigami.Units.smallSpacing
+            leftPadding: progress.visible ? progress.width + 2 * padding : padding
+            text: pane.notice || pane.statusText
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            Accessible.name: text
+            background: Rectangle { color: Kirigami.Theme.alternateBackgroundColor }
+            Progress {
+                id: progress
+                x: parent.padding
+                anchors.verticalCenter: parent.verticalCenter
             }
         }
     }

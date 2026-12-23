@@ -37,7 +37,6 @@ const QML: &[&str] = &[
     "qml/QuitDialog.qml",
     "qml/SavedSitesMenu.qml",
     "qml/SearchPane.qml",
-    "qml/SearchWindow.qml",
     "qml/SiteManager.qml",
     "qml/SortHeader.qml",
     "qml/StatusDot.qml",
