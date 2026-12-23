@@ -239,7 +239,6 @@ impl ffi::RemoteSearch {
         tab: *mut ffi::ConnectionBrowser,
         folder: &QString,
         name: &QString,
-        case_sensitive: bool,
         kinds: i32,
         hidden: bool,
         use_find: bool,
@@ -251,7 +250,7 @@ impl ffi::RemoteSearch {
         };
         let (Some(session), Some(filter)) = (
             tab.rust().session.clone(),
-            NameFilter::new(&name.to_string(), case_sensitive),
+            NameFilter::new(&name.to_string()),
         ) else {
             return;
         };
@@ -267,7 +266,6 @@ impl ffi::RemoteSearch {
             folder: tab.typed_path(&folder.to_string()),
             pattern: filter.find_pattern(),
             wanted: Box::new(move |name| filter.matches(name)),
-            case_sensitive,
             files: kinds != 2,
             folders: kinds != 1,
             hidden,

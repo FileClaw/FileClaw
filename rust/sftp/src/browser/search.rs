@@ -37,10 +37,8 @@ pub struct SearchRequest {
     pub folder: RemotePath,
     /// Whether an entry with this name is wanted.
     pub wanted: Box<dyn Fn(&str) -> bool + Send + Sync>,
-    /// A pattern for `find -name`, or `-iname` unless `case_sensitive`, that lets through at
-    /// least every name `wanted` does.
+    /// A pattern for `find -iname` that lets through at least every name `wanted` does.
     pub pattern: String,
-    pub case_sensitive: bool,
     /// Find entries that are not folders, folders, or both.
     pub files: bool,
     pub folders: bool,
@@ -465,7 +463,6 @@ mod tests {
             folder: RemotePath::from(root.path().to_str().unwrap()),
             wanted: Box::new(move |name| name.contains(wanted)),
             pattern: String::new(),
-            case_sensitive: true,
             files: true,
             folders: true,
             hidden: false,

@@ -67,7 +67,6 @@ pub mod qobject {
         #[qproperty(bool, parent_row, cxx_name = "parentRow")]
         /// Quick Search: show only entries whose names match. Empty shows every entry.
         #[qproperty(QString, filter_text, cxx_name = "filterText")]
-        #[qproperty(bool, filter_case_sensitive, cxx_name = "filterCaseSensitive")]
         /// True while a Quick Search filter is set.
         #[qproperty(bool, filtering)]
         /// Rows shown, including "..".
@@ -263,7 +262,6 @@ pub struct FileListModelRust {
     owner_names: bool,
     parent_row: bool,
     filter_text: QString,
-    filter_case_sensitive: bool,
     filtering: bool,
     count: i32,
     sorting: bool,
@@ -297,7 +295,6 @@ impl Default for FileListModelRust {
             owner_names: true,
             parent_row: false,
             filter_text: QString::default(),
-            filter_case_sensitive: false,
             filtering: false,
             count: 0,
             sorting: false,
@@ -347,9 +344,6 @@ impl cxx_qt::Initialize for qobject::FileListModel {
             .release();
         self.as_mut()
             .on_filter_text_changed(|model| model.reshow())
-            .release();
-        self.as_mut()
-            .on_filter_case_sensitive_changed(|model| model.reshow())
             .release();
     }
 }
@@ -673,7 +667,7 @@ impl qobject::FileListModel {
         state
             .latest
             .store(state.generation, std::sync::atomic::Ordering::Relaxed);
-        let filter = NameFilter::new(&state.filter_text.to_string(), state.filter_case_sensitive);
+        let filter = NameFilter::new(&state.filter_text.to_string());
         let sorted = state.reusable_order(&listing, reuse);
         if listing.len() <= SYNCHRONOUS_ROWS
             && !(matches!(spec.column, Column::Size) && listing.has_counts())

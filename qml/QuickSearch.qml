@@ -8,9 +8,10 @@ import org.kde.kirigami as Kirigami
 RowLayout {
     id: bar
 
-    readonly property alias text: field.text
-    property bool caseSensitive: false
+    property alias text: field.text
     readonly property bool fieldFocused: field.activeFocus
+    // Expands the bar to a search of the folders below; null where there is none.
+    property Controls.Action fullSearch: null
     // Down, Return or Enter in the field: move to the file list.
     signal leave()
     // The close button or Escape.
@@ -46,24 +47,17 @@ RowLayout {
         Keys.onEscapePressed: bar.closed()
     }
     Controls.ToolButton {
-        id: optionsButton
+        objectName: "quickSearchExpand"
+        visible: !!bar.fullSearch
+        enabled: bar.fullSearch?.enabled ?? false
         icon.name: "arrow-down"
         display: Controls.AbstractButton.IconOnly
-        text: qsTr("Quick Search options")
+        text: qsTr("Search in subfolders")
         Accessible.name: text
         Controls.ToolTip.text: text
         Controls.ToolTip.visible: hovered
         Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
-        onClicked: options.popup(optionsButton, 0, optionsButton.height)
-        Controls.Menu {
-            id: options
-            Controls.MenuItem {
-                text: qsTr("Case sensitive")
-                checkable: true
-                checked: bar.caseSensitive
-                onToggled: bar.caseSensitive = checked
-            }
-        }
+        onClicked: bar.fullSearch.trigger()
     }
     Controls.ToolButton {
         icon.name: "dialog-close"

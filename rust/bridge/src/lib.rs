@@ -718,7 +718,6 @@ mod ffi {
             tab: *mut ConnectionBrowser,
             folder: &QString,
             name: &QString,
-            case_sensitive: bool,
             kinds: i32,
             hidden: bool,
             use_find: bool,

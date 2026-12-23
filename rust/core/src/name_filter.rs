@@ -1,30 +1,27 @@
 //! The name filter of Quick Search and remote file search. Text without wildcards matches any
 //! name that contains it; with `*` (any run of characters) or `?` (one character) the pattern
-//! must match the whole name, so `*.txt` finds names ending in ".txt".
+//! must match the whole name, so `*.txt` finds names ending in ".txt". Case does not matter.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameFilter {
     pattern: Vec<char>,
     glob: bool,
-    case_sensitive: bool,
 }
 
 impl NameFilter {
     /// None for an empty pattern, which shows every name.
-    pub fn new(pattern: &str, case_sensitive: bool) -> Option<Self> {
+    pub fn new(pattern: &str) -> Option<Self> {
         if pattern.is_empty() {
             return None;
         }
-        let pattern = fold(pattern, case_sensitive);
+        let pattern: Vec<char> = fold(pattern).collect();
         Some(Self {
             glob: pattern.iter().any(|&c| c == '*' || c == '?'),
             pattern,
-            case_sensitive,
         })
     }
 
-    /// A pattern for `find -name`, or `-iname` when case does not matter, for a `find` that
-    /// compares bytes. It lets through every name this filter matches and some it does not, so
+    /// A pattern for `find -iname`, for a `find` that compares bytes. It lets through every name this filter matches and some it does not, so
     /// check the names it finds with [`NameFilter::matches`].
     pub fn find_pattern(&self) -> String {
         let mut pattern = String::new();
@@ -59,11 +56,7 @@ impl NameFilter {
     /// Reuse one scratch allocation across an entire directory.
     pub fn matches_buffered(&self, name: &str, buffer: &mut Vec<char>) -> bool {
         buffer.clear();
-        if self.case_sensitive {
-            buffer.extend(name.chars());
-        } else {
-            buffer.extend(name.chars().flat_map(char::to_lowercase));
-        }
+        buffer.extend(fold(name));
         if self.glob {
             glob_match(&self.pattern, buffer)
         } else {
@@ -72,12 +65,8 @@ impl NameFilter {
     }
 }
 
-fn fold(text: &str, case_sensitive: bool) -> Vec<char> {
-    if case_sensitive {
-        text.chars().collect()
-    } else {
-        text.chars().flat_map(char::to_lowercase).collect()
-    }
+fn fold(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase)
 }
 
 fn contains(haystack: &[char], needle: &[char]) -> bool {
@@ -118,40 +107,39 @@ fn glob_match(pattern: &[char], name: &[char]) -> bool {
 mod tests {
     use super::NameFilter;
 
-    fn matches(pattern: &str, case_sensitive: bool, name: &str) -> bool {
-        NameFilter::new(pattern, case_sensitive).is_none_or(|filter| filter.matches(name))
+    fn matches(pattern: &str, name: &str) -> bool {
+        NameFilter::new(pattern).is_none_or(|filter| filter.matches(name))
     }
 
     #[test]
     fn empty_pattern_shows_everything() {
-        assert!(NameFilter::new("", false).is_none());
+        assert!(NameFilter::new("").is_none());
     }
 
     #[test]
     fn plain_text_matches_part_of_the_name() {
-        assert!(matches("port", false, "Report.pdf"));
-        assert!(matches("REPORT", false, "report.pdf"));
-        assert!(!matches("REPORT", true, "report.pdf"));
-        assert!(matches("Ä", false, "läuft.txt"));
-        assert!(!matches("xyz", false, "report.pdf"));
+        assert!(matches("port", "Report.pdf"));
+        assert!(matches("REPORT", "report.pdf"));
+        assert!(matches("Ä", "läuft.txt"));
+        assert!(!matches("xyz", "report.pdf"));
     }
 
     #[test]
     fn wildcards_match_the_whole_name() {
-        assert!(matches("*.txt", false, "notes.TXT"));
-        assert!(!matches("*.txt", false, "notes.txt.bak"));
-        assert!(matches("report-??.pdf", false, "report-07.pdf"));
-        assert!(!matches("report-??.pdf", false, "report-7.pdf"));
-        assert!(matches("a*b*c", true, "axxbyyc"));
-        assert!(matches("a*b*c", true, "abcbc"));
-        assert!(!matches("a*b*c", true, "acb"));
-        assert!(matches("*", true, ""));
-        assert!(matches("**x", true, "x"));
+        assert!(matches("*.txt", "notes.TXT"));
+        assert!(!matches("*.txt", "notes.txt.bak"));
+        assert!(matches("report-??.pdf", "report-07.pdf"));
+        assert!(!matches("report-??.pdf", "report-7.pdf"));
+        assert!(matches("a*b*c", "axxbyyc"));
+        assert!(matches("a*b*c", "abcbc"));
+        assert!(!matches("a*b*c", "acb"));
+        assert!(matches("*", ""));
+        assert!(matches("**x", "x"));
     }
 
     #[test]
     fn the_find_pattern_lets_every_match_through() {
-        let find = |pattern: &str| NameFilter::new(pattern, false).unwrap().find_pattern();
+        let find = |pattern: &str| NameFilter::new(pattern).unwrap().find_pattern();
         for (pattern, expected) in [
             ("report", "*report*"),
             ("*.TXT", "*.txt"),

@@ -148,7 +148,7 @@ Item {
             keyClick(Qt.Key_L, Qt.ControlModifier);
             verify(localBar.field.activeFocus);
             keyClick(Qt.Key_F3);
-            verify(!app.currentTab.searchWindow, "nothing to search without a connection");
+            verify(!app.currentTab.searchPane, "nothing to search without a connection");
         }
 
         // Ctrl+F in the message log searches the log, and the file list again after that.
@@ -320,10 +320,10 @@ Item {
 
             remoteList.focusList();
             keyClick(Qt.Key_F3);
-            const window = app.currentTab.searchWindow;
-            verify(window);
-            const search = window.search;
-            const part = name => findChild(window.contentItem, name);
+            const pane = app.currentTab.searchPane;
+            verify(pane);
+            const search = pane.search;
+            const part = name => findChild(pane, name);
             const names = () => Array.from({ length: search.count }, (_, row) => search.entry(row).name);
             const folders = () => Array.from({ length: search.count }, (_, row) => search.entry(row).folder.slice(folder.length));
             const status = () => part("searchStatus").text;
@@ -332,8 +332,13 @@ Item {
                 mouseClick(part("searchStart"));
                 tryVerify(() => !search.running && search.ending, 20000);
             };
-            tryVerify(() => window.visible && window.active);
-            test.parent = window.contentItem;
+            // It takes the place of the tree and the list.
+            const settled = () => {
+                tryVerify(() => pane.height > 200 && pane.width === pane.parent.width);
+                verify(waitForPolish(pane.Window.window, 5000));
+            };
+            verify(pane.expanded && pane.visible && !remoteList.visible);
+            settled();
             compare(part("searchFolder").text, folder);
             verify(part("searchName").activeFocus && !part("searchStart").enabled);
             type("REPORT");
@@ -343,7 +348,7 @@ Item {
             compare(folders(), ["", "", "/a", "", "/a/deep", "/b"]);
             compare(status(), "6 entries found in " + folder);
             compare(browser.messageLog.includes("&& find . "), files.env("SFTP_FIXTURE_SHELL") !== "", "the command is logged");
-            verify(browser.messageLog.includes("Search found 6 entries"));
+            tryVerify(() => browser.messageLog.includes("Search found 6 entries"));
 
             // The options, and sorting.
             search.sortColumn = 2;
@@ -353,11 +358,9 @@ Item {
             compare(search.entry(0).folder, folder + "/a/deep");
             search.descending = false;
             search.sortColumn = 0;
-            mouseClick(part("searchCase"));
-            find("REPORT*");
+            find("REPORT ?0*");
             compare(names(), ["REPORT 10.md"]);
             compare(status(), "1 entry found in " + folder);
-            mouseClick(part("searchCase"));
             part("searchKinds").currentIndex = 2;
             find("report");
             compare(names(), ["Report folder"]);
@@ -368,6 +371,7 @@ Item {
             mouseClick(part("searchHidden"));
             find("nothing like this");
             compare(search.count, 0);
+            verify(pane.searchFocused, "ready for another name");
             part("searchFolder").text = "no such folder";
             find("report");
             compare(search.ending, "failed");
@@ -380,7 +384,7 @@ Item {
             // Rows are selected with the mouse or the keyboard.
             const table = part("searchResults");
             const cell = row => { table.forceLayout(); return table.itemAtCell(Qt.point(0, row)); };
-            const chosen = () => window.selected.map(entry => entry.name).join(", ");
+            const chosen = () => pane.selected.map(entry => entry.name).join(", ");
             tryVerify(() => cell(5));
             mouseClick(cell(0), 40, 5);
             compare(chosen(), "REPORT 10.md");
@@ -394,8 +398,8 @@ Item {
             compare(clipboard.text, folder + "/Report folder\n" + folder + "/a/report link");
             keyClick(Qt.Key_End);
             keyClick(Qt.Key_Home, Qt.ShiftModifier);
-            compare(window.selected.length, 6);
-            const download = findChild(window, "searchDownload");
+            compare(pane.selected.length, 6);
+            const download = part("searchDownload");
             verify(!download.enabled, "links are not downloaded");
 
             // Files with the same name do not end up in each other's place.
@@ -410,37 +414,161 @@ Item {
                       && files.read(local + "/report (1).txt") === "b/report.txt", 20000);
             verify(files.exists(local + "/Report folder"));
 
-            // To a result's folder, where it is selected.
-            for (const [row, place] of [[5, folder + "/b"], [4, folder + "/a/deep"], [5, folder + "/b"], [0, folder]]) {
+            // To a result's folder, where it is selected. A line below the list leads back.
+            const back = part("searchBack");
+            for (const [row, place] of [[5, folder + "/b"], [4, folder + "/a/deep"], [5, folder + "/b"], [0, folder], [0, folder]]) {
                 const name = search.entry(row).name;
                 mouseDoubleClickSequence(cell(row), 40, 5);
                 tryVerify(() => browser.remotePath === place && !browser.busy, 20000);
                 tryVerify(() => remoteList.selected.length === 1 && remoteList.selected[0].name === name, 5000, name);
                 compare(app.currentTab.wantedEntry, "");
+                verify(!pane.expanded && remoteList.visible && remoteList.listFocused);
+                tryVerify(() => back.visible && pane.height > 0 && pane.height < 60);
+                mouseClick(back);
+                verify(pane.expanded && pane.searchFocused && !remoteList.visible);
+                compare(part("searchFolder").text, folder, "still the folder searched");
+                compare(search.count, 6);
+                settled();
             }
-            tryCompare(app, "active", true);
 
-            // The window keeps its results, but another site's cannot be used.
-            test.parent = app.contentItem;
-            remoteList.focusList();
+            // Opening a folder in another way shows it as well. F3 returns to the results.
+            keyClick(Qt.Key_Down);
+            verify(!pane.searchFocused);
+            browser.navigate(folder + "/b");
+            tryVerify(() => browser.remotePath === folder + "/b" && !browser.busy, 20000);
+            verify(!pane.expanded && remoteList.visible && remoteList.listFocused);
             keyClick(Qt.Key_F3);
-            tryCompare(window, "active", true);
+            verify(pane.expanded && search.count === 6);
+            // The arrow gives way to the list again.
+            settled();
+            mouseClick(part("searchShrink"));
+            verify(!pane.expanded && pane.visible && search.count === 6 && remoteList.listFocused);
+
+            // The arrow in Quick Search starts over in this folder, with the name typed there.
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            type("other");
+            const arrow = findChild(remoteList, "quickSearchExpand");
+            tryVerify(() => arrow.visible && arrow.width > 0);
+            waitForRendering(remoteList);
+            mouseClick(arrow);
+            verify(pane.expanded && pane.searchFocused && !remoteList.filtered);
+            compare(search.count, 0);
+            compare(part("searchName").text, "other");
+            compare(part("searchFolder").text, folder + "/b");
+            settled();
+            // Before a search, it only takes the name back, and follows the folder shown.
+            mouseClick(part("searchShrink"));
+            verify(!pane.active && !pane.visible && remoteList.searchFocused);
+            compare(remoteList.filterText, "other");
+            keyClick(Qt.Key_F3);
+            compare(part("searchName").text, "other");
+            settled();
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && !browser.busy, 20000);
+            verify(pane.expanded);
+            compare(part("searchFolder").text, folder);
+
+            // Ctrl+F moves to the name, and closes the search from there, as in Quick Search.
+            find("report");
             compare(search.count, 6);
-            verify(window.sameSite);
-            test.parent = window.contentItem;
-            keyClick(Qt.Key_Escape);
-            tryCompare(window, "visible", false);
-            window.open();
-            tryCompare(window, "visible", true);
-            browser.disconnect();
-            verify(!window.sameSite && !window.canSearch && search.count === 6);
-            window.close();
+            keyClick(Qt.Key_F6);
+            verify(localList.listFocused);
+            keyClick(Qt.Key_F6);
+            verify(pane.activeFocus && !pane.searchFocused);
+            compare(chosen(), "REPORT 10.md");
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(pane.searchFocused);
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(!pane.active && remoteList.visible && remoteList.listFocused);
+            compare(search.count, 0);
+
+            // Undocked, the search moves to a window and the list shows again.
+            keyClick(Qt.Key_F3);
+            settled();
+            find("report");
+            mouseClick(cell(4), 40, 5);
+            mouseClick(part("searchDock"));
+            const undocked = pane.Window.window;
+            const inMain = () => { app.requestActivate(); tryCompare(app, "active", true); };
+            verify(undocked !== app);
+            tryVerify(() => undocked.visible && remoteList.visible);
+            fuzzyCompare(undocked.x + undocked.width / 2, app.x + app.width / 2, 2);
+            fuzzyCompare(undocked.y + undocked.height / 2, app.y + app.height / 2, 2);
+            tryVerify(() => pane.searchFocused);
+            compare(search.count, 6);
+            compare(chosen(), "report.txt");
+            test.parent = undocked.contentItem;
+            undocked.width = 640;
+            tryCompare(pane, "width", 640);
+            // It stays open while folders are shown and reports what it does.
+            mouseDoubleClickSequence(cell(5), 40, 5);
+            tryVerify(() => browser.remotePath === folder + "/b" && !browser.busy, 20000);
+            tryVerify(() => remoteList.selected.length === 1 && remoteList.selected[0].name === "report.txt");
+            tryVerify(() => undocked.visible && remoteList.listFocused);
+            compare(search.count, 6);
+            // Each window has its own shortcuts.
+            inMain();
             test.parent = app.contentItem;
-            app.requestActivate();
-            tryCompare(app, "active", true);
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(remoteList.searchFocused && !pane.searchFocused);
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(!remoteList.searchFocused);
+            undocked.requestActivate();
+            tryVerify(() => undocked.active && !app.active);
+            test.parent = undocked.contentItem;
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            tryVerify(() => pane.searchFocused);
+            verify(!remoteList.searchFocused);
+            inMain();
+            // F3 brings it to the front, where it is; Quick Search's name starts over in it.
+            test.parent = app.contentItem;
+            remoteList.openSearch("other");
+            undocked.x = 7;
+            keyClick(Qt.Key_F3);
+            tryVerify(() => pane.searchFocused);
+            compare(undocked.x, 7);
+            compare(part("searchName").text, "other");
+            compare(part("searchFolder").text, folder + "/b");
+            test.parent = undocked.contentItem;
+            keyClick(Qt.Key_Escape);
+            tryVerify(() => !undocked.visible && !pane.active);
+            inMain();
+            // It opens there from now on, in the size it had, until it is docked again.
+            test.parent = app.contentItem;
+            keyClick(Qt.Key_F3);
+            tryVerify(() => undocked.visible && pane.searchFocused);
+            compare(undocked.width, 640);
+            undocked.close();
+            tryVerify(() => !undocked.visible && !pane.active);
+            inMain();
+            keyClick(Qt.Key_F3);
+            tryVerify(() => pane.searchFocused);
+            test.parent = undocked.contentItem;
+            settled();
+            mouseClick(part("searchDock"));
+            test.parent = app.contentItem;
+            tryVerify(() => !undocked.visible && pane.expanded && !remoteList.visible);
+            compare(pane.Window.window, app);
+            tryVerify(() => pane.searchFocused);
+            keyClick(Qt.Key_Escape);
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && !browser.busy, 20000);
+
+            // Results stay readable without the connection, but another site's cannot be used.
+            keyClick(Qt.Key_F3);
+            compare(part("searchName").text, "");
+            settled();
+            find("report");
+            verify(pane.sameSite);
+            browser.disconnect();
+            verify(!pane.sameSite && !pane.canSearch && search.count === 6);
             browser.reconnect();
             tryVerify(() => browser.connected && !browser.busy, 20000);
-            verify(window.sameSite);
+            verify(pane.sameSite);
+            app.requestActivate();
+            if (!pane.expanded) mouseClick(back);
+            keyClick(Qt.Key_Escape);
+            verify(!pane.active && remoteList.visible);
             app.local.navigate(root.scratch + "/local");
             tryVerify(() => !app.local.busy);
         }

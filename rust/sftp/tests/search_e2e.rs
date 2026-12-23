@@ -55,7 +55,6 @@ fn request(folder: &Path, use_find: bool) -> SearchRequest {
         folder: RemotePath::from(folder.to_str().unwrap()),
         wanted: Box::new(|name| name.to_lowercase().contains("größe")),
         pattern: "*gr*e*".into(),
-        case_sensitive: false,
         files: true,
         folders: true,
         hidden: false,

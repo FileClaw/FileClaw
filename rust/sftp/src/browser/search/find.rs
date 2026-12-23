@@ -271,13 +271,8 @@ fn expression(request: &SearchRequest, skip_system: bool) -> String {
         _ => {}
     }
     let pattern = quote(request.pattern.as_bytes());
-    let test = if request.case_sensitive {
-        "-name"
-    } else {
-        "-iname"
-    };
     expression.push_str(&format!(
-        "{test} {} -print0",
+        "-iname {} -print0",
         String::from_utf8_lossy(&pattern)
     ));
     expression
@@ -363,7 +358,6 @@ mod tests {
             folder: RemotePath::from("/"),
             wanted: Box::new(|_| true),
             pattern: pattern.into(),
-            case_sensitive: false,
             files: true,
             folders: true,
             hidden: false,
@@ -451,8 +445,7 @@ mod tests {
         assert_eq!(found.len(), 6, "{found:?}");
         (request.files, request.folders) = (false, true);
         assert_eq!(run(folder, &request, false)[1], ["./reports"]);
-        request.case_sensitive = true;
-        request.pattern = "Report*".into();
+        request.pattern = "Report 1*".into();
         assert!(run(folder, &request, false)[1].is_empty());
         (request.files, request.folders) = (true, false);
         assert_eq!(run(folder, &request, false)[1].len(), 4);

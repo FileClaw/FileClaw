@@ -43,8 +43,11 @@ ColumnLayout {
     readonly property bool filtered: listModel.filtering
     readonly property bool searchFocused: quickSearch.fieldFocused
     readonly property alias quickSearch: quickSearch
-    function openSearch() {
+    // Expands Quick Search to the folders below; null where there is no such search.
+    property alias fullSearch: quickSearch.fullSearch
+    function openSearch(text) {
         quickSearch.visible = true;
+        if (text) quickSearch.text = text;
         quickSearch.activate();
     }
     function closeSearch() {
@@ -260,7 +263,6 @@ ColumnLayout {
         ownerNames: fileList.ownerNames
         onCountsReady: ++fileList.countVersion
         filterText: fileList.filterText
-        filterCaseSensitive: quickSearch.caseSensitive
         parentRow: fileList.available && !fileList.atRoot
         typeLabels: fileList.desktopTypes ? fileList.typeLabels : []
         onTypesNeeded: setTypes(typeInputs().map(row => fileList.typeName(row)))
