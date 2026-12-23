@@ -1,3 +1,5 @@
+mod winscp;
+
 use super::*;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::io::Read;
@@ -17,13 +19,16 @@ struct Candidate {
     connection: Connection,
 }
 
-pub fn read_xml(path: &Path) -> Result<String> {
+pub fn read_export(path: &Path) -> Result<String> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32)
         .open(path)
-        .context("Open a regular XML site export")?;
-    ensure!(file.metadata()?.is_file(), "Choose a regular XML file");
+        .context("Open a regular site export")?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Choose a regular XML or INI file"
+    );
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "Export exceeds 4 MiB");
@@ -75,40 +80,15 @@ fn connection(node: Node, notes: &mut Vec<&'static str>) -> Result<Connection> {
         field(node, "Port"),
     )
     .map_err(|_| anyhow::anyhow!("Missing or invalid host, user or port"))?;
-    let mut local = field(node, "LocalDir").to_string();
-    if !local.is_empty()
-        && (!Path::new(&local).is_absolute() || local.chars().any(char::is_control))
-    {
-        notes.push("Unsupported local path omitted");
-        local.clear();
-    }
     let remote = unix_path(field(node, "RemoteDir")).unwrap_or_else(|| {
         notes.push("Unsupported RemoteDir encoding omitted");
         String::new()
     });
-    let key = match (field(node, "Logontype"), field(node, "Keyfile")) {
-        ("5", path)
-            if path.starts_with('/')
-                && !path.chars().any(char::is_control)
-                && !path.to_ascii_lowercase().ends_with(".ppk") =>
-        {
-            notes.push("Key checked at connection only");
-            Some(PathBuf::from(path))
-        }
-        ("5", _) => {
-            notes.push("Missing or unsupported key reference omitted. Choose an OpenSSH key before connecting");
-            None
-        }
-        _ => None,
-    };
     if node
         .children()
         .any(|n| n.has_tag_name("Pass") || n.has_tag_name("Account"))
     {
         notes.push("Stored credentials discarded");
-    }
-    if key.is_none() {
-        notes.push("Ask for password");
     }
     if node.children().filter(Node::is_element).any(|n| {
         !matches!(
@@ -128,6 +108,45 @@ fn connection(node: Node, notes: &mut Vec<&'static str>) -> Result<Connection> {
     }) {
         notes.push("Additional site settings omitted (unsupported)");
     }
+    let key = (field(node, "Logontype") == "5").then(|| field(node, "Keyfile"));
+    imported_connection(endpoint, field(node, "LocalDir"), remote, key, notes)
+}
+
+fn imported_connection(
+    endpoint: Endpoint,
+    local: &str,
+    remote: String,
+    key: Option<&str>,
+    notes: &mut Vec<&'static str>,
+) -> Result<Connection> {
+    let mut local = local.to_owned();
+    if !local.is_empty()
+        && (!local.starts_with('/')
+            || local.starts_with("//")
+            || local.chars().any(char::is_control))
+    {
+        notes.push("Unsupported local path omitted. Choose a local folder on this computer");
+        local.clear();
+    }
+    let key = match key {
+        Some(path)
+            if path.starts_with('/')
+                && !path.starts_with("//")
+                && !path.chars().any(char::is_control)
+                && !path.to_ascii_lowercase().ends_with(".ppk") =>
+        {
+            notes.push("Key checked at connection only");
+            Some(PathBuf::from(path))
+        }
+        Some(_) => {
+            notes.push("Missing or unsupported key reference omitted. Choose an OpenSSH key before connecting");
+            None
+        }
+        None => None,
+    };
+    if key.is_none() {
+        notes.push("Ask for password");
+    }
     let site = Connection {
         endpoint,
         key,
@@ -142,7 +161,29 @@ fn connection(node: Node, notes: &mut Vec<&'static str>) -> Result<Connection> {
     Ok(site)
 }
 
-pub fn parse(xml: &str, book: &Book) -> Result<Preview> {
+pub fn parse(text: &str, book: &Book) -> Result<Preview> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut import = Import {
+        book,
+        seen: HashSet::new(),
+        preview: Preview {
+            sites: vec![],
+            lines: vec![],
+        },
+    };
+    if text.trim_start().starts_with('<') {
+        filezilla(text, &mut import)?;
+    } else {
+        winscp::parse(text, &mut import)?;
+    }
+    ensure!(
+        !import.preview.lines.is_empty(),
+        "No sites found. Choose a FileZilla XML or WinSCP INI export"
+    );
+    Ok(import.preview)
+}
+
+fn filezilla(xml: &str, import: &mut Import) -> Result<()> {
     let doc = Document::parse_with_options(
         xml,
         ParsingOptions {
@@ -175,14 +216,9 @@ pub fn parse(xml: &str, book: &Book) -> Result<Preview> {
             <= MAX_ENTRIES,
         "Export exceeds 2,000 folders"
     );
-    let mut preview = Preview {
-        sites: vec![],
-        lines: vec![],
-    };
-    let mut seen = HashSet::new();
     for node in servers.descendants().filter(|n| n.has_tag_name("Server")) {
         ensure!(
-            preview.lines.len() < MAX_ENTRIES,
+            import.preview.lines.len() < MAX_ENTRIES,
             "Export exceeds 2,000 sites"
         );
         let mut folders = Vec::new();
@@ -197,11 +233,29 @@ pub fn parse(xml: &str, book: &Book) -> Result<Preview> {
         }
         folders.reverse();
         let name = field(node, "Name").trim();
+        import.add(folders, name, |notes| connection(node, notes));
+    }
+    Ok(())
+}
+
+struct Import<'a> {
+    book: &'a Book,
+    seen: HashSet<(Vec<String>, String)>,
+    preview: Preview,
+}
+
+impl Import<'_> {
+    fn add(
+        &mut self,
+        folders: Vec<String>,
+        name: &str,
+        build: impl FnOnce(&mut Vec<&'static str>) -> Result<Connection>,
+    ) {
         if !valid_name(name) {
-            preview
+            self.preview
                 .lines
                 .push("Skipped site with missing or invalid name".into());
-            continue;
+            return;
         }
         let label = folders
             .iter()
@@ -210,20 +264,22 @@ pub fn parse(xml: &str, book: &Book) -> Result<Preview> {
             .collect::<Vec<_>>()
             .join(" › ");
         let mut notes = Vec::new();
-        match connection(node, &mut notes) {
+        match build(&mut notes) {
             Ok(connection) => {
                 let mut parent = Some(None);
                 for folder in &folders {
                     parent = parent.and_then(|id| {
-                        book.entries
+                        self.book
+                            .entries
                             .iter()
                             .find(|e| e.parent == id && e.name == *folder && e.connection.is_none())
                             .map(|e| Some(e.id))
                     });
                 }
-                if !seen.insert((folders.clone(), name.to_owned()))
+                if !self.seen.insert((folders.clone(), name.to_owned()))
                     || parent.is_some_and(|id| {
-                        book.entries
+                        self.book
+                            .entries
                             .iter()
                             .any(|e| e.parent == id && e.name == name)
                     })
@@ -238,25 +294,33 @@ pub fn parse(xml: &str, book: &Book) -> Result<Preview> {
                 for (title, value) in [
                     ("Local", connection.local.as_str()),
                     ("Remote", &connection.remote),
-                    ("Key", field(node, "Keyfile")),
+                    (
+                        "Key",
+                        connection
+                            .key
+                            .as_deref()
+                            .and_then(Path::to_str)
+                            .unwrap_or(""),
+                    ),
                 ] {
-                    if !value.is_empty() && (title != "Key" || connection.key.is_some()) {
+                    if !value.is_empty() {
                         line.push_str(&format!("\n{title} · {value}"));
                     }
                 }
                 line.push_str(&format!("\n{}", notes.join(" · ")));
-                preview.lines.push(line);
-                preview.sites.push(Candidate {
+                self.preview.lines.push(line);
+                self.preview.sites.push(Candidate {
                     folders,
                     name: name.into(),
                     connection,
                 });
             }
-            Err(error) => preview.lines.push(format!("{label} — Skipped · {error}")),
+            Err(error) => self
+                .preview
+                .lines
+                .push(format!("{label} — Skipped · {error}")),
         }
     }
-    ensure!(!preview.lines.is_empty(), "No sites found in this export");
-    Ok(preview)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -414,7 +478,7 @@ mod tests {
         }
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(MAX_BYTES + 1).unwrap();
-        assert!(read_xml(file.path()).is_err());
+        assert!(read_export(file.path()).is_err());
         for path in ["1 0 3 ab", "1 0 2 ..", "1 0 1 /", "2 0", "1 0 2 🚀"] {
             assert!(unix_path(path).is_none());
         }

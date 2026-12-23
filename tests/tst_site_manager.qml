@@ -343,6 +343,21 @@ Item {
             return null;
         }
 
+        function test_winScpImport() {
+            const path = files.scratch() + "/WinSCP.ini";
+            verify(files.write(path, "[Sessions\\Work/Build%20server]\r\nHostName=example.test\r\nUserName=alice\r\nPasswordPlain=discard-me\r\n"));
+            const lines = Array.from(browser.preview_import("file://" + path));
+            compare(lines.length, 1, browser.siteError);
+            verify(lines[0].includes("Work › Build server"));
+            verify(!lines[0].includes("discard-me"));
+            compare(rows().length, 0);
+            const id = browser.commit_import(false);
+            verify(id.length, browser.siteError);
+            compare(row(id).parent, named("Work").id);
+            compare(row(id).name, "Build server");
+            verify(!files.read(file).includes("discard-me"));
+        }
+
         function test_orderPersistsAfterReload() {
             const work = folder("Work");
             const z = site("Zed", work), y = site("Yak", work);

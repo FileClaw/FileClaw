@@ -195,7 +195,8 @@ EditorDialog {
     FileDialog {
         id: exportPicker
         title: qsTr("Choose a site export")
-        nameFilters: [qsTr("Site export XML (*.xml *.XML)")]
+        nameFilters: [qsTr("FileZilla and WinSCP sites (*.xml *.XML *.ini *.INI)"),
+                      qsTr("FileZilla XML (*.xml *.XML)"), qsTr("WinSCP INI (*.ini *.INI)")]
         onAccepted: {
             preview.lines = Array.from(manager.bridge.preview_import(selectedFile));
             if (preview.lines.length) preview.open();
@@ -341,7 +342,7 @@ EditorDialog {
                 TreeButton {
                     text: qsTr("Import…")
                     icon.name: "document-import"
-                    Accessible.name: qsTr("Import sites from XML…")
+                    Accessible.name: qsTr("Import sites from FileZilla or WinSCP…")
                     onClicked: exportPicker.open()
                 }
                 TreeButton {

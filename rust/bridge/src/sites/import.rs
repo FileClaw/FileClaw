@@ -1,5 +1,5 @@
 use super::*;
-use fileclaw_core::sites::import::{parse, read_xml};
+use fileclaw_core::sites::import::{parse, read_export};
 impl ffi::ConnectionBrowser {
     pub(crate) fn preview_import(mut self: Pin<&mut Self>, file: &QUrl) -> QStringList {
         self.as_mut().rust_mut().import = None;
@@ -17,9 +17,9 @@ impl ffi::ConnectionBrowser {
                 .context("Site Manager unavailable")?;
             ensure!(
                 source != path && source != path.with_extension("lock"),
-                "Choose a separate XML export"
+                "Choose a separate site export"
             );
-            parse(&read_xml(&source)?, &Book::read(path)?)
+            parse(&read_export(&source)?, &Book::read(path)?)
         })();
         match result {
             Ok(preview) => {

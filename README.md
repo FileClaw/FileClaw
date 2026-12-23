@@ -17,7 +17,7 @@ and integrates with your desktop’s password manager and preferred editor.
 - Native back and forward navigation with mouse thumb buttons 4 and 5, with
   separate folder history for each pane
 - Multiple server connections in tabs
-- Site Manager with folders and import of FileZilla’s exported sites
+- Site Manager with folders and SFTP imports from FileZilla XML and WinSCP INI
 - Password and SSH key authentication, proxy support and SSH jump hosts
 - Drag-and-drop transfers between FileClaw and your file manager
 - A transfer queue with pause, resume, priorities and retries
