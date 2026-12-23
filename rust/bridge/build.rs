@@ -8,10 +8,12 @@ fn main() {
     println!("cargo::rerun-if-changed=src/kde.h");
     println!("cargo::rerun-if-changed=src/kio.h");
     println!("cargo::rerun-if-changed=src/tray.h");
+    println!("cargo::rerun-if-changed=src/log_colors.h");
     let kf6 = kf6::kf6_include_root();
     let builder = CxxQtBuilder::new_qml_module(QmlModule::new("FileClaw.Bridge"))
         .qt_module("Qml")
         .qt_module("Gui")
+        .qt_module("Quick")
         .qt_module("Widgets")
         .file("src/lib.rs")
         .file("src/file_list_model.rs")

@@ -148,6 +148,25 @@ Item {
             verify(localBar.field.activeFocus);
         }
 
+        // Ctrl+F in the message log searches the log, and the file list again after that.
+        function test_2_findInLog() {
+            const log = findChild(app.contentItem, "topLog");
+            verify(log.visible && log.text.length > 0);
+            mouseClick(log, 20, 20);
+            verify(log.activeFocus);
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(log.searchFocused && log.searching);
+            type("listed");
+            tryVerify(() => log.matches.length > 0);
+            tryVerify(() => log.flick.height > 20, 5000, "room is left for the messages");
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(!log.searching);
+            localList.focusList();
+            keyClick(Qt.Key_F, Qt.ControlModifier);
+            verify(localList.searchFocused && !log.searching);
+            keyClick(Qt.Key_Escape);
+        }
+
         function test_3_remotePane() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
             const browser = app.browser;

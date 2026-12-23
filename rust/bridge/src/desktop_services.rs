@@ -19,7 +19,12 @@ mod ffi {
         type QString = cxx_qt_lib::QString;
         include!("cxx-qt-lib/qvariant.h");
         type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qcolor.h");
+        type QColor = cxx_qt_lib::QColor;
 
+        include!("fileclaw_bridge/src/log_colors.h");
+        #[namespace = "fileclaw"]
+        unsafe fn color_log(document: *mut QObject, error: &QColor, warning: &QColor);
     }
 
     extern "RustQt" {
@@ -48,6 +53,15 @@ mod ffi {
         #[qinvokable]
         #[cxx_name = "copyText"]
         fn copy_text(self: &DesktopServices, text: &QString);
+        /// Colors the errors and warnings in a text area that shows a message log.
+        #[qinvokable]
+        #[cxx_name = "colorLog"]
+        unsafe fn color_log_text(
+            self: &DesktopServices,
+            document: *mut QObject,
+            error: &QColor,
+            warning: &QColor,
+        );
     }
 }
 
@@ -162,5 +176,15 @@ impl ffi::DesktopServices {
 
     fn copy_text(&self, text: &QString) {
         qt::copy_text(text);
+    }
+
+    // QML passes the live document of its own text area.
+    unsafe fn color_log_text(
+        &self,
+        document: *mut ffi::QObject,
+        error: &ffi::QColor,
+        warning: &ffi::QColor,
+    ) {
+        unsafe { ffi::color_log(document, error, warning) };
     }
 }

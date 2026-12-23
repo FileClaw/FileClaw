@@ -1053,6 +1053,8 @@ Kirigami.ApplicationWindow {
         checked: desktopSettings.breadcrumbs
         onTriggered: desktopSettings.breadcrumbs = checked
     }
+    // The message log with the focus, if one has it. Ctrl+F searches it then.
+    readonly property Item focusedLog: [topLog, sideLog, queue.log].find(log => log.activeFocus) ?? null
     // Ctrl+F opens that list's Quick Search bar, or moves to it. Pressed in the bar, it closes it.
     Controls.Action {
         id: quickSearchAction
@@ -1061,7 +1063,7 @@ Kirigami.ApplicationWindow {
         shortcut: StandardKey.Find
         enabled: window.actionsReady
         onTriggered: {
-            const list = window.lastFileList;
+            const list = window.focusedLog ?? window.lastFileList;
             if (list.searchFocused) list.closeSearch();
             else list.openSearch();
         }
@@ -1811,7 +1813,8 @@ Kirigami.ApplicationWindow {
                     id: topLog
                     objectName: "topLog"
                     visible: desktopSettings.showLog && desktopSettings.logPosition === 0
-                    Controls.SplitView.minimumHeight: 40
+                    Controls.SplitView.minimumHeight: leastHeight
+                    source: window.currentTab
                     text: browser.messageLog
                 }
 
@@ -2203,6 +2206,7 @@ Kirigami.ApplicationWindow {
                         canPrompt: window.actionsReady
                         showLogTab: desktopSettings.showLog && desktopSettings.logPosition === 2
                         sizeFormat: window.sizeFormat
+                        logSource: window.currentTab
                         logText: browser.messageLog
                     }
                     MessageLog {
@@ -2210,6 +2214,7 @@ Kirigami.ApplicationWindow {
                         objectName: "sideLog"
                         visible: desktopSettings.showLog && desktopSettings.logPosition === 1
                         Controls.SplitView.minimumWidth: 160
+                        source: window.currentTab
                         text: browser.messageLog
                     }
                 }

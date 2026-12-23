@@ -67,6 +67,8 @@ ColumnLayout {
     // The message log, when the window shows it as a tab here.
     property bool showLogTab: false
     property string logText
+    property var logSource
+    readonly property alias log: messageLog
     readonly property bool logShown: showLogTab && tabs.currentIndex === 3
     onShowLogTabChanged: if (!showLogTab && tabs.currentIndex === 3) tabs.currentIndex = 0
     // The rows of each tab. The bridge sends one list per tab, so a progress update converts
@@ -244,7 +246,9 @@ ColumnLayout {
     }
 
     MessageLog {
+        id: messageLog
         visible: queue.logShown
+        source: queue.logSource
         Layout.fillWidth: true
         Layout.fillHeight: true
         text: queue.logText
