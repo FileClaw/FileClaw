@@ -730,7 +730,6 @@ Item {
             verify(has("^Command:  ls \"\\.\"$"), "the listing command");
             verify(has("^Status:   Connected"), "status messages are still there");
             verify(!has("^Debug:"), "no library messages below Debug");
-            verify(!debugTab.diagnosticLog.includes("download.txt"), "debug lines stay out of the redacted diagnostics");
 
             // The Owner/Group column: names from the server's listing line, IDs from the attributes.
             tryVerify(() => root.entryId(debugRemote, "download.txt") !== "", 20000);
@@ -767,7 +766,6 @@ Item {
 
             verify(debugTab.messageLog.includes('Status:   Created folder "made by debug test"'));
             verify(debugTab.messageLog.includes('Status:   Created file "made by debug test.txt"'));
-            verify(!debugTab.diagnosticLog.includes("made by debug test"));
             // Back to None: new commands are not logged, earlier lines stay until cleared.
             debugTab.set_debug_options(0, false);
             const commands = count("Command:");

@@ -48,7 +48,7 @@ Item {
         id: dialog
         rules: ConnectionBrowser {}
         parent: Controls.Overlay.overlay
-        preferences: prefs; transfers: queue; keyBrowser: keys; hostKeys: null; diagnosticsAvailable: false
+        preferences: prefs; transfers: queue; keyBrowser: keys; hostKeys: null
         proxyPassword: "secret"
         fileEditor: QtObject {
             property string textEditor: "Mousepad"

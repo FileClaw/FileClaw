@@ -69,7 +69,6 @@ mod ffi {
         #[qobject]
         #[qml_element]
         #[qproperty(QString, status)]
-        #[qproperty(QString, diagnostic_log, cxx_name = "diagnosticLog")]
         #[qproperty(QString, last_saved_site, cxx_name = "lastSavedSite")]
         #[qproperty(QString, message_log, cxx_name = "messageLog")]
         #[qproperty(QString, remote_path, cxx_name = "remotePath")]
@@ -694,7 +693,6 @@ pub struct ConnectionBrowserRust {
     active_parallel: fileclaw_core::sites::SiteParallel,
     status: QString,
     message_log: QString,
-    diagnostic_log: QString,
     last_saved_site: QString,
     log_timestamps: bool,
     dial_options: DialOptions,
@@ -846,7 +844,6 @@ impl Default for ConnectionBrowserRust {
             active_parallel: Default::default(),
             status: QString::from("Disconnected"),
             message_log: QString::default(),
-            diagnostic_log: QString::default(),
             last_saved_site: QString::default(),
             log_timestamps: false,
             dial_options: DialOptions::default(),
@@ -1550,7 +1547,7 @@ impl ffi::ConnectionBrowser {
         message
     }
 
-    fn publish_log(mut self: Pin<&mut Self>) {
+    fn publish_log(self: Pin<&mut Self>) {
         let state = self.rust();
         let format = |time: &str, message: &str| {
             if state.log_timestamps {
@@ -1560,45 +1557,15 @@ impl ffi::ConnectionBrowser {
             }
         };
         let mut log = Vec::new();
-        let mut diagnostic = Vec::new();
         for (time, label, message) in &state.messages {
             if let Some(label) = label {
-                // Debug lines stay out of the redacted diagnostics.
                 log.push(format(time, &format!("{label:<10}{message}")));
                 continue;
             }
             let (category, text) = messages::split(message);
             let line = format!("{category:<10}{text}");
             log.push(format(time, &line));
-            // Copy only fixed diagnostic messages. Raw logs can contain addresses, paths and filenames.
-            let summary = match message.as_str() {
-                "Connected"
-                | "Disconnected"
-                | "Cancelled"
-                | "Authenticating"
-                | "Waiting for credentials"
-                | "Waiting for host verification"
-                | "Waiting for SSH proxy host verification"
-                | "SSH proxy host key changed · Authentication blocked pending verification"
-                | "Host key changed · Authentication blocked pending verification" => {
-                    message.as_str()
-                }
-                message
-                    if message.starts_with("Connecting to ")
-                        && message.contains(" through the proxy at ") =>
-                {
-                    "Connecting to an SFTP server through a proxy"
-                }
-                message if message.starts_with("Connecting to ") => "Connecting to an SFTP server",
-                message if message.starts_with("Listed ") => "Remote directory listed",
-                message if message.starts_with("Local · Listed ") => "Local directory listed",
-                message if message.starts_with("Warning · ") => "An operation raised a warning",
-                message if message.starts_with("Error · ") => "An operation failed",
-                _ => continue,
-            };
-            diagnostic.push(format(time, summary));
         }
-        self.as_mut().set_message_log(QString::from(log.join("\n")));
-        self.set_diagnostic_log(QString::from(diagnostic.join("\n")));
+        self.set_message_log(QString::from(log.join("\n")));
     }
 }

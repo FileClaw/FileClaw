@@ -19,7 +19,6 @@ EditorDialog {
     property string keyError: ""
     required property var hostKeys
     signal copyFingerprint(string fingerprint)
-    required property bool diagnosticsAvailable
     // Settings → Language: [{ code, name }] for the built-in translations.
     property var languages: [{ code: "en_US", name: "English (en_US)" }]
     // Checks commands for the File editing pages: checkCommand(text), checkAssociations(text)
@@ -31,7 +30,6 @@ EditorDialog {
     readonly property string quotingRules: qsTr("Separate the program and its arguments with spaces. Put double quotes around a program or argument that contains spaces, for example \"/opt/My Editor/editor\" --new-window. Inside quotes, three double quotes (\"\"\") stand for one literal quote. %f stands for the file; without %f, the file is added at the end.")
     // False when the desktop has no system tray to put an icon in.
     property bool trayAvailable: true
-    signal copyDiagnostics()
     // Applying "Do not save passwords" after saving them: the window converts the sites
     // and removes the stored passwords.
     signal forgetPasswords()
@@ -1313,21 +1311,6 @@ EditorDialog {
                         width: parent.width
                         Controls.CheckBox { id: timestamps; text: qsTr("Timestamp connection messages") }
                         Hint { text: qsTr("Each tab retains the last 80 messages, or the last 1000 while debug information or raw listings are shown.") }
-                    }
-                }
-                DialogGroup {
-                    page: "logging"
-                    visible: dialog.page === page
-                    title: qsTr("Diagnostics")
-                    ColumnLayout {
-                        width: parent.width
-                        Hint { text: qsTr("Copy a summary of the current connection log without server addresses, usernames or file paths.") }
-                        Controls.Button {
-                            text: qsTr("Copy redacted diagnostics")
-                            icon.name: "edit-copy"
-                            enabled: dialog.diagnosticsAvailable
-                            onClicked: dialog.copyDiagnostics()
-                        }
                     }
                 }
             }

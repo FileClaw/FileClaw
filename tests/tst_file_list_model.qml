@@ -77,8 +77,6 @@ Item {
             compare(testFiles.read(scratch + "/notes.txt"), "");
             compare(creator.status, 'Created file "notes.txt"');
             verify(logTab.messageLog.includes('Status:   Local · Created file "notes.txt"'));
-            verify(!logTab.diagnosticLog.includes(scratch));
-            verify(!logTab.diagnosticLog.includes("notes.txt"));
             // An existing name is an error and the file keeps its contents.
             creator.create_file(creator.revision, "kept.txt");
             tryVerify(() => !creator.busy && creator.status.startsWith("Error"), 10000, creator.status);

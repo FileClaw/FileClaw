@@ -215,7 +215,6 @@ Kirigami.ApplicationWindow {
             keyBrowser: window.browser
             hostKeys: visible && page === "sftp" ? window.browser.review_host_keys(window.trustDirectory) : null
             onCopyFingerprint: fingerprint => window.desktopServices.copyText(fingerprint)
-            diagnosticsAvailable: browser.diagnosticLog.length > 0
             trayAvailable: window.trayIcon.available
             fileEditor: window.fileEditor
             languages: window.desktopServices.languages()
@@ -223,7 +222,6 @@ Kirigami.ApplicationWindow {
             onForgetPasswords: {
                 if (window.browser.forget_saved_passwords() > 0) window.removeSavedPasswords();
             }
-            onCopyDiagnostics: window.copyDiagnostics()
             onPreferencesCommitted: window.applyConnectionPreferences()
             proxyPassword: proxyCredentials.proxyPassword
             onProxyPasswordEdited: (password, changedProxy) => proxyCredentials.storeProxyPassword(password, changedProxy)
@@ -1344,11 +1342,6 @@ Kirigami.ApplicationWindow {
         Controls.Menu {
             title: qsTr("Help")
             Controls.MenuItem { action: shortcutsAction }
-            Controls.MenuItem {
-                text: qsTr("Copy redacted diagnostics")
-                enabled: browser.diagnosticLog.length > 0
-                onTriggered: window.copyDiagnostics()
-            }
             Controls.MenuSeparator {}
             Controls.MenuItem {
                 text: qsTr("About %1").arg(Qt.application.name)
@@ -1447,10 +1440,6 @@ Kirigami.ApplicationWindow {
         if (queue && queueOwner.clear_queue() < 0) failures.push(qsTr("transfer queue"));
         desktopSettings.sync();
         if (failures.length) logError(qsTr("Could not clear %1.").arg(failures.join(", ")));
-    }
-
-    function copyDiagnostics() {
-        desktopServices.copyText(browser.diagnosticLog);
     }
 
     function removeSavedPasswords() {
