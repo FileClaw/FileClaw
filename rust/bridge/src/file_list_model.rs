@@ -400,6 +400,21 @@ impl FileListModelRust {
     }
 }
 
+/// Selects whole `rows` in `selection` with one change.
+///
+/// # Safety
+///
+/// `selection` is null or a live selection model, as QML passes it.
+pub unsafe fn select_rows(
+    selection: *mut qobject::QItemSelectionModel,
+    rows: &QList<i32>,
+    clear: bool,
+) {
+    if let Some(selection) = unsafe { selection.as_mut() } {
+        qobject::select_rows_in(unsafe { Pin::new_unchecked(selection) }, rows, clear);
+    }
+}
+
 impl qobject::FileListModel {
     fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
         let row = index.row();
@@ -508,10 +523,8 @@ impl qobject::FileListModel {
         rows: &QList<i32>,
         clear: bool,
     ) {
-        // SAFETY: QML passes a live selection model or null.
-        if let Some(selection) = unsafe { selection.as_mut() } {
-            qobject::select_rows_in(unsafe { Pin::new_unchecked(selection) }, rows, clear);
-        }
+        // SAFETY: the caller's.
+        unsafe { select_rows(selection, rows, clear) }
     }
 
     fn summary(&self, rows: &QList<i32>) -> QVariant {

@@ -75,6 +75,8 @@ Kirigami.ApplicationWindow {
         desktopSettings.tabs = !desktopSettings.restoreSite ? "" : browser.save_tabs(sessions.map(tab => ({
             site: tab.profile, local: tab.disk.treePath, active: tab === currentTab, recent: tab.forgetSession ? "" : tab.label
         })));
+        // They are windows of their own, so an open one would keep the app running.
+        for (const tab of sessions) tab.searchWindow?.close();
         desktopSettings.windowWidth = normalWidth;
         desktopSettings.windowHeight = normalHeight;
         desktopSettings.sync();
@@ -156,6 +158,10 @@ Kirigami.ApplicationWindow {
         property bool dragDisabled: false
         property bool compactRows: false
         property bool keepLinkPaths: false
+        // Remote file search: use the server's find command where the account has a shell.
+        property bool searchWithFind: true
+        property string searchColumnLayout: ""
+        property int searchHiddenColumns: 0
         property bool verifyDownloads: false
         property int downloadWorkers: 1
         property int downloadThreshold: 256
@@ -371,7 +377,7 @@ Kirigami.ApplicationWindow {
         target: window.sleepInhibitor
         property: "active"
         value: desktopSettings.preventSleep
-            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt))
+            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.searchWindow?.search.running || (tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt)))
     }
     Binding {
         target: window.sleepInhibitor
@@ -554,6 +560,11 @@ Kirigami.ApplicationWindow {
         }
         property var localSelection: []
         property var remoteSelection: []
+        // Built when this tab first searches.
+        property var searchWindow: null
+        // The search result to select once its folder is listed.
+        property string wantedEntry: ""
+        function forgetWanted() { if (!net.busy) wantedEntry = ""; }
         property string lastLocalPath: ""
         property string lastRemotePath: ""
         // Name of the child of `path` that leads to `previous`, when moving up toward an ancestor.
@@ -582,8 +593,15 @@ Kirigami.ApplicationWindow {
                 session.remoteVisits.visit(remotePath);
                 session.remoteHistory = session.remember(session.remoteHistory, remotePath);
             }
-            onBusyChanged: if (!busy) session.remoteVisits.pending = -1
-            onRemoteListed: queueOwner.end_deleted_edits(session.net)
+            onBusyChanged: if (!busy) {
+                session.remoteVisits.pending = -1;
+                // After remoteListed, or without one if the folder could not be read.
+                Qt.callLater(session.forgetWanted);
+            }
+            onRemoteListed: {
+                queueOwner.end_deleted_edits(session.net);
+                if (session.wantedEntry && window.currentTab === session) remoteFiles.revealFolder(session.wantedEntry);
+            }
             onConnectedChanged: {
                 if (connected) {
                     queueOwner.attach_session(session.net, session.serial);
@@ -748,6 +766,8 @@ Kirigami.ApplicationWindow {
         tab.net.disconnect();
         sessions = sessions.filter(item => item !== tab);
         if (wasCurrent) activate(sessions[Math.min(index, sessions.length - 1)]);
+        tab.searchWindow?.destroy();
+        tab.searchWindow = null;
         if (tab !== firstTab) tab.destroy();
     }
     Shortcut {
@@ -1075,6 +1095,62 @@ Kirigami.ApplicationWindow {
         }
     }
     Controls.Action {
+        id: searchAction
+        text: qsTr("Search remote files…")
+        icon.name: "system-search"
+        shortcut: "F3"
+        enabled: window.actionsReady && browser.connected && browser.remotePath.length > 0
+        onTriggered: {
+            const tab = window.currentTab;
+            if (!tab.searchWindow) tab.searchWindow = searchFactory.createObject(window, { session: tab });
+            tab.searchWindow.open();
+        }
+    }
+    Component {
+        id: searchFactory
+        SearchWindow {
+            id: searchWindow
+            required property var session
+            main: window
+            browser: session.net
+            site: session.label
+            localPath: session.disk.path
+            canDownload: queueOwner.queueReady && !session.disk.busy && session.disk.path.length > 0
+            canShow: window.actionsReady && !session.net.mutating && (session === window.currentTab || window.tabsReady)
+            useFind: desktopSettings.searchWithFind
+            showHidden: desktopSettings.remoteHidden
+            compactRows: desktopSettings.compactRows
+            sizeFormat: window.sizeFormat
+            dateFormat: window.dateFormat
+            iconForFile: name => window.desktopServices.fileIcon(name)
+            onColumnLayoutChanged: desktopSettings.searchColumnLayout = columnLayout
+            onHiddenColumnsChanged: desktopSettings.searchHiddenColumns = hiddenColumns
+            Component.onCompleted: {
+                columnLayout = desktopSettings.searchColumnLayout;
+                hiddenColumns = desktopSettings.searchHiddenColumns;
+            }
+            onShowEntry: (row, name) => {
+                if (session !== window.currentTab) window.activate(session);
+                session.wantedEntry = name;
+                if (!session.net.show_found(search, row)) {
+                    session.wantedEntry = "";
+                    return;
+                }
+                if (name.startsWith(".") && !desktopSettings.remoteHidden)
+                    session.net.log_local_message(qsTr("Hidden remote files are not shown, so \"%1\" is not in the list").arg(name), false);
+                window.raise();
+                window.requestActivate();
+                remoteFiles.focusList();
+            }
+            onDownload: (rows, start) => {
+                queueOwner.queue_found(search, session.net, session.disk, rows, start);
+                const target = start ? qsTr("Download to: %1") : qsTr("Added to the queue. Download to: %1");
+                notice = queueOwner.transferError || target.arg(session.disk.path);
+            }
+            onCopyText: text => window.desktopServices.copyText(text)
+        }
+    }
+    Controls.Action {
         id: localHiddenAction
         text: qsTr("Show hidden local files")
         icon.name: ""
@@ -1142,7 +1218,7 @@ Kirigami.ApplicationWindow {
             Repeater {
                 model: [sitesAction, newTab, closeTab, {text: qsTr("Next tab"), shortcut: "Ctrl+Tab"},
                         {text: qsTr("Switch file panes"), shortcut: "F6"}, editPathAction,
-                        newFolderAction, refreshAction,
+                        newFolderAction, searchAction, refreshAction,
                         reconnectAction, disconnectAction, queueProcessAction, showFailures,
                         addBookmark, manageBookmarks, settingsAction, shortcutsAction]
                 RowLayout {
@@ -1316,6 +1392,8 @@ Kirigami.ApplicationWindow {
         }
         Controls.Menu {
             title: qsTr("Server")
+            Controls.MenuItem { action: searchAction }
+            Controls.MenuSeparator {}
             Controls.MenuItem { action: cancelAction }
             Controls.MenuItem { action: disconnectAction }
             Controls.MenuItem { action: reconnectAction }

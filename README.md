@@ -26,6 +26,8 @@ and integrates with your desktop’s password manager and preferred editor.
   up to 10 in **Settings → Transfers**
 - Optional parallel uploads and downloads of a single large file over multiple SSH connections
 - Remote file editing with a prompt to upload saved changes
+- Remote file search by name across subfolders, using the server's `find` where the
+  account can run commands and SFTP alone elsewhere
 
 ## Screenshots
 

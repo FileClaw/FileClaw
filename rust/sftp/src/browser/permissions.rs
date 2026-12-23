@@ -278,7 +278,7 @@ fn unknown_permissions() -> anyhow::Error {
 }
 
 /// Whether the server answered with an error for this one request.
-fn is_refusal(error: &anyhow::Error) -> bool {
+pub(super) fn is_refusal(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<SftpError>() {
         Some(SftpError::Status(status)) => !matches!(
             status.status_code,

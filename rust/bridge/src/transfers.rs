@@ -380,7 +380,33 @@ impl ffi::ConnectionBrowser {
         let Some(tab) = (unsafe { tab.as_ref() }) else {
             return;
         };
-        match self.prepare_jobs(tab, local, ids, &source.to_string(), target) {
+        let jobs = self.prepare_jobs(tab, local, ids, &source.to_string(), target);
+        self.submit_jobs(jobs, start);
+    }
+
+    pub(super) unsafe fn queue_found(
+        mut self: Pin<&mut Self>,
+        search: *mut ffi::RemoteSearch,
+        tab: *mut Self,
+        local: *mut ffi::LocalBrowser,
+        rows: &QList<i32>,
+        start: bool,
+    ) {
+        if !self.as_mut().accepts_write() {
+            return;
+        }
+        // As in queue_selection, these live on the GUI thread and are only read in this call.
+        let (Some(search), Some(tab), Some(local)) =
+            (unsafe { (search.as_ref(), tab.as_ref(), local.as_ref()) })
+        else {
+            return;
+        };
+        let jobs = self.prepare_found(search, tab, local, rows);
+        self.submit_jobs(jobs, start);
+    }
+
+    fn submit_jobs(mut self: Pin<&mut Self>, jobs: Result<Vec<Job>>, start: bool) {
+        match jobs {
             Ok(jobs) => {
                 self.as_mut().work_submitted();
                 self.as_mut().set_transfer_error(QString::default());
@@ -397,6 +423,48 @@ impl ffi::ConnectionBrowser {
                 "Could not queue transfer · {error:#}"
             ))),
         }
+    }
+
+    /// Downloads of search results into the local folder. They come from many remote folders,
+    /// so those with the same name get numbers: none may take another's place.
+    fn prepare_found(
+        &self,
+        search: &ffi::RemoteSearch,
+        tab: &Self,
+        local: &ffi::LocalBrowser,
+        rows: &QList<i32>,
+    ) -> Result<Vec<Job>> {
+        let session = search.session_of(tab)?;
+        ensure!(!rows.is_empty(), "Select files or folders to transfer");
+        let folder = local.transfer_directory()?;
+        let store = self.rust().transfers.store()?;
+        let (action, options) = (store.conflict_defaults().downloads, store.options());
+        let windows_rules = local_names::uses_windows_rules(folder);
+        let batch = Uuid::new_v4();
+        let mut names = DistinctNames::new(windows_rules);
+        rows.iter()
+            .map(|&row| {
+                let found = search.found(row).context("Select the entries again")?;
+                ensure!(
+                    matches!(found.kind, EntryKind::File | EntryKind::Directory),
+                    "Select regular files or folders to download"
+                );
+                let name =
+                    local_names::local_name(found.name(), windows_rules, options.replacement);
+                ensure!(is_basename(&name), "Invalid remote filename");
+                let paths = names.distinct(TransferPaths::Download {
+                    remote: found.path.clone(),
+                    local: folder.join(std::ffi::OsString::from_vec(name)),
+                })?;
+                Ok(waiting_job(
+                    session.identity(),
+                    paths,
+                    found.size,
+                    found.kind,
+                    ConflictHandling::new(batch, action),
+                ))
+            })
+            .collect()
     }
 
     fn prepare_jobs(
@@ -510,24 +578,13 @@ impl ffi::ConnectionBrowser {
                         kind,
                     )
                 };
-                Ok(Job {
-                    id: Uuid::new_v4(),
-                    site: session.identity().clone(),
+                Ok(waiting_job(
+                    session.identity(),
                     paths,
                     size,
-                    // New transfers queue at normal priority, even when they start the queue.
-                    priority: Priority::Normal,
-                    policy: DestinationPolicy::KeepExisting,
-                    state: State::Waiting,
-                    kind: if kind == EntryKind::Directory {
-                        JobKind::Folder
-                    } else {
-                        JobKind::File
-                    },
-                    conflict: ConflictHandling::new(batch, conflict_action),
-                    retained_partials: Vec::new(),
-                    resume: None,
-                })
+                    kind,
+                    ConflictHandling::new(batch, conflict_action),
+                ))
             })
             .collect()
     }
@@ -1113,6 +1170,105 @@ fn stamp_list(source: FileStamp, target: FileStamp) -> QStringList {
 }
 
 /// The Status column for a waiting transfer of `priority` other than normal.
+fn waiting_job(
+    site: &SiteIdentity,
+    paths: TransferPaths,
+    size: Option<u64>,
+    kind: EntryKind,
+    conflict: ConflictHandling,
+) -> Job {
+    Job {
+        id: Uuid::new_v4(),
+        site: site.clone(),
+        paths,
+        size,
+        // New transfers queue at normal priority, even when they start the queue.
+        priority: Priority::Normal,
+        policy: DestinationPolicy::KeepExisting,
+        state: State::Waiting,
+        kind: if kind == EntryKind::Directory {
+            JobKind::Folder
+        } else {
+            JobKind::File
+        },
+        conflict,
+        retained_partials: Vec::new(),
+        resume: None,
+    }
+}
+
+/// Numbers downloads into one folder that would otherwise share a name, as the Rename
+/// conflict action does: "notes.txt", "notes (1).txt".
+struct DistinctNames {
+    ignore_case: bool,
+    /// The names in use, and the last number given to each.
+    used: HashMap<Vec<u8>, u32>,
+}
+
+impl DistinctNames {
+    fn new(ignore_case: bool) -> Self {
+        Self {
+            ignore_case,
+            used: HashMap::new(),
+        }
+    }
+
+    fn key(&self, paths: &TransferPaths) -> Vec<u8> {
+        let TransferPaths::Download { local, .. } = paths else {
+            return Vec::new();
+        };
+        let name = local.file_name().unwrap_or_default();
+        if self.ignore_case {
+            name.to_string_lossy().to_uppercase().into_bytes()
+        } else {
+            name.as_bytes().to_vec()
+        }
+    }
+
+    fn distinct(&mut self, paths: TransferPaths) -> Result<TransferPaths> {
+        let wanted = self.key(&paths);
+        let mut number = self.used.get(&wanted).copied().unwrap_or(0);
+        let mut chosen = paths.clone();
+        while self.used.contains_key(&self.key(&chosen)) {
+            number += 1;
+            chosen = paths.numbered_destination(number)?;
+        }
+        self.used.insert(wanted, number);
+        self.used.entry(self.key(&chosen)).or_insert(0);
+        Ok(chosen)
+    }
+}
+
+#[test]
+fn downloads_with_the_same_name_get_numbers() {
+    let local = |names: &mut DistinctNames, name: &str| {
+        let paths = TransferPaths::Download {
+            remote: RemotePath::from("/srv/file"),
+            local: PathBuf::from("/tmp").join(name),
+        };
+        match names.distinct(paths).unwrap() {
+            TransferPaths::Download { local, .. } => local.display().to_string(),
+            TransferPaths::Upload { .. } => unreachable!(),
+        }
+    };
+    let mut names = DistinctNames::new(false);
+    let given = ["a.txt", "a.txt", "a (1).txt", "a.txt", "A.txt", "b"];
+    assert_eq!(
+        given.map(|name| local(&mut names, name)),
+        [
+            "/tmp/a.txt",
+            "/tmp/a (1).txt",
+            "/tmp/a (1) (1).txt",
+            "/tmp/a (2).txt",
+            "/tmp/A.txt",
+            "/tmp/b"
+        ]
+    );
+    let mut names = DistinctNames::new(true);
+    assert_eq!(local(&mut names, "a.txt"), "/tmp/a.txt");
+    assert_eq!(local(&mut names, "A.txt"), "/tmp/A (1).txt");
+}
+
 fn queued_at(priority: Priority) -> &'static str {
     match priority {
         Priority::Lowest => "Queued · Lowest priority",

@@ -150,7 +150,7 @@ if grep -q snapshot.ubuntu.com "$LOG"; then exit 42; fi
         self.assertIn("tools/desktop-tests.sh", steps[-1]["run"])
         script = pathlib.Path("tools/integration.sh").read_text()
         for test in ("sftp-check", "resume_e2e", "proxy-check.sh", "tst_sftp_fixture", "tst_main_window",
-                     "signs_via_isolated_ssh_agent", "transfer_options_e2e"):
+                     "signs_via_isolated_ssh_agent", "transfer_options_e2e", "search_e2e", "--with-shell"):
             self.assertIn(test, script)
 
     def test_release_requires_ci_and_smoke_test(self):

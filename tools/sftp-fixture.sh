@@ -9,8 +9,8 @@ fi
 port=${1:-40222}
 mode=${2:-}
 if (( $# > 2 )) || [[ ! $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1024 || 10#$port > 65535 )) ||
-    [[ -n $mode && $mode != --without-extensions && $mode != --without-readback && $mode != --without-copy-data ]]; then
-    printf 'Usage: bash tools/sftp-fixture.sh [port from 1024 to 65535] [--without-extensions|--without-readback|--without-copy-data]\n' >&2
+    [[ -n $mode && $mode != --without-extensions && $mode != --without-readback && $mode != --without-copy-data && $mode != --with-shell ]]; then
+    printf 'Usage: bash tools/sftp-fixture.sh [port from 1024 to 65535] [--without-extensions|--without-readback|--without-copy-data|--with-shell]\n' >&2
     exit 2
 fi
 port=$((10#$port))
@@ -65,9 +65,12 @@ DisableForwarding yes
 MaxSessions ${fixture_sessions}
 PermitTTY no
 PermitUserRC no
-Subsystem sftp internal-sftp
-ForceCommand $sftp_command -d $fixture/remote
 EOF
+if [[ $mode == --with-shell ]]; then
+    printf 'Subsystem sftp internal-sftp -d %s\n' "$fixture/remote"
+else
+    printf 'Subsystem sftp internal-sftp\nForceCommand %s -d %s\n' "$sftp_command" "$fixture/remote"
+fi >> "$fixture/sshd_config"
 
 "$sshd" -t -f "$fixture/sshd_config"
 "$sshd" -D -e -f "$fixture/sshd_config" &

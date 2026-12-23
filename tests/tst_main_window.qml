@@ -11,6 +11,7 @@ Item {
     id: root
 
     TestFiles { id: files }
+    TextEdit { id: clipboard; visible: false }
 
     readonly property string fixture: files.env("SFTP_FIXTURE_DIR")
     readonly property string port: files.env("SFTP_FIXTURE_PORT")
@@ -146,6 +147,8 @@ Item {
             mouseClick(localBar.field, 20, 5);
             keyClick(Qt.Key_L, Qt.ControlModifier);
             verify(localBar.field.activeFocus);
+            keyClick(Qt.Key_F3);
+            verify(!app.currentTab.searchWindow, "nothing to search without a connection");
         }
 
         // Ctrl+F in the message log searches the log, and the file list again after that.
@@ -297,6 +300,149 @@ Item {
             enter("600");
             reports('two.txt": No such file');
             verify(!entry("two.txt"));
+        }
+
+        // Remote search, from the menu to a result's folder and to downloads. It runs over SFTP
+        // alone, or with the server's find if the fixture was started --with-shell.
+        function test_3_remoteSearch() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            const folder = root.scratch + "/remote/search";
+            const local = root.scratch + "/local/found";
+            verify(files.makeDirectory(local));
+            for (const name of ["a/deep", "b", ".hidden", "Report folder"]) verify(files.makeDirectory(folder + "/" + name));
+            for (const name of ["a/deep/report.txt", "b/report.txt", "b/other.txt", ".hidden/report.txt", "REPORT 10.md", "report note.md"])
+                verify(files.write(folder + "/" + name, name));
+            verify(files.symlink("../b", folder + "/a/report link"));
+            browser.navigate(folder);
+            app.local.navigate(local);
+            tryVerify(() => browser.remotePath === folder && !browser.busy && app.local.path === local && !app.local.busy, 20000);
+
+            remoteList.focusList();
+            keyClick(Qt.Key_F3);
+            const window = app.currentTab.searchWindow;
+            verify(window);
+            const search = window.search;
+            const part = name => findChild(window.contentItem, name);
+            const names = () => Array.from({ length: search.count }, (_, row) => search.entry(row).name);
+            const folders = () => Array.from({ length: search.count }, (_, row) => search.entry(row).folder.slice(folder.length));
+            const status = () => part("searchStatus").text;
+            const find = name => {
+                part("searchName").text = name;
+                mouseClick(part("searchStart"));
+                tryVerify(() => !search.running && search.ending, 20000);
+            };
+            tryVerify(() => window.visible && window.active);
+            test.parent = window.contentItem;
+            compare(part("searchFolder").text, folder);
+            verify(part("searchName").activeFocus && !part("searchStart").enabled);
+            type("REPORT");
+            keyClick(Qt.Key_Return);
+            tryVerify(() => !search.running && search.ending === "complete", 20000);
+            compare(names(), ["REPORT 10.md", "Report folder", "report link", "report note.md", "report.txt", "report.txt"]);
+            compare(folders(), ["", "", "/a", "", "/a/deep", "/b"]);
+            compare(status(), "6 entries found in " + folder);
+            compare(browser.messageLog.includes("&& find . "), files.env("SFTP_FIXTURE_SHELL") !== "", "the command is logged");
+            verify(browser.messageLog.includes("Search found 6 entries"));
+
+            // The options, and sorting.
+            search.sortColumn = 2;
+            compare(names()[5], "report.txt");
+            compare(search.entry(5).folder, folder + "/a/deep");
+            search.descending = true;
+            compare(search.entry(0).folder, folder + "/a/deep");
+            search.descending = false;
+            search.sortColumn = 0;
+            mouseClick(part("searchCase"));
+            find("REPORT*");
+            compare(names(), ["REPORT 10.md"]);
+            compare(status(), "1 entry found in " + folder);
+            mouseClick(part("searchCase"));
+            part("searchKinds").currentIndex = 2;
+            find("report");
+            compare(names(), ["Report folder"]);
+            part("searchKinds").currentIndex = 1;
+            mouseClick(part("searchHidden"));
+            find("*.txt");
+            compare(folders(), ["/b", "/.hidden", "/a/deep", "/b"]);
+            mouseClick(part("searchHidden"));
+            find("nothing like this");
+            compare(search.count, 0);
+            part("searchFolder").text = "no such folder";
+            find("report");
+            compare(search.ending, "failed");
+            verify(status().includes("No such file"), status());
+            part("searchFolder").text = "";
+            part("searchKinds").currentIndex = 0;
+            find("report");
+            compare(search.count, 6);
+
+            // Rows are selected with the mouse or the keyboard.
+            const table = part("searchResults");
+            const cell = row => { table.forceLayout(); return table.itemAtCell(Qt.point(0, row)); };
+            const chosen = () => window.selected.map(entry => entry.name).join(", ");
+            tryVerify(() => cell(5));
+            mouseClick(cell(0), 40, 5);
+            compare(chosen(), "REPORT 10.md");
+            keyClick(Qt.Key_Down);
+            compare(chosen(), "Report folder");
+            keyClick(Qt.Key_Down, Qt.ShiftModifier);
+            compare(chosen(), "Report folder, report link");
+            keyClick(Qt.Key_C, Qt.ControlModifier);
+            clipboard.clear();
+            clipboard.paste();
+            compare(clipboard.text, folder + "/Report folder\n" + folder + "/a/report link");
+            keyClick(Qt.Key_End);
+            keyClick(Qt.Key_Home, Qt.ShiftModifier);
+            compare(window.selected.length, 6);
+            const download = findChild(window, "searchDownload");
+            verify(!download.enabled, "links are not downloaded");
+
+            // Files with the same name do not end up in each other's place.
+            mouseClick(cell(4), 40, 5);
+            mouseClick(cell(5), 40, 5, Qt.LeftButton, Qt.ControlModifier);
+            mouseClick(cell(1), 40, 5, Qt.LeftButton, Qt.ControlModifier);
+            verify(download.enabled);
+            mouseClick(download);
+            compare(status(), "Download to: " + local);
+            tryVerify(() => files.entries(local).length === 3, 20000);
+            tryVerify(() => files.read(local + "/report.txt") === "a/deep/report.txt"
+                      && files.read(local + "/report (1).txt") === "b/report.txt", 20000);
+            verify(files.exists(local + "/Report folder"));
+
+            // To a result's folder, where it is selected.
+            for (const [row, place] of [[5, folder + "/b"], [4, folder + "/a/deep"], [5, folder + "/b"], [0, folder]]) {
+                const name = search.entry(row).name;
+                mouseDoubleClickSequence(cell(row), 40, 5);
+                tryVerify(() => browser.remotePath === place && !browser.busy, 20000);
+                tryVerify(() => remoteList.selected.length === 1 && remoteList.selected[0].name === name, 5000, name);
+                compare(app.currentTab.wantedEntry, "");
+            }
+            tryCompare(app, "active", true);
+
+            // The window keeps its results, but another site's cannot be used.
+            test.parent = app.contentItem;
+            remoteList.focusList();
+            keyClick(Qt.Key_F3);
+            tryCompare(window, "active", true);
+            compare(search.count, 6);
+            verify(window.sameSite);
+            test.parent = window.contentItem;
+            keyClick(Qt.Key_Escape);
+            tryCompare(window, "visible", false);
+            window.open();
+            tryCompare(window, "visible", true);
+            browser.disconnect();
+            verify(!window.sameSite && !window.canSearch && search.count === 6);
+            window.close();
+            test.parent = app.contentItem;
+            app.requestActivate();
+            tryCompare(app, "active", true);
+            browser.reconnect();
+            tryVerify(() => browser.connected && !browser.busy, 20000);
+            verify(window.sameSite);
+            app.local.navigate(root.scratch + "/local");
+            tryVerify(() => !app.local.busy);
         }
 
         // Editing a remote file, through every question, up to quitting with unsent changes.

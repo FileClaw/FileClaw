@@ -4,11 +4,14 @@ mod keys;
 pub use keys::{KeyPreferences, inspect_private_key};
 mod permissions;
 pub use permissions::PermissionChange;
+mod search;
+pub use search::{Found, MAX_FOUND, SearchEnd, SearchEvent, SearchOutcome, SearchRequest};
 use std::fs;
 use std::io::{self, Write};
 use std::net::Ipv6Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -779,6 +782,8 @@ pub struct BrowserSession {
     /// each listing entry's `ls -l` line, which has the owner and group names.
     sftp: Arc<RawSftpSession>,
     transfer_channel: Mutex<Option<Arc<SftpSession>>>,
+    /// The server turned out to run no commands, only SFTP.
+    no_shell: AtomicBool,
     identity: SiteIdentity,
     trace: SessionMark,
 }
@@ -1039,6 +1044,7 @@ impl BrowserSession {
                     jump,
                     sftp: Arc::new(sftp),
                     transfer_channel: Mutex::new(None),
+                    no_shell: AtomicBool::new(false),
                     identity: SiteIdentity {
                         endpoint,
                         fingerprint,

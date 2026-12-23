@@ -1,6 +1,6 @@
-//! The Quick Search filter for file lists. Text without wildcards matches any name that
-//! contains it; with `*` (any run of characters) or `?` (one character) the pattern must
-//! match the whole name, so `*.txt` finds names ending in ".txt".
+//! The name filter of Quick Search and remote file search. Text without wildcards matches any
+//! name that contains it; with `*` (any run of characters) or `?` (one character) the pattern
+//! must match the whole name, so `*.txt` finds names ending in ".txt".
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameFilter {
@@ -21,6 +21,35 @@ impl NameFilter {
             pattern,
             case_sensitive,
         })
+    }
+
+    /// A pattern for `find -name`, or `-iname` when case does not matter, for a `find` that
+    /// compares bytes. It lets through every name this filter matches and some it does not, so
+    /// check the names it finds with [`NameFilter::matches`].
+    pub fn find_pattern(&self) -> String {
+        let mut pattern = String::new();
+        let any = |pattern: &mut String| {
+            if !pattern.ends_with('*') {
+                pattern.push('*');
+            }
+        };
+        if !self.glob {
+            any(&mut pattern);
+        }
+        for &c in &self.pattern {
+            match c {
+                '*' => any(&mut pattern),
+                // One character can be several bytes.
+                '?' => pattern.push_str("?*"),
+                '[' | ']' | '\\' => pattern.extend(['\\', c]),
+                c if c.is_ascii() && !c.is_control() => pattern.push(c),
+                _ => any(&mut pattern),
+            }
+        }
+        if !self.glob {
+            any(&mut pattern);
+        }
+        pattern
     }
 
     pub fn matches(&self, name: &str) -> bool {
@@ -118,5 +147,24 @@ mod tests {
         assert!(!matches("a*b*c", true, "acb"));
         assert!(matches("*", true, ""));
         assert!(matches("**x", true, "x"));
+    }
+
+    #[test]
+    fn the_find_pattern_lets_every_match_through() {
+        let find = |pattern: &str| NameFilter::new(pattern, false).unwrap().find_pattern();
+        for (pattern, expected) in [
+            ("report", "*report*"),
+            ("*.TXT", "*.txt"),
+            ("a?c", "a?*c"),
+            ("**", "*"),
+            // Letters beyond ASCII can differ in case and in bytes.
+            ("Größe*", "gr*e*"),
+            ("Ä", "*"),
+            // Brackets and backslashes are ordinary here, but not to find.
+            (r"[1]\", r"*\[1\]\\*"),
+            ("a\nb", "*a*b*"),
+        ] {
+            assert_eq!(find(pattern), expected, "{pattern}");
+        }
     }
 }
