@@ -219,11 +219,7 @@ Kirigami.ApplicationWindow {
             languages: window.desktopServices.languages()
             onForgetOldProxies: proxyCredentials.forgetPrevious()
             onForgetPasswords: {
-                const forgotten = window.browser.forget_saved_passwords();
-                if (forgotten > 0) {
-                    window.removeSavedPasswords();
-                    window.showPassiveNotification(qsTr("Removed saved passwords for %n site(s).", "", forgotten));
-                }
+                if (window.browser.forget_saved_passwords() > 0) window.removeSavedPasswords();
             }
             onCopyDiagnostics: window.copyDiagnostics()
             onPreferencesCommitted: window.applyConnectionPreferences()
@@ -241,7 +237,7 @@ Kirigami.ApplicationWindow {
             window.applyConnectionPreferences();
             window.continueStartup();
         }
-        onNotice: message => window.showPassiveNotification(message)
+        onNotice: message => window.logError(message)
     }
 
     function syncHidden() {
@@ -327,10 +323,7 @@ Kirigami.ApplicationWindow {
                 text: qsTr("Copy message log")
                 icon.name: "edit-copy"
                 enabled: browser.messageLog.length > 0
-                onTriggered: {
-                    desktopServices.copyText(browser.messageLog);
-                    showPassiveNotification(qsTr("Message log copied"));
-                }
+                onTriggered: desktopServices.copyText(browser.messageLog)
             }
             Controls.MenuItem {
                 text: qsTr("Clear message log")
@@ -491,7 +484,7 @@ Kirigami.ApplicationWindow {
         nameFilters: [qsTr("CSV files (*.csv)")]
         onAccepted: {
             const error = queueOwner.export_queue(selectedFile, rows);
-            if (error) window.showPassiveNotification(error);
+            if (error) window.logError(error);
             rows = [];
         }
         onRejected: rows = []
@@ -511,23 +504,17 @@ Kirigami.ApplicationWindow {
         downloadThreshold: desktopSettings.downloadThreshold
         onWorkSubmitted: lifecycle.completion = null
         onQueueFinished: lifecycle.scheduleCompletion(completionActions.queueFinished)
-        onQueueCleared: kept => {
-            if (kept < 0) window.showPassiveNotification(qsTr("Could not clear the transfer queue."));
-            else window.showPassiveNotification(kept ? qsTr("%n running transfer(s) keep going.", "", kept)
-                                                    : qsTr("Transfer queue cleared."));
-        }
         Component.onCompleted: initialize_queue(window.queueDirectory)
-        onTransferErrorChanged: if (transferError.length) window.showPassiveNotification(transferError)
+        onTransferErrorChanged: if (transferError.length) window.logError(transferError)
         onTransfersRunningChanged: if (!transfersRunning && window.exiting) Qt.callLater(window.close)
         onEditReady: path => {
             if (desktopSettings.watchEdits && !window.fileEditor.watch(path)) {
-                window.showPassiveNotification(qsTr("Could not monitor changes. Reopen the remote file to try again."));
+                window.logError(qsTr("Could not monitor changes. Reopen the remote file to try again."));
                 return;
             }
             const error = window.fileEditor.open(path, window.editSettings);
-            if (error) window.showPassiveNotification(error);
+            if (error) window.logError(error);
         }
-        onEditUploaded: name => window.showPassiveNotification(qsTr("Uploaded %1.").arg(name))
         onDiscardEdit: path => window.fileEditor.discard(path)
         onEditPromptReady: Qt.callLater(window.showNextChange)
         onDestinationChanged: (remote, serial, folder) => {
@@ -932,7 +919,6 @@ Kirigami.ApplicationWindow {
     Component {
         id: siteManagerComponent
         SiteManager {
-            onSitesExported: window.showPassiveNotification(qsTr("Saved sites and bookmarks exported."))
             privateKeyFiles: window.privateKeyFiles
             transfers: queueOwner
             currentLocalPath: local.treePath
@@ -1360,18 +1346,23 @@ Kirigami.ApplicationWindow {
     readonly property var editSettings: ({ editorMode: desktopSettings.editorMode, customEditor: desktopSettings.customEditor,
                                            useAssociations: desktopSettings.useAssociations, associations: desktopSettings.associations })
 
+    // Failures go to the message log. Nothing may pop up over the window.
+    function logError(message) {
+        browser.log_local_message("Error · " + message, false);
+    }
+
     function editLocal(paths) {
         for (const path of paths) {
             if (!path) continue;
             const error = fileEditor.open(path, editSettings);
-            if (error) showPassiveNotification(error);
+            if (error) logError(error);
         }
     }
     function editRemote(entryIds) {
         for (const id of entryIds) {
             const directory = fileEditor.newDirectory();
             if (!directory) {
-                showPassiveNotification(qsTr("Could not make a folder for the edited file."));
+                logError(qsTr("Could not make a folder for the edited file."));
                 break;
             }
             const reply = queueOwner.edit_remote_file(browser, id, directory);
@@ -1391,7 +1382,7 @@ Kirigami.ApplicationWindow {
             queueOwner.edited_file_changed(path);
         }
         function onLaunchFailed(path, message) {
-            window.showPassiveNotification(qsTr("Could not open %1: %2").arg(path.split("/").pop()).arg(message));
+            window.logError(qsTr("Could not open %1: %2").arg(path.split("/").pop()).arg(message));
         }
     }
     EditChangedDialog {
@@ -1406,7 +1397,6 @@ Kirigami.ApplicationWindow {
     }
 
     function clearData(quickconnect, reconnect, sites, queue) {
-        const notes = [];
         const failures = [];
         if (quickconnect && !browser.clear_recent_sites()) failures.push(qsTr("Quickconnect history"));
         if (reconnect || sites) {
@@ -1422,23 +1412,15 @@ Kirigami.ApplicationWindow {
         }
         if (sites) {
             if (browser.clear_sites() < 0) failures.push(qsTr("saved sites"));
-            else if (browser.walletCleanup.length) {
-                notes.push(qsTr("Password removal requested."));
-                window.removeSavedPasswords();
-            }
+            else if (browser.walletCleanup.length) window.removeSavedPasswords();
         }
-        if (queue) {
-            const running = queueOwner.clear_queue();
-            if (running < 0) failures.push(qsTr("transfer queue"));
-            else notes.push(qsTr("Clearing the transfer queue…"));
-        }
+        if (queue && queueOwner.clear_queue() < 0) failures.push(qsTr("transfer queue"));
         desktopSettings.sync();
-        showPassiveNotification(clearPrivateData.resultMessage(failures, notes));
+        if (failures.length) logError(qsTr("Could not clear %1.").arg(failures.join(", ")));
     }
 
     function copyDiagnostics() {
         desktopServices.copyText(browser.diagnosticLog);
-        showPassiveNotification(qsTr("Redacted diagnostics copied"));
     }
 
     function removeSavedPasswords() {
@@ -1483,7 +1465,7 @@ Kirigami.ApplicationWindow {
                 window.openSecret(qsTr("The password storage is unavailable or access was declined. Enter the password for this connection."), false);
             }
         }
-        function onNotice(message) { window.showPassiveNotification(message); }
+        function onNotice(message) { window.logError(message); }
         function onCleanupFinished(ids) {
             Qt.callLater(function() { browser.acknowledge_wallet_cleanup(ids); });
         }
@@ -2117,7 +2099,7 @@ Kirigami.ApplicationWindow {
                                     remote: false
                                     canTransfer: window.canTransfer
                                     onOpenEntry: entryId => local.enter_directory(entryId)
-                                    onLinkEditBlocked: window.showPassiveNotification(qsTr("To edit a linked file, open the target file directly."))
+                                    onLinkEditBlocked: window.logError(qsTr("To edit a linked file, open the target file directly."))
                                     onPreviewLink: id => local.resolve_link(id, true)
                                     onOpenLink: (id, fileAction, folderAction) => {
                                         local.fileAction = fileAction;
@@ -2129,7 +2111,7 @@ Kirigami.ApplicationWindow {
                                     onRenameEntry: (entryId, name) => local.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => local.delete_entries(entryIds)
                                     onRefreshRequested: refreshAction.trigger()
-                                    onDropFailed: message => window.showPassiveNotification(message)
+                                    onDropFailed: message => window.logError(message)
                                     dropPath: key => local.drop_path(key)
                                     onDroppedEntries: (ids, source, target) => queueOwner.queue_selection(browser, local, ids, source, true, target)
                                     onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, "local", start, "")
@@ -2283,7 +2265,7 @@ Kirigami.ApplicationWindow {
                                     remote: true
                                     canTransfer: window.canTransfer
                                     onOpenEntry: entryId => browser.enter_directory(entryId)
-                                    onLinkEditBlocked: window.showPassiveNotification(qsTr("To edit a linked file, open the target file directly."))
+                                    onLinkEditBlocked: window.logError(qsTr("To edit a linked file, open the target file directly."))
                                     onPreviewLink: id => browser.resolve_link(id, true)
                                     onOpenLink: (id, fileAction, folderAction) => {
                                         window.currentTab.linkFileAction = fileAction;
@@ -2295,7 +2277,7 @@ Kirigami.ApplicationWindow {
                                     onRenameEntry: (entryId, name) => browser.rename_entry(entryId, name)
                                     onDeleteEntries: entryIds => browser.delete_entries(entryIds)
                                     onRefreshRequested: refreshAction.trigger()
-                                    onDropFailed: message => window.showPassiveNotification(message)
+                                    onDropFailed: message => window.logError(message)
                                     dropPath: key => browser.drop_path(key)
                                     onDroppedEntries: (ids, source, target) => queueOwner.queue_selection(browser, local, ids, source, true, target)
                                     onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, "remote", start, "")

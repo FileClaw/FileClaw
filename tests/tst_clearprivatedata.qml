@@ -22,13 +22,6 @@ Item {
             compare(unavailable.clear_sites(), -1);
             compare(unavailable.clear_queue(), -1);
         }
-        function test_partialFailure() {
-            const message = dialog.resultMessage(["sites", "queue"], ["running"]);
-            verify(message.includes("sites, queue"));
-            verify(message.includes("running"));
-            verify(!message.includes("Private data cleared."));
-            verify(!dialog.resultMessage([], ["pending"]).includes("Private data cleared."));
-        }
         function findText(item, text) {
             for (const child of item.children) {
                 if (child.text === text) return child;

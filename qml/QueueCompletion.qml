@@ -7,11 +7,9 @@ QtObject {
 
     function queueFinished() {
         if (appWindow.exiting || owner.queueSaving || owner.transfersRunning || pane.waiting) return;
-        const message = qsTr("Transfer queue finished");
         switch (pane.completionAction) {
         case 1:
-            appWindow.showPassiveNotification(message);
-            if (!appWindow.active) appWindow.desktopServices.notifyCompletion(message);
+            if (!appWindow.active) appWindow.desktopServices.notifyCompletion(qsTr("Transfer queue finished"));
             break;
         case 2:
             appWindow.alert(0);
@@ -23,7 +21,7 @@ QtObject {
             break;
         case 4:
             if (!appWindow.desktopServices.runQueueCommand(pane.completionCommand))
-                appWindow.showPassiveNotification(qsTr("Could not start the queue completion command."));
+                appWindow.logError(qsTr("Could not start the queue completion command."));
             break;
         case 5:
             appWindow.desktopServices.playCompletionSound();

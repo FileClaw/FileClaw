@@ -728,7 +728,6 @@ impl ffi::ConnectionBrowser {
         let active: HashSet<_> = self.rust().transfers.active.keys().copied().collect();
         self.persist(
             move |store| {
-                let mut kept = 0;
                 store.edit(|jobs| {
                     let ids = jobs
                         .iter()
@@ -736,21 +735,10 @@ impl ffi::ConnectionBrowser {
                         .map(|job| job.id)
                         .collect();
                     remove_inactive(jobs, &ids);
-                    kept = jobs
-                        .iter()
-                        .filter(|job| {
-                            active.contains(&job.id) || matches!(job.state, State::Active(_))
-                        })
-                        .count();
                     Ok(())
-                })?;
-                Ok(kept as i32)
+                })
             },
-            |mut object, result| {
-                let kept = result.as_ref().copied().unwrap_or(-1);
-                object.as_mut().after_job_edit(result.map(|_| ()));
-                object.queue_cleared(kept);
-            },
+            |object, result| object.after_job_edit(result),
         );
         0
     }

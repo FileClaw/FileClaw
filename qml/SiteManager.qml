@@ -10,7 +10,6 @@ import org.kde.kirigami as Kirigami
 EditorDialog {
     id: manager
 
-    signal sitesExported()
     required property var bridge
     required property var transfers
     required property var privateKeyFiles
@@ -290,7 +289,7 @@ EditorDialog {
         fileMode: FileDialog.SaveFile
         defaultSuffix: "json"
         nameFilters: [qsTr("FileClaw sites (*.json)")]
-        onAccepted: if (manager.bridge.export_sites(selectedFile)) manager.sitesExported()
+        onAccepted: manager.bridge.export_sites(selectedFile)
     }
 
     FileDialog {

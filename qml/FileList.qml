@@ -775,10 +775,7 @@ ColumnLayout {
                             : fileList.itemCount(count);
                         dragItem.Drag.active = true;
                     }
-                    onReleased: {
-                        if (dragItem.Drag.active && dragItem.Drag.drop() !== Qt.CopyAction)
-                            fileList.dropFailed(qsTr("Drop on the opposite file list or directory tree to copy."));
-                    }
+                    onReleased: if (dragItem.Drag.active) dragItem.Drag.drop()
                     onCanceled: dragItem.Drag.cancel()
                     onClicked: mouse => {
                         if (mouse.button === Qt.LeftButton) {

@@ -62,8 +62,8 @@ QtObject {
             credentials.loaded();
         }
         function onOldProxiesRemoved(success) {
-            credentials.notice(success ? qsTr("Previous proxy passwords removed.")
-                : qsTr("Could not remove all previous proxy passwords. Unlock the wallet and try again."))
+            if (!success)
+                credentials.notice(qsTr("Could not remove all previous proxy passwords. Unlock the wallet and try again."));
         }
         function onValueRemoved(key, removed) {
             if (!removed && key === credentials.proxySecretKey)

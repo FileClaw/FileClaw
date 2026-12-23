@@ -488,9 +488,6 @@ mod ffi {
         #[qinvokable]
         fn set_auto_remove_successful(self: Pin<&mut ConnectionBrowser>, enabled: bool);
         #[qsignal]
-        #[cxx_name = "queueCleared"]
-        fn queue_cleared(self: Pin<&mut ConnectionBrowser>, kept: i32);
-        #[qsignal]
         #[cxx_name = "workSubmitted"]
         fn work_submitted(self: Pin<&mut ConnectionBrowser>);
         #[qsignal]
