@@ -49,7 +49,7 @@ Kirigami.ApplicationWindow {
     onHeightChanged: if (visibility === Window.Windowed) normalHeight = height
     // Hide and minimize lose the current visibility before a later launch
     // or tray click asks us to restore the window.
-    onVisibilityChanged: {
+    onVisibilityChanged: visibility => {
         if (visibility === Window.Windowed || visibility === Window.Maximized)
             desktopSettings.maximized = visibility === Window.Maximized;
     }
