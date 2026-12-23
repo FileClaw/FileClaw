@@ -68,6 +68,38 @@ impl ffi::LocalBrowser {
             .checked_real_path()
     }
 
+    // Use the snapshot for previews. Only check the directory on disk when queuing.
+    pub(crate) fn drop_directory(&self, target: &QString) -> Result<PathBuf> {
+        let directory = self
+            .rust()
+            .directory
+            .as_ref()
+            .context("Open a local directory")?;
+        match target.to_string().as_str() {
+            "" => Ok(directory.real_path().to_owned()),
+            ".." => Ok(directory
+                .path()
+                .parent()
+                .context("No parent folder")?
+                .to_owned()),
+            path if path.starts_with('/') => Ok(PathBuf::from(path)), // Local directory tree
+            _ => {
+                let entry = self.transfer_entry(target)?;
+                ensure!(
+                    entry.kind == EntryKind::Directory || entry.details.link_to_directory,
+                    "Choose a destination folder"
+                );
+                Ok(directory.real_path().join(&entry.name))
+            }
+        }
+    }
+
+    pub(super) fn drop_path(&self, target: &QString) -> QString {
+        self.drop_directory(target)
+            .map(|p| QString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn transfer_entry(&self, id: &QString) -> Result<&Entry<OsString>> {
         self.rust().entries.entry(id)
     }

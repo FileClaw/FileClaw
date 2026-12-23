@@ -54,7 +54,10 @@ ColumnLayout {
         if (focused) focusList();
     }
 
-    signal droppedFiles(var paths)
+    property var dropPath: null
+    readonly property alias dragIds: dragItem.ids
+    readonly property alias dragDescription: dragItem.description
+    signal droppedEntries(var ids, string source, string target)
     signal dropFailed(string message)
     // Select and scroll to an entry once its listing is sorted and in the table.
     function revealEntry(entryId) {
@@ -346,10 +349,6 @@ ColumnLayout {
         if (table.currentRow < 0 && listModel.count) selectRow(0, Qt.NoModifier);
     }
 
-    function finishCopy() {
-        if (canTransfer && dragItem.ids.length) transferEntries(dragItem.ids, true);
-    }
-
     // Return always enters folders and transfers files; double-click follows the settings.
     function openRow(index, activation, folderAction) {
         const folder = folderAction ?? folderActivation;
@@ -555,9 +554,12 @@ ColumnLayout {
 
     Item {
         id: dragItem
+        // A layout pass must never move the drag hotspot back to the origin.
+        parent: table.parent
         width: 1
         height: 1
         property var ids: []
+        property string description
         Drag.source: fileList
         Drag.supportedActions: Qt.CopyAction
         Drag.proposedAction: Qt.CopyAction
@@ -601,58 +603,19 @@ ColumnLayout {
                 wrapMode: Text.Wrap
                 opacity: 0.6
             }
-            DropArea {
+            TransferDropArea {
                 parent: table
-                enabled: fileList.dragEnabled
-                anchors.fill: parent
-                z: 100
-                function allowed(event) {
-                    return fileList.canTransfer && (event.supportedActions & Qt.CopyAction)
-                        && (event.source ? event.source.remote === !fileList.remote
-                                         : fileList.remote && event.hasUrls);
-                }
-                onEntered: drag => {
-                    if (allowed(drag)) drag.accept(Qt.CopyAction);
-                    else drag.accepted = false;
-                }
-                onDropped: drop => {
-                    if (!allowed(drop)) return;
-                    if (drop.source) {
-                        drop.source.finishCopy();
-                    } else {
-                        // Prefer the source's original URI list. A portal URL may expire before dispatch.
-                        const raw = drop.getDataAsString("text/uri-list");
-                        const urls = raw ? raw.split(/\r?\n/).filter(url => url && !url.startsWith("#"))
-                                         : Array.from(drop.urls, url => url.toString());
-                        const paths = [];
-                        for (const text of urls) {
-                            if (!text.startsWith("file:///") || /[?#]/.test(text)) {
-                                fileList.dropFailed(qsTr("Drop local files or folders only."));
-                                return;
-                            }
-                            try { paths.push(decodeURIComponent(text.slice(7))); }
-                            catch (_) { fileList.dropFailed(qsTr("Unsupported local filename.")); return; }
-                        }
-                        if (!paths.length) {
-                            fileList.dropFailed(qsTr("Could not read the dropped paths."));
-                            return;
-                        }
-                        fileList.droppedFiles(paths);
-                    }
-                    drop.accept(Qt.CopyAction);
-                }
-                Rectangle {
-                    anchors.fill: parent
-                    visible: parent.containsDrag
-                    color: "transparent"
-                    border.width: 3
-                    border.color: Kirigami.Theme.highlightColor
-                    Controls.Label {
-                        anchors.centerIn: parent
-                        padding: Kirigami.Units.smallSpacing
-                        text: fileList.remote ? qsTr("Copy to remote folder") : qsTr("Copy to local folder")
-                        background: Rectangle { color: Kirigami.Theme.backgroundColor }
-                    }
+                receiver: fileList
+                targetAt: (x, y) => {
+                    // A row extends across the pane, even beyond its last column.
+                    const pos = table.cellAtPosition(table.contentX + 1, y + table.contentY, true);
+                    if (pos.y < 0) return { key: "" };
+                    const entry = listModel.entry(pos.y);
+                    const parentRow = pos.y === 0 && listModel.parentRow;
+                    if (!parentRow && !fileList.displaysAsFolder(entry)) return { key: "" };
+                    const item = table.itemAtCell(pos);
+                    if (!item || (!parentRow && !entry?.entryId)) return null;
+                    return { key: parentRow ? ".." : entry.entryId, item };
                 }
             }
             selectionMode: TableView.ExtendedSelection
@@ -791,11 +754,13 @@ ColumnLayout {
                 MouseArea {
                     anchors.fill: parent
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    // Keep the drop hotspot at the pointer even after crossing the drag threshold.
+                    drag.smoothed: false
                     drag.target: fileList.canTransfer && fileList.dragEnabled ? dragItem : null
                     onPressed: mouse => {
                         renameDelay.stop();
                         fileList.commitEdit();
-                        const start = mapToItem(fileList, mouse.x, mouse.y);
+                        const start = mapToItem(dragItem.parent, mouse.x, mouse.y);
                         dragItem.x = start.x;
                         dragItem.y = start.y;
                     }
@@ -804,11 +769,15 @@ ColumnLayout {
                         if (!cell.selected) fileList.selectRow(cell.row, Qt.NoModifier);
                         if (!fileList.canTransferSelection) return;
                         dragItem.ids = fileList.selected.map(row => row.entryId);
+                        const count = dragItem.ids.length;
+                        dragItem.description = fileList.selected.every(row => row.kind === "File")
+                            ? (count === 1 ? qsTr("1 file") : qsTr("%1 files").arg(count))
+                            : fileList.itemCount(count);
                         dragItem.Drag.active = true;
                     }
                     onReleased: {
                         if (dragItem.Drag.active && dragItem.Drag.drop() !== Qt.CopyAction)
-                            fileList.dropFailed(qsTr("Drop on the opposite file list to copy."));
+                            fileList.dropFailed(qsTr("Drop on the opposite file list or directory tree to copy."));
                     }
                     onCanceled: dragItem.Drag.cancel()
                     onClicked: mouse => {

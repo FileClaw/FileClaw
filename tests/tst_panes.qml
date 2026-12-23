@@ -89,6 +89,32 @@ Item {
         processAction: Controls.Action { text: "Process Queue" }
     }
     ZoomShortcuts { views: [files.listZoom, sorter.listZoom, queue.listZoom] }
+    Component {
+        id: treeTargets
+        Item {
+            width: 900; height: 100
+            TreeView {
+                id: localTree
+                width: 420; height: 100
+                model: LocalFilesystem {}
+                columnWidthProvider: column => column === 0 ? width : 0
+                delegate: Controls.TreeViewDelegate {}
+                TransferDropArea { parent: localTree; receiver: sorter }
+            }
+            ListView {
+                id: remoteTree
+                x: 450; width: 420; height: 100
+                model: [{nodeId: "7:1"}]
+                delegate: Item {
+                    required property var modelData
+                    width: 420; height: 30
+                }
+                TransferDropArea { parent: remoteTree; receiver: files }
+            }
+            property alias localView: localTree
+            property alias remoteView: remoteTree
+        }
+    }
     TestCase {
         name: "Panes"
         when: windowShown
@@ -491,6 +517,63 @@ Item {
             sorter.folderSort = 0;
         }
 
+        function test_dragDestinations() {
+            const original = files.rows;
+            files.rows = [{entryId: "movies", name: "Movies", kind: "Folder"},
+                          {entryId: "notes", name: "notes.txt", kind: "File"}];
+            files.canTransfer = true;
+            files.dropPath = key => ({ "": "/data", "..": "/", movies: "/data/Movies", "tree:7:1": "/media" })[key];
+            sorter.dropPath = key => key === "5" ? "/home/Archive" : key;
+            const remote = findChild(files, "columnHeader").view;
+            const local = findChild(sorter, "columnHeader").view;
+            const upload = createTemporaryObject(spy, this, {target: files, signalName: "droppedEntries"});
+            const download = createTemporaryObject(spy, this, {target: sorter, signalName: "droppedEntries"});
+            function dragBetweenRows(source, destination, path, area, description = "1 file") {
+                const from = source.mapToItem(sorter, 15, 8);
+                const to = destination.mapToItem(sorter, 46, 10);
+                mousePress(sorter, from.x, from.y);
+                mouseMove(sorter, from.x, from.y + 25, 20, Qt.LeftButton);
+                mouseMove(sorter, from.x, from.y + 40, 20, Qt.LeftButton);
+                mouseMove(sorter, to.x - 1, to.y, 20, Qt.LeftButton);
+                mouseMove(sorter, to.x, to.y, 20, Qt.LeftButton);
+                tryCompare(area, "showing", true);
+                compare(area.path, path);
+                compare(area.description, description);
+                const hotspot = area.mapToItem(sorter, area.drag.x, area.drag.y);
+                verify(Math.abs(hotspot.x - to.x) <= 1 && Math.abs(hotspot.y - to.y) <= 1);
+                compare(!!area.rowItem, path !== "/data");
+                mouseRelease(sorter, to.x, to.y);
+                tryCompare(area, "showing", false);
+            }
+            tryVerify(() => !!remote.itemAtCell(Qt.point(0, 2)) && !!local.itemAtCell(Qt.point(0, 2)));
+            waitForRendering(remote);
+            const area = findChild(files, "transferDropArea");
+            for (const [row, key, path] of [[1, "movies", "/data/Movies"], [0, "..", "/"], [2, "", "/data"]]) {
+                upload.clear();
+                dragBetweenRows(local.itemAtCell(Qt.point(0, 2)), remote.itemAtCell(Qt.point(0, row)), path, area);
+                compare(upload.count, 1);
+                compare(upload.signalArguments[0][1], "local");
+                compare(upload.signalArguments[0][2], key);
+            }
+            dragBetweenRows(remote.itemAtCell(Qt.point(0, 2)), local.itemAtCell(Qt.point(0, 0)),
+                "/home/Archive", findChild(sorter, "transferDropArea"));
+            compare(Array.from(download.signalArguments[0]), [["notes"], "remote", "5"]);
+            const trees = createTemporaryObject(treeTargets, sorter.parent, {y: 300, z: 20});
+            trees.localView.model.navigate("/");
+            tryVerify(() => !!trees.localView.itemAtCell(Qt.point(0, 0)));
+            sorter.selectRow(2, Qt.NoModifier);
+            sorter.selectRow(3, Qt.ControlModifier);
+            dragBetweenRows(local.itemAtCell(Qt.point(0, 2)), trees.remoteView.itemAtIndex(0),
+                "/media", findChild(trees.remoteView, "transferDropArea"), "2 files");
+            compare(upload.signalArguments[1][0].length, 2);
+            compare(upload.signalArguments[1][2], "tree:7:1");
+            dragBetweenRows(remote.itemAtCell(Qt.point(0, 2)), trees.localView.itemAtCell(Qt.point(0, 0)),
+                "/", findChild(trees.localView, "transferDropArea"));
+            compare(download.signalArguments[1][2], "/");
+            files.canTransfer = false;
+            files.rows = original;
+            files.dropPath = sorter.dropPath = null;
+        }
         function test_dragColumns() {
             for (const pane of [files, queue]) {
                 const header = findChild(pane, "columnHeader");

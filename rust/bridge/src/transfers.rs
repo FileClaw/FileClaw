@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QList, QMap, QMapPair_QString_QVariant, QString, QStringList, QVariant};
-use fileclaw_sftp::browser::{BrowserSession, SiteIdentity};
+use fileclaw_sftp::browser::{BrowserSession, RemotePath, SiteIdentity};
 use fileclaw_sftp::files::{EntryKind, is_basename};
 use fileclaw_sftp::transfer::{
     DestinationPolicy, FileStamp, TransferControl, TransferIssue, TransferPaths, TransferRequest,
@@ -320,14 +320,55 @@ impl ffi::ConnectionBrowser {
         self.dispatch_transfer();
     }
 
+    // Resolve the same revision-scoped ID for the preview and the actual drop.
+    // Never reconstruct a remote path from its possibly lossy display string.
+    fn drop_directory(&self, target: &QString) -> Result<RemotePath> {
+        let state = self.rust();
+        let current = &state.current_path;
+        match target.to_string().as_str() {
+            "" => Ok(current.clone()),
+            ".." => {
+                let path = current.as_bytes();
+                let end = path
+                    .iter()
+                    .rposition(|b| *b == b'/')
+                    .context("No parent folder")?;
+                ensure!(path.len() > 1, "No parent folder");
+                Ok(RemotePath::from(&path[..end.max(1)]))
+            }
+            key if key.starts_with("tree:") => state
+                .tree
+                .path_for(&QString::from(&key[5..]))
+                .context("The destination folder is no longer available"),
+            _ => {
+                let entry = state.entries.entry(target)?;
+                ensure!(
+                    entry.kind == EntryKind::Directory || entry.details.link_to_directory,
+                    "Choose a destination folder"
+                );
+                ensure!(
+                    is_basename(entry.name.as_bytes()),
+                    "Invalid remote folder name"
+                );
+                Ok(current.join(&entry.name))
+            }
+        }
+    }
+
+    pub(super) fn drop_path(&self, target: &QString) -> QString {
+        self.drop_directory(target)
+            .map(|p| QString::from(p.to_string_lossy().as_ref()))
+            .unwrap_or_default()
+    }
+
     pub(super) unsafe fn queue_selection(
         mut self: Pin<&mut Self>,
         tab: *mut Self,
         local: *mut ffi::LocalBrowser,
         ids: &QStringList,
-        external: bool,
-        upload: bool,
+        source: &QString,
         start: bool,
+        target: &QString,
     ) {
         if !self.as_mut().accepts_write() {
             return;
@@ -339,7 +380,7 @@ impl ffi::ConnectionBrowser {
         let Some(tab) = (unsafe { tab.as_ref() }) else {
             return;
         };
-        match self.prepare_jobs(tab, local, ids, external, upload) {
+        match self.prepare_jobs(tab, local, ids, &source.to_string(), target) {
             Ok(jobs) => {
                 self.as_mut().work_submitted();
                 self.as_mut().set_transfer_error(QString::default());
@@ -363,9 +404,15 @@ impl ffi::ConnectionBrowser {
         tab: &Self,
         local: &ffi::LocalBrowser,
         ids: &QStringList,
-        external: bool,
-        upload: bool,
+        source: &str,
+        target: &QString,
     ) -> Result<Vec<Job>> {
+        ensure!(
+            matches!(source, "external" | "local" | "remote"),
+            "Unknown transfer source"
+        );
+        let external = source == "external";
+        let upload = source != "remote";
         ensure!(
             !*tab.busy(),
             "Wait for the remote directory to finish loading"
@@ -375,7 +422,18 @@ impl ffi::ConnectionBrowser {
         let session = state.session.as_ref().context("Connect to an SFTP site")?;
         ensure!(!tab.remote_path().is_empty(), "Open a remote directory");
         let local_dir = local.transfer_directory()?;
-        let remote_dir = &state.current_path;
+        let destination;
+        let local_dir = if upload || target.is_empty() {
+            local_dir
+        } else {
+            destination = local.drop_directory(target)?;
+            destination.as_path()
+        };
+        let remote_dir = if upload {
+            tab.drop_directory(target)?
+        } else {
+            state.current_path.clone()
+        };
         let batch = Uuid::new_v4();
         let defaults = self.rust().transfers.store()?.conflict_defaults();
         let options = self.rust().transfers.store()?.options();
@@ -390,7 +448,6 @@ impl ffi::ConnectionBrowser {
         ids.iter()
             .map(|id| {
                 let (paths, size, kind) = if external {
-                    ensure!(upload, "Only local uploads are supported");
                     let path = PathBuf::from(id.to_string());
                     let name = path.file_name().context("Choose a local file or folder")?;
                     ensure!(

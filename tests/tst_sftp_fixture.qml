@@ -204,7 +204,7 @@ Item {
             verify(files.makeFile(scratch + "/" + paused, 512 * 1024));
             editQueue.apply_transfer_settings(1, 1, 1, "ask", "ask");
             verify(editQueue.apply_transfer_options(true, 64, 1, 0, "_", false));
-            editQueue.queue_selection(editTab, disk, [scratch + "/" + paused], true, true, true);
+            editQueue.queue_selection(editTab, disk, [scratch + "/" + paused], "external", true, "");
             tryVerify(() => editQueue.transfersRunning && !editQueue.queueSaving
                       && Number(editQueue.progressRows[editQueue.transferRows[0]?.id]?.bytes) > 0, 10000);
             editQueue.process_queue(false);
@@ -365,6 +365,66 @@ Item {
         }
     }
 
+    TestCase {
+        name: "DropDestinations"
+        ConnectionBrowser { id: dropQueue }
+        ConnectionBrowser {
+            id: dropTab
+            onHostPromptChanged: if (hostPrompt) accept_host(true, false)
+        }
+        LocalBrowser { id: dropDisk }
+        FileListModel { id: remoteRows; listing: dropTab.listing }
+        FileListModel { id: localRows; listing: dropDisk.listing }
+
+        function test_dropWithoutNavigating() {
+            if (!root.ready) skip(root.skipReason);
+            const scratch = files.scratch();
+            const local = scratch + "/source";
+            const remote = root.fixture + "/remote/" + root.randomName("drop-") + "/source";
+            for (const dir of [remote, local]) {
+                verify(files.makeDirectory(dir + "/New folder"));
+                verify(files.write(dir + "/sample.txt", dir));
+            }
+            dropQueue.initialize_queue(scratch + "/queue");
+            root.connect(dropTab, scratch);
+            tryVerify(() => dropQueue.queueReady && !dropTab.busy && dropTab.connected, 20000);
+            dropQueue.attach_session(dropTab, 1);
+            dropDisk.navigate(local);
+            dropTab.navigate(remote);
+            tryVerify(() => root.entryId(localRows, "sample.txt") && root.entryId(remoteRows, "sample.txt") !== "", 20000);
+            const upload = root.entryId(localRows, "sample.txt");
+            const download = root.entryId(remoteRows, "sample.txt");
+            const folder = root.entryId(remoteRows, "New folder");
+            const tree = "tree:" + dropTab.treeRows.find(row => row.name === "New folder").nodeId;
+            const localFolder = root.entryId(localRows, "New folder");
+            compare(dropTab.drop_path(tree), remote + "/New folder");
+            compare(dropDisk.drop_path(localFolder), local + "/New folder");
+            compare(dropTab.drop_path(download), "");
+            compare(dropDisk.drop_path(upload), "");
+            compare(dropTab.drop_path(".."), remote.slice(0, remote.lastIndexOf("/")));
+            compare(dropDisk.drop_path(".."), scratch);
+            function transfer(id, source, target, destination, contents) {
+                dropQueue.queue_selection(dropTab, dropDisk, [id], source, true, target);
+                tryVerify(() => !dropQueue.queueSaving && !dropQueue.transfersRunning &&
+                    files.exists(destination), 20000, "transfer to " + destination);
+                compare(files.read(destination), contents);
+                compare(dropTab.remotePath, remote);
+                compare(dropDisk.path, local);
+                verify(files.remove(destination));
+            }
+            for (const key of [folder, tree, ".."])
+                transfer(upload, "local", key, dropTab.drop_path(key) + "/sample.txt", local);
+            for (const key of [localFolder, local + "/New folder", ".."])
+                transfer(download, "remote", key, dropDisk.drop_path(key) + "/sample.txt", remote);
+            transfer(local + "/sample.txt", "external", tree, remote + "/New folder/sample.txt", local);
+            dropTab.navigate(remote + "/New folder");
+            tryVerify(() => dropTab.remotePath === remote + "/New folder", 20000);
+            compare(dropTab.drop_path(tree), "");
+            compare(dropTab.drop_path(folder), "");
+            dropTab.disconnect();
+        }
+    }
+
     // Queue actions: priorities, conflict actions, requeueing, automatic
     // removal and stopping, against an isolated remote folder.
     TestCase {
@@ -408,7 +468,7 @@ Item {
             queueLocal.navigate(scratch);
             tryVerify(() => !queueLocal.busy, 20000, "local directory ready");
 
-            queue.queue_selection(queueTab, queueLocal, [one, two], true, true, false);
+            queue.queue_selection(queueTab, queueLocal, [one, two], "external", false, "");
             verify(queue.queueSaving);
             tryVerify(() => !queue.queueSaving && ids("queued").length === 2, 20000, "queued two files");
             compare(queueView.waiting, 2);
@@ -450,9 +510,9 @@ Item {
             verify(queue.apply_transfer_options(true, 1, 1, 0, "_", false));
             tryVerify(() => !queue.queueSaving && queue.speedLimits);
             verify(files.copy(one, three));
-            queue.queue_selection(queueTab, queueLocal, [three], true, true, true);
+            queue.queue_selection(queueTab, queueLocal, [three], "external", true, "");
             tryVerify(() => queue.transfersRunning, 20000, "started a throttled upload");
-            queue.queue_selection(queueTab, queueLocal, [one, two], true, true, false);
+            queue.queue_selection(queueTab, queueLocal, [one, two], "external", false, "");
             queue.stop_and_remove_all();
             tryVerify(() => !queue.transfersRunning && queue.transferRows.length === 0, 20000,
                       "stopped and removed active and waiting jobs");
@@ -463,7 +523,7 @@ Item {
             const four = scratch + "/four";
             verify(files.copy(one, four));
             queue.process_queue(true);
-            queue.queue_selection(queueTab, queueLocal, [four], true, true, true);
+            queue.queue_selection(queueTab, queueLocal, [four], "external", true, "");
             tryVerify(() => queue.transfersRunning, 20000, "started another throttled upload");
             tryVerify(() => Number(queueView.current(queue.transferRows[0])?.elapsed) >= 2, 20000, "elapsed time ticks");
             tryVerify(() => Number(queueView.current(queue.transferRows[0])?.bytes) > 0, 20000, "bytes reported");
@@ -494,7 +554,7 @@ Item {
             tryVerify(() => !queue.queueSaving && queue.speedLimits);
             verify(queue.apply_transfer_options(false, 1, 1, 0, "_", false));
             tryVerify(() => !queue.queueSaving && !queue.speedLimits);
-            queue.queue_selection(queueTab, queueLocal, [one], true, true, true);
+            queue.queue_selection(queueTab, queueLocal, [one], "external", true, "");
             tryVerify(() => queue.transferRows[0]?.canResolve, 20000, "a destination conflict");
             const conflicted = queue.transferRows[0];
             tryCompare(conflicts, "count", 1);

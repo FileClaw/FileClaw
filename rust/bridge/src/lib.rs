@@ -420,14 +420,16 @@ mod ffi {
         #[qinvokable]
         fn detach_session(self: Pin<&mut ConnectionBrowser>, id: i32);
         #[qinvokable]
+        fn drop_path(self: &ConnectionBrowser, target: &QString) -> QString;
+        #[qinvokable]
         unsafe fn queue_selection(
             self: Pin<&mut ConnectionBrowser>,
             tab: *mut ConnectionBrowser,
             local: *mut LocalBrowser,
             ids: &QStringList,
-            external: bool,
-            upload: bool,
+            source: &QString,
             start: bool,
+            target: &QString,
         );
         #[qinvokable]
         fn stop_transfers(self: Pin<&mut ConnectionBrowser>);
@@ -551,6 +553,8 @@ mod ffi {
         fn rename_entry(self: Pin<&mut LocalBrowser>, entry_id: &QString, name: &QString);
         #[qinvokable]
         fn delete_entries(self: Pin<&mut LocalBrowser>, entry_ids: &QStringList);
+        #[qinvokable]
+        fn drop_path(self: &LocalBrowser, target: &QString) -> QString;
         /// The full path of a regular file in the listing, for View/Edit; empty otherwise.
         #[qinvokable]
         fn file_path(self: &LocalBrowser, entry_id: &QString) -> QString;

@@ -2081,6 +2081,10 @@ Kirigami.ApplicationWindow {
                                                 if (selectedPath.length > 0) local.navigate(selectedPath);
                                             }
                                         }
+                                        TransferDropArea {
+                                            parent: localTree
+                                            receiver: localFiles
+                                        }
                                         Controls.ScrollBar.vertical: Controls.ScrollBar {}
                                     }
                                 }
@@ -2126,7 +2130,9 @@ Kirigami.ApplicationWindow {
                                     onDeleteEntries: entryIds => local.delete_entries(entryIds)
                                     onRefreshRequested: refreshAction.trigger()
                                     onDropFailed: message => window.showPassiveNotification(message)
-                                    onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, false, true, start)
+                                    dropPath: key => local.drop_path(key)
+                                    onDroppedEntries: (ids, source, target) => queueOwner.queue_selection(browser, local, ids, source, true, target)
+                                    onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, "local", start, "")
                                     onEditEntries: entryIds => window.editLocal(entryIds.map(id => local.file_path(id)))
                                 }
                             }
@@ -2189,6 +2195,10 @@ Kirigami.ApplicationWindow {
                                             if (index >= 0) remoteTree.positionViewAtIndex(index, ListView.Contain);
                                         })
                                         Accessible.name: qsTr("Remote directory tree")
+                                        TransferDropArea {
+                                            parent: remoteTree
+                                            receiver: remoteFiles
+                                        }
                                         Controls.ScrollBar.vertical: Controls.ScrollBar {}
 
                                         delegate: RowLayout {
@@ -2255,7 +2265,6 @@ Kirigami.ApplicationWindow {
                                     compactRows: desktopSettings.compactRows
                                     onParentRequested: browser.navigate("..")
                                     atRoot: browser.remotePath === "/"
-                                    onDroppedFiles: paths => queueOwner.queue_selection(browser, local, paths, true, true, true)
                                     fileActivation: desktopSettings.fileActivation
                                     folderActivation: desktopSettings.folderActivation
                                     sizeFormat: window.sizeFormat
@@ -2287,7 +2296,9 @@ Kirigami.ApplicationWindow {
                                     onDeleteEntries: entryIds => browser.delete_entries(entryIds)
                                     onRefreshRequested: refreshAction.trigger()
                                     onDropFailed: message => window.showPassiveNotification(message)
-                                    onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, false, false, start)
+                                    dropPath: key => browser.drop_path(key)
+                                    onDroppedEntries: (ids, source, target) => queueOwner.queue_selection(browser, local, ids, source, true, target)
+                                    onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, "remote", start, "")
                                     onEditEntries: entryIds => window.editRemote(entryIds)
                                 }
                             }

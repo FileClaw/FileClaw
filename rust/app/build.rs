@@ -34,6 +34,7 @@ const QML: &[&str] = &[
     "qml/SiteManager.qml",
     "qml/SortHeader.qml",
     "qml/StatusDot.qml",
+    "qml/TransferDropArea.qml",
     "qml/TransferQueue.qml",
     "qml/ZoomShortcuts.qml",
 ];
