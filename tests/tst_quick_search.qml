@@ -22,6 +22,9 @@ Item {
         revision: "0"; available: true; working: false; remote: false; canTransfer: false; atRoot: false
     }
 
+    Controls.Action { id: fullSearch; enabled: false }
+    SignalSpy { id: expanded; target: fullSearch; signalName: "triggered" }
+
     TestCase {
         name: "QuickSearch"
         when: windowShown
@@ -31,7 +34,6 @@ Item {
 
         function init() {
             files.closeSearch();
-            files.quickSearch.caseSensitive = false;
         }
 
         function test_opensAboveTheStatusLine() {
@@ -60,12 +62,11 @@ Item {
             compare(names(), ["..", "reports", "Report.pdf"]);
             compare(files.summary, "1 file and 1 directory. Total size: 5 B (filtered)");
 
-            files.quickSearch.caseSensitive = true;
+            field().text = "repo rt";
             compare(names(), [".."]);
             compare(files.summary, "No entries match the Quick Search");
 
             // Wildcards match the whole name.
-            files.quickSearch.caseSensitive = false;
             field().text = "*.txt";
             compare(names(), ["..", "notes.txt"]);
             field().text = "notes.txt?b?k";
@@ -93,6 +94,25 @@ Item {
             compare(files.filterText, "");
             verify(!files.filtered);
             verify(files.listFocused);
+        }
+
+        // The arrow expands the bar to a search of the folders below, where there is one.
+        function test_expanding() {
+            files.openSearch();
+            const arrow = findChild(files, "quickSearchExpand");
+            verify(!arrow.visible);
+            files.fullSearch = fullSearch;
+            verify(arrow.visible && !arrow.enabled);
+            fullSearch.enabled = true;
+            mouseClick(arrow);
+            compare(expanded.count, 1);
+            files.fullSearch = null;
+            // Coming back from there with a name filters the list by it.
+            files.closeSearch();
+            files.openSearch("notes");
+            compare(names().length, 3);
+            files.openSearch();
+            compare(field().text, "notes");
         }
 
         function test_closingHidesTheFilter() {

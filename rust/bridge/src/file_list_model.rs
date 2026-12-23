@@ -67,7 +67,6 @@ pub mod qobject {
         #[qproperty(bool, parent_row, cxx_name = "parentRow")]
         /// Quick Search: show only entries whose names match. Empty shows every entry.
         #[qproperty(QString, filter_text, cxx_name = "filterText")]
-        #[qproperty(bool, filter_case_sensitive, cxx_name = "filterCaseSensitive")]
         /// True while a Quick Search filter is set.
         #[qproperty(bool, filtering)]
         /// Rows shown, including "..".
@@ -263,7 +262,6 @@ pub struct FileListModelRust {
     owner_names: bool,
     parent_row: bool,
     filter_text: QString,
-    filter_case_sensitive: bool,
     filtering: bool,
     count: i32,
     sorting: bool,
@@ -297,7 +295,6 @@ impl Default for FileListModelRust {
             owner_names: true,
             parent_row: false,
             filter_text: QString::default(),
-            filter_case_sensitive: false,
             filtering: false,
             count: 0,
             sorting: false,
@@ -348,9 +345,6 @@ impl cxx_qt::Initialize for qobject::FileListModel {
         self.as_mut()
             .on_filter_text_changed(|model| model.reshow())
             .release();
-        self.as_mut()
-            .on_filter_case_sensitive_changed(|model| model.reshow())
-            .release();
     }
 }
 
@@ -397,6 +391,21 @@ impl FileListModelRust {
     fn source_index(&self, row: i32) -> Option<usize> {
         let row = usize::try_from(row).ok()?.checked_sub(self.offset())?;
         self.order.get(row).map(|&index| index as usize)
+    }
+}
+
+/// Selects whole `rows` in `selection` with one change.
+///
+/// # Safety
+///
+/// `selection` is null or a live selection model, as QML passes it.
+pub unsafe fn select_rows(
+    selection: *mut qobject::QItemSelectionModel,
+    rows: &QList<i32>,
+    clear: bool,
+) {
+    if let Some(selection) = unsafe { selection.as_mut() } {
+        qobject::select_rows_in(unsafe { Pin::new_unchecked(selection) }, rows, clear);
     }
 }
 
@@ -508,10 +517,8 @@ impl qobject::FileListModel {
         rows: &QList<i32>,
         clear: bool,
     ) {
-        // SAFETY: QML passes a live selection model or null.
-        if let Some(selection) = unsafe { selection.as_mut() } {
-            qobject::select_rows_in(unsafe { Pin::new_unchecked(selection) }, rows, clear);
-        }
+        // SAFETY: the caller's.
+        unsafe { select_rows(selection, rows, clear) }
     }
 
     fn summary(&self, rows: &QList<i32>) -> QVariant {
@@ -660,7 +667,7 @@ impl qobject::FileListModel {
         state
             .latest
             .store(state.generation, std::sync::atomic::Ordering::Relaxed);
-        let filter = NameFilter::new(&state.filter_text.to_string(), state.filter_case_sensitive);
+        let filter = NameFilter::new(&state.filter_text.to_string());
         let sorted = state.reusable_order(&listing, reuse);
         if listing.len() <= SYNCHRONOUS_ROWS
             && !(matches!(spec.column, Column::Size) && listing.has_counts())

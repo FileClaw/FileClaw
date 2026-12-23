@@ -43,8 +43,11 @@ ColumnLayout {
     readonly property bool filtered: listModel.filtering
     readonly property bool searchFocused: quickSearch.fieldFocused
     readonly property alias quickSearch: quickSearch
-    function openSearch() {
+    // Expands Quick Search to the folders below; null where there is no such search.
+    property alias fullSearch: quickSearch.fullSearch
+    function openSearch(text) {
         quickSearch.visible = true;
+        if (text) quickSearch.text = text;
         quickSearch.activate();
     }
     function closeSearch() {
@@ -260,7 +263,6 @@ ColumnLayout {
         ownerNames: fileList.ownerNames
         onCountsReady: ++fileList.countVersion
         filterText: fileList.filterText
-        filterCaseSensitive: quickSearch.caseSensitive
         parentRow: fileList.available && !fileList.atRoot
         typeLabels: fileList.desktopTypes ? fileList.typeLabels : []
         onTypesNeeded: setTypes(typeInputs().map(row => fileList.typeName(row)))
@@ -774,16 +776,7 @@ ColumnLayout {
                 }
                 leftPadding: Kirigami.Units.smallSpacing
                 rightPadding: Kirigami.Units.smallSpacing
-                // As in KDE's details views: the taller of icon and text line, with 2 px above and
-                // below. Compact rows pad only the text, so a taller icon fills the row. Rows are
-                // rounded to whole device pixels so they keep an even pitch on scaled screens.
-                implicitHeight: {
-                    const ratio = Screen.devicePixelRatio || 1;
-                    const text = zoom.rowMetrics.height;
-                    const height = fileList.compactRows ? Math.max(zoom.fileIconSize, text + 4)
-                                                        : Math.max(zoom.fileIconSize, text) + 4;
-                    return Math.round(height * ratio) / ratio;
-                }
+                implicitHeight: zoom.rowHeight(fileList.compactRows, Screen.devicePixelRatio)
                 Accessible.role: Accessible.Cell
                 Accessible.name: cell.value
                 Accessible.onPressAction: fileList.selectRow(cell.row, Qt.NoModifier)
@@ -842,35 +835,14 @@ ColumnLayout {
                 }
                 contentItem: RowLayout {
                     spacing: Kirigami.Units.smallSpacing
-                    Item {
+                    EntryIcon {
+                        readonly property string kind: cell.entry?.kind || ""
                         visible: cell.field === 0
-                        // A narrow column must not squeeze the icon out of shape.
-                        Layout.minimumWidth: zoom.fileIconSize
-                        Layout.preferredWidth: zoom.fileIconSize
-                        Layout.preferredHeight: zoom.fileIconSize
-                        Kirigami.Icon {
-                            anchors.centerIn: parent
-                            width: zoom.fileIconSourceSize
-                            height: width
-                            scale: zoom.fileIconSize / zoom.fileIconSourceSize
-                            // Ask the theme for the exact size. Rounding 24 down to 22
-                            // picks a toolbar-sized icon, which some themes draw as a monochrome outline.
-                            roundToIconSize: false
-                            readonly property string kind: cell.entry?.kind || ""
-                            source: !kind || fileList.displaysAsFolder(cell.entry) ? "folder"
-                                  : fileList.iconForFile ? fileList.iconForFile(cell.entry.name) : "text-x-generic"
-                            // The theme's link emblem in the bottom-left corner, sized as
-                            // KIconLoader sizes overlays: a third of the icon, at least 8 px.
-                            Kirigami.Icon {
-                                visible: parent.kind === "Link"
-                                anchors.left: parent.left
-                                anchors.bottom: parent.bottom
-                                width: Math.max(8, Math.round(parent.width / 3))
-                                height: width
-                                roundToIconSize: false
-                                source: "emblem-symbolic-link"
-                            }
-                        }
+                        zoom: fileList.listZoom
+                        folder: !kind || fileList.displaysAsFolder(cell.entry)
+                        link: kind === "Link"
+                        name: cell.entry?.name ?? ""
+                        iconForFile: fileList.iconForFile
                     }
                     Controls.Label {
                         id: nameLabel

@@ -12,16 +12,20 @@ enum Work {
 
 impl ffi::ConnectionBrowser {
     pub(super) fn navigate(self: Pin<&mut Self>, path: &QString) {
-        let path = path.to_string();
+        let target = self.typed_path(&path.to_string());
+        self.load(target);
+    }
+
+    /// The remote path that text stands for, from the folder shown.
+    pub(super) fn typed_path(&self, path: &str) -> RemotePath {
         let current = &self.rust().current_path;
-        let target = if path == current.to_string_lossy() {
+        if path == current.to_string_lossy() {
             current.clone()
         } else if path.starts_with('/') {
             RemotePath::from(path)
         } else {
             current.join(path)
-        };
-        self.load(target);
+        }
     }
 
     pub(super) fn resolve_link(mut self: Pin<&mut Self>, id: &QString, preview: bool) {

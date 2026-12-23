@@ -39,6 +39,7 @@ mod navigation;
 mod qt;
 mod quickconnect;
 mod remote_tree;
+mod search;
 mod secret_store;
 mod sites;
 mod transfers;
@@ -49,6 +50,7 @@ mod tray_icon;
 use file_list::Snapshot;
 use local::LocalBrowserRust;
 use remote_tree::RemoteTree;
+use search::RemoteSearchRust;
 
 pub use desktop_services::apply_saved_language;
 
@@ -65,6 +67,16 @@ mod ffi {
         type QVariant = cxx_qt_lib::QVariant;
         include!("cxx-qt-lib/core/qlist/qlist_QVariant.h");
         type QList_QVariant = cxx_qt_lib::QList<QVariant>;
+        include!("cxx-qt-lib/qlist.h");
+        type QList_i32 = cxx_qt_lib::QList<i32>;
+        include!(<QtCore/QAbstractTableModel>);
+        type QAbstractTableModel;
+        include!("cxx-qt-lib/qmodelindex.h");
+        type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qhash.h");
+        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+        include!(<QtCore/QItemSelectionModel>);
+        type QItemSelectionModel = crate::file_list_model::qobject::QItemSelectionModel;
     }
 
     extern "RustQt" {
@@ -515,6 +527,24 @@ mod ffi {
             start: bool,
             target: &QString,
         );
+        /// Downloads the search results in `rows` into the folder `local` shows.
+        #[qinvokable]
+        unsafe fn queue_found(
+            self: Pin<&mut ConnectionBrowser>,
+            search: *mut RemoteSearch,
+            tab: *mut ConnectionBrowser,
+            local: *mut LocalBrowser,
+            rows: &QList_i32,
+            start: bool,
+        );
+        /// Opens the folder that holds the search result in `row`. False if this tab is not
+        /// connected to the site searched, or is busy changing something.
+        #[qinvokable]
+        unsafe fn show_found(
+            self: Pin<&mut ConnectionBrowser>,
+            search: *mut RemoteSearch,
+            row: i32,
+        ) -> bool;
         #[qinvokable]
         fn stop_transfers(self: Pin<&mut ConnectionBrowser>);
         #[qinvokable]
@@ -652,8 +682,109 @@ mod ffi {
         fn file_path(self: &LocalBrowser, entry_id: &QString) -> QString;
     }
 
+    extern "RustQt" {
+        /// A search of a server for entries by name, and the table of what it found.
+        #[qobject]
+        #[qml_element]
+        #[base = QAbstractTableModel]
+        #[qproperty(bool, running)]
+        #[qproperty(i32, count)]
+        /// Folders read so far. Stays 0 when the server searches by itself.
+        #[qproperty(i32, folders)]
+        /// How the last search ended: "complete", "stopped", "limit" for too many matches,
+        /// "interrupted" by the server, or "failed" with `error`. Empty before and during one.
+        #[qproperty(QString, ending)]
+        #[qproperty(QString, error)]
+        /// Folders the server would not list.
+        #[qproperty(i32, unreadable)]
+        /// The kernel's folders were left out of a search from the root.
+        #[qproperty(bool, skipped_system, cxx_name = "skippedSystem")]
+        /// The most matches a search gives.
+        #[qproperty(i32, limit)]
+        /// Qt's locale name for collation, such as "da_DK" or "C".
+        #[qproperty(QString, locale_name, cxx_name = "localeName")]
+        /// 0 name, 1 folder, 2 size, 3 modified.
+        #[qproperty(i32, sort_column, cxx_name = "sortColumn")]
+        #[qproperty(bool, descending)]
+        type RemoteSearch = super::RemoteSearchRust;
+
+        /// Searches `folder`, a path as typed into the tab's path field, for entries whose name
+        /// matches as in Quick Search. `kinds` is 0 for all, 1 for files and 2 for folders.
+        /// Replaces the results of the last search.
+        #[qinvokable]
+        #[cxx_name = "start"]
+        unsafe fn start_search(
+            self: Pin<&mut RemoteSearch>,
+            tab: *mut ConnectionBrowser,
+            folder: &QString,
+            name: &QString,
+            kinds: i32,
+            hidden: bool,
+            use_find: bool,
+        );
+        /// Ends the search and keeps what it found.
+        #[qinvokable]
+        #[cxx_name = "stop"]
+        fn stop_search(self: Pin<&mut RemoteSearch>);
+        /// Ends the search and forgets what it found.
+        #[qinvokable]
+        #[cxx_name = "clear"]
+        fn clear_search(self: Pin<&mut RemoteSearch>);
+        /// The result in `row` as a JavaScript object, or undefined.
+        #[qinvokable]
+        #[cxx_name = "entry"]
+        fn search_entry(self: &RemoteSearch, row: i32) -> QVariant;
+        /// Whether `tab` is connected to the site the results are from.
+        #[qinvokable]
+        #[cxx_name = "belongsTo"]
+        unsafe fn belongs_to(self: &RemoteSearch, tab: *mut ConnectionBrowser) -> bool;
+        /// As in FileListModel.
+        #[qinvokable]
+        #[cxx_name = "selectRows"]
+        unsafe fn select_found_rows(
+            self: &RemoteSearch,
+            selection: *mut QItemSelectionModel,
+            rows: &QList_i32,
+            clear: bool,
+        );
+    }
+
+    unsafe extern "RustQt" {
+        #[cxx_override]
+        #[cxx_name = "data"]
+        fn search_data(self: &RemoteSearch, index: &QModelIndex, role: i32) -> QVariant;
+        #[cxx_override]
+        #[cxx_name = "rowCount"]
+        fn search_row_count(self: &RemoteSearch, parent: &QModelIndex) -> i32;
+        #[cxx_override]
+        #[cxx_name = "columnCount"]
+        fn search_column_count(self: &RemoteSearch, parent: &QModelIndex) -> i32;
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn search_role_names(self: &RemoteSearch) -> QHash_i32_QByteArray;
+        #[inherit]
+        #[cxx_name = "beginResetModel"]
+        fn begin_reset_search(self: Pin<&mut RemoteSearch>);
+        #[inherit]
+        #[cxx_name = "endResetModel"]
+        fn end_reset_search(self: Pin<&mut RemoteSearch>);
+        #[inherit]
+        #[cxx_name = "beginInsertRows"]
+        fn begin_insert_search_rows(
+            self: Pin<&mut RemoteSearch>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endInsertRows"]
+        fn end_insert_search_rows(self: Pin<&mut RemoteSearch>);
+    }
+
     impl cxx_qt::Threading for ConnectionBrowser {}
     impl cxx_qt::Threading for LocalBrowser {}
+    impl cxx_qt::Threading for RemoteSearch {}
+    impl cxx_qt::Initialize for RemoteSearch {}
 }
 
 use fileclaw_core::sites::ConnectionOptions;

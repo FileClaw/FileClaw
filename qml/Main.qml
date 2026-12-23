@@ -49,7 +49,7 @@ Kirigami.ApplicationWindow {
     onHeightChanged: if (visibility === Window.Windowed) normalHeight = height
     // Hide and minimize lose the current visibility before a later launch
     // or tray click asks us to restore the window.
-    onVisibilityChanged: {
+    onVisibilityChanged: visibility => {
         if (visibility === Window.Windowed || visibility === Window.Maximized)
             desktopSettings.maximized = visibility === Window.Maximized;
     }
@@ -156,6 +156,10 @@ Kirigami.ApplicationWindow {
         property bool dragDisabled: false
         property bool compactRows: false
         property bool keepLinkPaths: false
+        // Remote file search: use the server's find command where the account has a shell.
+        property bool searchWithFind: true
+        property string searchColumnLayout: ""
+        property int searchHiddenColumns: 0
         property bool verifyDownloads: false
         property int downloadWorkers: 1
         property int downloadThreshold: 256
@@ -371,7 +375,7 @@ Kirigami.ApplicationWindow {
         target: window.sleepInhibitor
         property: "active"
         value: desktopSettings.preventSleep
-            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt))
+            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.searchPane?.search.running || (tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt)))
     }
     Binding {
         target: window.sleepInhibitor
@@ -554,6 +558,11 @@ Kirigami.ApplicationWindow {
         }
         property var localSelection: []
         property var remoteSelection: []
+        // Built when this tab first searches below a folder.
+        property var searchPane: null
+        // The search result to select once its folder is listed.
+        property string wantedEntry: ""
+        function forgetWanted() { if (!net.busy) wantedEntry = ""; }
         property string lastLocalPath: ""
         property string lastRemotePath: ""
         // Name of the child of `path` that leads to `previous`, when moving up toward an ancestor.
@@ -579,11 +588,21 @@ Kirigami.ApplicationWindow {
                 const child = session.childToward(remotePath, session.lastRemotePath);
                 session.lastRemotePath = remotePath;
                 if (child && window.currentTab === session) remoteFiles.revealFolder(child);
+                session.searchPane?.folderOpened(remotePath);
                 session.remoteVisits.visit(remotePath);
                 session.remoteHistory = session.remember(session.remoteHistory, remotePath);
             }
-            onBusyChanged: if (!busy) session.remoteVisits.pending = -1
-            onRemoteListed: queueOwner.end_deleted_edits(session.net)
+            onBusyChanged: if (!busy) {
+                session.remoteVisits.pending = -1;
+                // After remoteListed, or without one if the folder could not be read.
+                Qt.callLater(session.forgetWanted);
+            }
+            onRemoteListed: {
+                queueOwner.end_deleted_edits(session.net);
+                if (!session.wantedEntry) return;
+                session.searchPane.leave();
+                if (window.currentTab === session) remoteFiles.revealFolder(session.wantedEntry);
+            }
             onConnectedChanged: {
                 if (connected) {
                     queueOwner.attach_session(session.net, session.serial);
@@ -748,6 +767,8 @@ Kirigami.ApplicationWindow {
         tab.net.disconnect();
         sessions = sessions.filter(item => item !== tab);
         if (wasCurrent) activate(sessions[Math.min(index, sessions.length - 1)]);
+        tab.searchPane?.destroy();
+        tab.searchPane = null;
         if (tab !== firstTab) tab.destroy();
     }
     Shortcut {
@@ -759,6 +780,7 @@ Kirigami.ApplicationWindow {
     ZoomShortcuts {
         enabled: window.actionsReady
         views: [localFiles.listZoom, remoteFiles.listZoom, localZoom, remoteZoom, queue.listZoom]
+            .concat(window.currentTab.searchPane ? [window.currentTab.searchPane.listZoom] : [])
     }
 
     // Some mouse drivers send browser keys or Alt+arrows instead of mouse buttons.
@@ -779,7 +801,7 @@ Kirigami.ApplicationWindow {
         sequence: "F6"
         enabled: window.actionsReady
         onActivated: {
-            if (localFiles.listFocused && browser.connected) remoteFiles.focusList();
+            if (localFiles.listFocused && browser.connected) window.remoteView.focusList();
             else localFiles.focusList();
         }
     }
@@ -1036,6 +1058,8 @@ Kirigami.ApplicationWindow {
         if (localPane.activeFocus) lastFileList = localFiles;
         else if (remotePane.activeFocus) lastFileList = remoteFiles;
     }
+    // What the remote pane shows: its file list, or the search in its place.
+    readonly property Item remoteView: currentTab.searchPane?.expanded ? currentTab.searchPane : remoteFiles
     readonly property Item currentPathBar: lastFileList === remoteFiles ? remotePathBar : localPathBar
     Controls.Action {
         id: editPathAction
@@ -1048,7 +1072,7 @@ Kirigami.ApplicationWindow {
         id: newFolderAction
         text: qsTr("New folder")
         shortcut: "Ctrl+Shift+N"
-        enabled: window.actionsReady && window.lastFileList.canCreate
+        enabled: window.actionsReady && window.lastFileList.canCreate && window.lastFileList.visible
         onTriggered: window.lastFileList.startNewFolder()
     }
     Controls.Action {
@@ -1069,9 +1093,70 @@ Kirigami.ApplicationWindow {
         shortcut: StandardKey.Find
         enabled: window.actionsReady
         onTriggered: {
-            const list = window.focusedLog ?? window.lastFileList;
+            const list = window.focusedLog ?? (window.lastFileList === remoteFiles ? window.remoteView : localFiles);
             if (list.searchFocused) list.closeSearch();
             else list.openSearch();
+        }
+    }
+    // Quick Search expanded to the folders below, with the name typed there.
+    Controls.Action {
+        id: searchAction
+        text: qsTr("Search remote files…")
+        icon.name: "system-search"
+        shortcut: "F3"
+        enabled: window.actionsReady && browser.connected && browser.remotePath.length > 0
+        onTriggered: {
+            const tab = window.currentTab;
+            if (!tab.searchPane) tab.searchPane = searchFactory.createObject(searchArea, { session: tab });
+            const text = remoteFiles.filterText;
+            remoteFiles.closeSearch();
+            tab.searchPane.expand(text);
+        }
+    }
+    Component {
+        id: searchFactory
+        SearchPane {
+            id: searchPane
+            required property var session
+            visible: active && session === window.currentTab
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            browser: session.net
+            canDownload: queueOwner.queueReady && !session.disk.busy && session.disk.path.length > 0
+            canShow: window.actionsReady && !session.net.mutating
+            useFind: desktopSettings.searchWithFind
+            showHidden: desktopSettings.remoteHidden
+            compactRows: desktopSettings.compactRows
+            // One size for the list and the results in its place, whichever is zoomed.
+            Binding on zoomLevel { value: remoteFiles.zoomLevel }
+            onZoomLevelChanged: remoteFiles.zoomLevel = zoomLevel
+            sizeFormat: window.sizeFormat
+            dateFormat: window.dateFormat
+            iconForFile: name => window.desktopServices.fileIcon(name)
+            onColumnLayoutChanged: desktopSettings.searchColumnLayout = columnLayout
+            onHiddenColumnsChanged: desktopSettings.searchHiddenColumns = hiddenColumns
+            Component.onCompleted: {
+                columnLayout = desktopSettings.searchColumnLayout;
+                hiddenColumns = desktopSettings.searchHiddenColumns;
+            }
+            onGaveWay: remoteFiles.focusList()
+            onShrunk: text => remoteFiles.openSearch(text)
+            // The pane stays until the folder is listed, and if it cannot be.
+            onShowEntry: (row, name) => {
+                session.wantedEntry = name;
+                if (!session.net.show_found(search, row)) {
+                    session.wantedEntry = "";
+                    return;
+                }
+                if (name.startsWith(".") && !desktopSettings.remoteHidden)
+                    session.net.log_local_message(qsTr("Hidden remote files are not shown, so \"%1\" is not in the list").arg(name), false);
+            }
+            onDownload: (rows, start) => {
+                queueOwner.queue_found(search, session.net, session.disk, rows, start);
+                const target = start ? qsTr("Download to: %1") : qsTr("Added to the queue. Download to: %1");
+                notice = queueOwner.transferError || target.arg(session.disk.path);
+            }
+            onCopyText: text => window.desktopServices.copyText(text)
         }
     }
     Controls.Action {
@@ -1142,7 +1227,7 @@ Kirigami.ApplicationWindow {
             Repeater {
                 model: [sitesAction, newTab, closeTab, {text: qsTr("Next tab"), shortcut: "Ctrl+Tab"},
                         {text: qsTr("Switch file panes"), shortcut: "F6"}, editPathAction,
-                        newFolderAction, refreshAction,
+                        newFolderAction, searchAction, refreshAction,
                         reconnectAction, disconnectAction, queueProcessAction, showFailures,
                         addBookmark, manageBookmarks, settingsAction, shortcutsAction]
                 RowLayout {
@@ -1316,6 +1401,8 @@ Kirigami.ApplicationWindow {
         }
         Controls.Menu {
             title: qsTr("Server")
+            Controls.MenuItem { action: searchAction }
+            Controls.MenuSeparator {}
             Controls.MenuItem { action: cancelAction }
             Controls.MenuItem { action: disconnectAction }
             Controls.MenuItem { action: reconnectAction }
@@ -2035,7 +2122,7 @@ Kirigami.ApplicationWindow {
                                     onNavigate: path => window.browser.navigate(path)
                                     onCopyPath: window.desktopServices.copyText(path)
                                     onBreadcrumbsToggled: shown => desktopSettings.breadcrumbs = shown
-                                    onLeave: remoteFiles.focusList()
+                                    onLeave: window.remoteView.focusList()
                                 }
                             }
 
@@ -2046,6 +2133,7 @@ Kirigami.ApplicationWindow {
                                 onResizingChanged: if (!resizing) desktopSettings.remotePanesState = saveState()
                                 // Classic puts the tree above the list; the other layouts beside it.
                                 orientation: desktopSettings.paneLayout === 0 ? Qt.Vertical : Qt.Horizontal
+                                visible: window.remoteView === remoteFiles
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
 
@@ -2133,6 +2221,7 @@ Kirigami.ApplicationWindow {
                                 FileList {
                                     id: remoteFiles
                                     objectName: "remoteFiles"
+                                    fullSearch: searchAction
                                     Controls.SplitView.minimumHeight: 128
                                     Controls.SplitView.minimumWidth: 120
                                     Controls.SplitView.fillWidth: true
@@ -2178,6 +2267,13 @@ Kirigami.ApplicationWindow {
                                     onTransferEntries: (entryIds, start) => queueOwner.queue_selection(browser, local, entryIds, "remote", start, "")
                                     onEditEntries: entryIds => window.editRemote(entryIds)
                                 }
+                            }
+                            // The search panes of the tabs. Below the list unless expanded.
+                            ColumnLayout {
+                                id: searchArea
+                                visible: !!window.currentTab.searchPane?.active
+                                Layout.fillWidth: true
+                                Layout.fillHeight: window.remoteView !== remoteFiles
                             }
                         }
                     }

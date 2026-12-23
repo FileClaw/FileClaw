@@ -30,6 +30,16 @@ WheelHandler {
         return scaled;
     }
 
+    // As in KDE's details views: the taller of icon and text line, with 2 px above and
+    // below. Compact rows pad only the text, so a taller icon fills the row. Rows are
+    // rounded to whole device pixels so they keep an even pitch on scaled screens.
+    function rowHeight(compact, pixelRatio) {
+        const ratio = pixelRatio || 1;
+        const text = rowMetrics.height;
+        const height = compact ? Math.max(fileIconSize, text + 4) : Math.max(fileIconSize, text) + 4;
+        return Math.round(height * ratio) / ratio;
+    }
+
     function step(delta) {
         level = Math.max(-3, Math.min(10, level + delta));
     }

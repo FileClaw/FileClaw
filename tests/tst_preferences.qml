@@ -19,7 +19,7 @@ Item {
         property bool swapPanes: false; property bool trayIcon: false; property bool preventSleep: true
         property int alreadyConnected: 0; property bool dragDisabled: false; property bool verifyDownloads: false; property int downloadWorkers: 1; property int downloadThreshold: 256; property bool momentarySpeed: false; property bool compactRows: false
         property int folderActivation: 0; property int folderSort: 0; property int nameSort: 0
-        property bool ownerNames: true; property bool keepLinkPaths: false
+        property bool ownerNames: true; property bool keepLinkPaths: false; property bool searchWithFind: true
         property int sizeFormat: 0; property bool thousandsSeparator: true; property int sizeDecimals: 1
         property bool savePasswords: true
         property string language: ""
@@ -457,6 +457,9 @@ Item {
             const keepLinks = findText(dialog.contentItem, "Keep the link's path when opening a linked folder");
             verify(!keepLinks.checked, "links open at their target by default");
             keepLinks.checked = true;
+            const withFind = findText(dialog.contentItem, "Search with the server's find command when possible");
+            verify(withFind.checked);
+            withFind.checked = false;
             dialog.page = "passwords";
             const dont = findText(dialog.contentItem, "Do not save passwords");
             verify(findText(dialog.contentItem, "Save passwords in the desktop’s password storage").checked);
@@ -466,6 +469,7 @@ Item {
             dialog.footer.standardButton(Controls.DialogButtonBox.Apply).clicked();
             compare([prefs.folderSort, prefs.nameSort, prefs.folderActivation], [1, 2, 2]);
             verify(prefs.keepLinkPaths);
+            verify(!prefs.searchWithFind);
             verify(!prefs.savePasswords);
             compare(forgets.length, 1);
             // Applying again does not remove anything twice.

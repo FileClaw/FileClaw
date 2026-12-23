@@ -304,6 +304,7 @@ EditorDialog {
         preferences.nameSort = nameSort.currentIndex;
         preferences.ownerNames = ownerNamesChoice.checked;
         preferences.keepLinkPaths = keepLinkPaths.checked;
+        preferences.searchWithFind = searchWithFind.checked;
         preferences.editorMode = editorNone.checked ? 0 : editorCustom.checked ? 2 : 1;
         preferences.customEditor = customEditorText.text;
         preferences.useAssociations = useAssociations.checked;
@@ -376,6 +377,7 @@ EditorDialog {
         nameSort.currentIndex = preferences.nameSort;
         (preferences.ownerNames ? ownerNamesChoice : ownerIdsChoice).checked = true;
         keepLinkPaths.checked = preferences.keepLinkPaths;
+        searchWithFind.checked = preferences.searchWithFind;
         [dateSystem, dateIso, dateCustom][Math.max(0, Math.min(2, preferences.dateMode))].checked = true;
         [timeSystem, timeIso, timeCustom][Math.max(0, Math.min(2, preferences.timeMode))].checked = true;
         dateCustomText.text = preferences.dateCustom;
@@ -1259,6 +1261,21 @@ EditorDialog {
                         }
                         Hint {
                             text: qsTr("When on, a linked folder opens under the link's own path, and going up returns to the folder that holds the link. When off, the folder opens at the path it links to.")
+                        }
+                    }
+                }
+                DialogGroup {
+                    page: "files"
+                    visible: dialog.page === page
+                    title: qsTr("Remote file search")
+                    ColumnLayout {
+                        width: parent.width
+                        Controls.CheckBox {
+                            id: searchWithFind
+                            text: qsTr("Search with the server's find command when possible")
+                        }
+                        Hint {
+                            text: qsTr("Much faster in large folders. It needs an account that may run commands; on other servers, and when this is off, every folder is read over SFTP instead. The command is shown in the message log.")
                         }
                     }
                 }
