@@ -42,6 +42,7 @@ const QML: &[&str] = &[
     "qml/StatusDot.qml",
     "qml/TransferDropArea.qml",
     "qml/TransferQueue.qml",
+    "qml/WheelScroll.qml",
     "qml/ZoomShortcuts.qml",
 ];
 

@@ -370,6 +370,7 @@ EditorDialog {
             ListView {
                 id: sites
                 acceptedButtons: Qt.NoButton
+                WheelScroll { target: sites }
                 boundsBehavior: Flickable.StopAtBounds
                 Layout.fillWidth: true
                 Layout.fillHeight: true

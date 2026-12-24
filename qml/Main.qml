@@ -1997,6 +1997,7 @@ Kirigami.ApplicationWindow {
                                     TreeView {
                                         id: localTree
                                         acceptedButtons: Qt.NoButton
+                                        WheelScroll { target: localTree }
                                         ListZoom { id: localZoom; view: localTree; onLevelChanged: Qt.callLater(localTree.forceLayout) }
                                         boundsBehavior: Flickable.StopAtBounds
                                         anchors.fill: parent
@@ -2149,6 +2150,7 @@ Kirigami.ApplicationWindow {
                                     ListView {
                                         id: remoteTree
                                         acceptedButtons: Qt.NoButton
+                                        WheelScroll { target: remoteTree }
                                         ListZoom { id: remoteZoom; view: remoteTree }
                                         boundsBehavior: Flickable.StopAtBounds
                                         anchors.fill: parent

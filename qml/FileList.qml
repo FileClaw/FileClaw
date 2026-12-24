@@ -622,6 +622,7 @@ ColumnLayout {
             id: table
             // A mouse drag must not scroll the view like a touch swipe; the wheel and scrollbars do.
             acceptedButtons: Qt.NoButton
+            WheelScroll { target: table }
             ListZoom { id: zoom; view: table; onLevelChanged: Qt.callLater(table.forceLayout) }
             anchors.leftMargin: header.sideInset
             anchors.rightMargin: header.sideInset

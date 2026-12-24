@@ -203,6 +203,7 @@ Controls.Control {
     contentItem: ListView {
         id: list
         acceptedButtons: Qt.NoButton
+        WheelScroll { target: list }
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         activeFocusOnTab: true

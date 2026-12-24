@@ -511,6 +511,7 @@ EditorDialog {
                             contentItem: ListView {
                                 id: privateKeys
                                 acceptedButtons: Qt.NoButton
+                                WheelScroll { target: privateKeys }
                                 implicitHeight: 116
                                 clip: true
                                 model: dialog.visible && dialog.page === "sftp" ? dialog.keyFiles : []
@@ -619,6 +620,7 @@ EditorDialog {
                                 ListView {
                                     id: keys
                                     acceptedButtons: Qt.NoButton
+                                    WheelScroll { target: keys }
                                     Layout.fillWidth: true
                                     Layout.preferredHeight: keys.count ? 112 : 48
                                     clip: true
@@ -1032,6 +1034,7 @@ EditorDialog {
                             ListView {
                                 id: languageList
                                 acceptedButtons: Qt.NoButton
+                                WheelScroll { target: languageList }
                                 objectName: "languageList"
                                 anchors.fill: parent
                                 anchors.margins: 1

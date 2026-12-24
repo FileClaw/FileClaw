@@ -291,6 +291,7 @@ ColumnLayout {
             id: list
             objectName: "transferList"
             acceptedButtons: Qt.NoButton
+            WheelScroll { target: list }
             ListZoom { id: zoom; view: list }
             anchors.leftMargin: header.sideInset
             anchors.rightMargin: header.sideInset

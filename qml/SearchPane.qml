@@ -308,6 +308,7 @@ FocusScope {
                 anchors.rightMargin: header.sideInset
                 anchors.bottomMargin: horizontalBar.visible ? horizontalBar.implicitHeight : 0
                 acceptedButtons: Qt.NoButton
+                WheelScroll { target: table }
                 ListZoom { id: zoom; view: table; onLevelChanged: Qt.callLater(table.forceLayout) }
                 boundsBehavior: Flickable.StopAtBounds
                 clip: true

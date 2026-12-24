@@ -146,6 +146,7 @@ EditorDialog {
                 contentItem: ListView {
                     id: list
                     acceptedButtons: Qt.NoButton
+                    WheelScroll { target: list }
                     implicitHeight: 236
                     clip: true
                     model: manager.entries
