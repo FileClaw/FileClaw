@@ -79,7 +79,8 @@ Kirigami.ApplicationWindow {
             startupDialog.open();
             return;
         }
-        desktopSettings.tabs = !desktopSettings.restoreSite ? "" : browser.save_tabs(sessions.map(tab => ({
+        // Quitting before the saved tabs are back must not replace them.
+        if (panesRestored) desktopSettings.tabs = !desktopSettings.restoreSite ? "" : browser.save_tabs(sessions.map(tab => ({
             site: tab.profile, local: tab.disk.treePath, active: tab === currentTab, recent: tab.forgetSession ? "" : tab.label
         })));
         desktopSettings.windowWidth = normalWidth;
@@ -383,6 +384,17 @@ Kirigami.ApplicationWindow {
         unattendedQuit = unattended;
         lifecycle.quit();
         unattendedQuit = false;
+    }
+
+    // Ctrl+C in a terminal, or the system ending the app: quit as usual, but ask nothing.
+    function terminate() {
+        exiting = true;
+        if (queueOwner.transfersRunning) stopWork();
+        lifecycle.quit();
+    }
+    function stopWork() {
+        queueOwner.stop_transfers();
+        for (const tab of sessions) tab.net.disconnect();
     }
 
     // Hold off idle sleep while anything is transferring or a server operation runs.
@@ -912,8 +924,7 @@ Kirigami.ApplicationWindow {
         parent: Controls.Overlay.overlay
         onAccepted: {
             window.exiting = true;
-            queueOwner.stop_transfers();
-            for (const tab of window.sessions) tab.net.disconnect();
+            window.stopWork();
             if (!queueOwner.transfersRunning) window.close();
         }
     }

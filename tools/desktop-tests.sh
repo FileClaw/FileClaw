@@ -48,4 +48,11 @@ done
 test -e "$lock"
 timeout 10 "$bin/fileclaw"
 kill -0 "$first"
+
+# Ending the app from outside saves what quitting saves.
+sleep 1
+kill -TERM "$first"
+timeout 10 tail --pid="$first" -f /dev/null
+wait "$first"
+grep -rq '^tabs=.*active' "$XDG_CONFIG_HOME/FileClaw"
 INNER

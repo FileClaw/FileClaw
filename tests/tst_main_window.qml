@@ -628,6 +628,15 @@ Item {
             tryCompare(app, "visible", false);
             verify(!settings.startupAsked);
 
+            // Neither does Ctrl+C in a terminal, which still saves the tabs.
+            settings.tabs = "";
+            newTab();
+            app.terminate();
+            tryCompare(app, "visible", false);
+            compare(JSON.parse(settings.tabs).length, 2);
+            verify(!settings.startupAsked);
+            app.exiting = false;
+
             app.showNormal();
             app.requestActivate();
             tryCompare(app, "active", true);

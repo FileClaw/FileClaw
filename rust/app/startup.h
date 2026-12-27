@@ -12,13 +12,18 @@
 #include "fileclaw_bridge/src/tray_icon.cxxqt.h"
 #include <KDBusService>
 #include <KWindowSystem>
+#include <QtCore/QSocketNotifier>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
 #include <QtGui/QIcon>
 #include <QtQml/QQmlApplicationEngine>
 #include <QtQuick/QQuickWindow>
 #include <QtWidgets/QApplication>
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
 #include <memory>
+#include <unistd.h>
 
 namespace fileclaw {
 
@@ -51,6 +56,37 @@ data_location()
     return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
 }
 
+inline int termination_pipe[2] = { -1, -1 };
+
+// Ctrl+C, a closed terminal and a request to end the app close the window as Quit does,
+// so tabs, settings and the queue are saved. The same signal again ends the app at once.
+inline void
+quit_on_signals(QQuickWindow* window)
+{
+    if (pipe2(termination_pipe, O_CLOEXEC | O_NONBLOCK) != 0)
+        return;
+    auto* notifier = new QSocketNotifier(termination_pipe[0], QSocketNotifier::Read, window);
+    QObject::connect(notifier, &QSocketNotifier::activated, window, [notifier, window] {
+        notifier->setEnabled(false);
+        QMetaObject::invokeMethod(window, "terminate");
+    });
+    struct sigaction action = {};
+    // Only async-signal-safe calls here; the event loop does the rest.
+    action.sa_handler = [](int) {
+        const int error = errno;
+        [[maybe_unused]] const auto written = write(termination_pipe[1], "", 1);
+        errno = error;
+    };
+    action.sa_flags = SA_RESTART | SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    for (const int signal : { SIGINT, SIGTERM, SIGHUP }) {
+        // Leave signals ignored that were ignored for us, as nohup does.
+        struct sigaction before = {};
+        if (sigaction(signal, nullptr, &before) == 0 && before.sa_handler != SIG_IGN)
+            sigaction(signal, &action, nullptr);
+    }
+}
+
 // Makes the desktop objects Main.qml takes as required properties, owned by
 // the application so they outlive the engine, then loads Main with them and
 // `values`.
@@ -76,8 +112,10 @@ load_main(QQmlApplicationEngine& engine, const QVariantMap& values)
     properties.insert(QStringLiteral("filesystem"), QVariant::fromValue(static_cast<QObject*>(filesystem)));
     engine.setInitialProperties(properties);
     engine.loadFromModule("FileClaw.App", "Main");
-    if (service && service->isRegistered() && !engine.rootObjects().isEmpty()) {
-        auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    auto* window = engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow*>(engine.rootObjects().first());
+    if (window)
+        quit_on_signals(window);
+    if (service && service->isRegistered() && window) {
         QObject::connect(service, &KDBusService::activateRequested, window, [window] {
             QMetaObject::invokeMethod(window, "restoreWindow");
             KWindowSystem::updateStartupId(window);
