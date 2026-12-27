@@ -880,7 +880,7 @@ EditorDialog {
                         Controls.CheckBox { id: restoreSite; text: qsTr("Restore tabs, saved sites and local folders") }
                         Controls.CheckBox { id: autoConnect; enabled: !startupSiteManager.checked; text: qsTr("Reconnect saved sites") }
                         Controls.CheckBox { id: startupSiteManager; text: qsTr("Show the Site Manager") }
-                        Hint { text: qsTr("Restored tabs stay disconnected unless reconnection is on. Without restored tabs, only the last saved site reconnects. Showing the Site Manager turns reconnection off.") }
+                        Hint { text: qsTr("Without reconnection, restored tabs stay disconnected until you log in to their server in any tab. Without restored tabs, only the last saved site reconnects. Showing the Site Manager turns reconnection off.") }
                     }
                 }
                 DialogGroup {

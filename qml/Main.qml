@@ -72,6 +72,13 @@ Kirigami.ApplicationWindow {
             if (!exiting) exitDialog.open();
             return;
         }
+        // Closing again while the question is open quits without an answer.
+        if (!exiting && !unattendedQuit && sessions.length > 1 && startupUndecided && !startupDialog.visible) {
+            close.accepted = false;
+            startupDialog.tabs = sessions.length;
+            startupDialog.open();
+            return;
+        }
         desktopSettings.tabs = !desktopSettings.restoreSite ? "" : browser.save_tabs(sessions.map(tab => ({
             site: tab.profile, local: tab.disk.treePath, active: tab === currentTab, recent: tab.forgetSession ? "" : tab.label
         })));
@@ -143,6 +150,7 @@ Kirigami.ApplicationWindow {
         property bool restoreSite: true
         property bool autoConnect: false
         property bool startupSiteManager: false
+        property bool startupAsked: false
         // Interface: 0 Classic, 1 Explorer, 2 Widescreen, 3 Blackboard.
         property int paneLayout: 0
         property bool breadcrumbs: false
@@ -258,14 +266,15 @@ Kirigami.ApplicationWindow {
 
     readonly property var privateKeyFiles: Array.from(desktopSettings.privateKeyFiles || [])
 
-    function applyConnectionPreferences() {
-        browser.set_key_preferences(privateKeyFiles, desktopSettings.useSshAgent);
-        browser.set_connection_preferences(desktopSettings.dialTimeout, desktopSettings.dialRetries);
-        currentTab.proxyGeneration = proxyCredentials.proxyGeneration;
-        browser.set_proxy(proxyCredentials.proxyPasswordPending ? -1 : desktopSettings.proxyType, desktopSettings.proxyHost,
-                          desktopSettings.proxyPort, desktopSettings.proxyUser,
-                          desktopSettings.proxyType === 2 ? "" : proxyCredentials.proxyPassword, desktopSettings.proxyFingerprint);
-        browser.set_log_timestamps(desktopSettings.logTimestamps);
+    function applyConnectionPreferences(tab = currentTab) {
+        const net = tab.net;
+        net.set_key_preferences(privateKeyFiles, desktopSettings.useSshAgent);
+        net.set_connection_preferences(desktopSettings.dialTimeout, desktopSettings.dialRetries);
+        tab.proxyGeneration = proxyCredentials.proxyGeneration;
+        net.set_proxy(proxyCredentials.proxyPasswordPending ? -1 : desktopSettings.proxyType, desktopSettings.proxyHost,
+                      desktopSettings.proxyPort, desktopSettings.proxyUser,
+                      desktopSettings.proxyType === 2 ? "" : proxyCredentials.proxyPassword, desktopSettings.proxyFingerprint);
+        net.set_log_timestamps(desktopSettings.logTimestamps);
         applyDebugOptions();
     }
     // Every tab, so a connected tab in the background follows a change too.
@@ -368,7 +377,13 @@ Kirigami.ApplicationWindow {
         startupDelay.stop();
         lifecycle.restoreWindow();
     }
-    function quit() { lifecycle.quit(); }
+    // Nobody may be there to answer a question when the finished queue quits the app.
+    property bool unattendedQuit: false
+    function quit(unattended = false) {
+        unattendedQuit = unattended;
+        lifecycle.quit();
+        unattendedQuit = false;
+    }
 
     // Hold off idle sleep while anything is transferring or a server operation runs.
     Binding {
@@ -454,7 +469,10 @@ Kirigami.ApplicationWindow {
                 tab.form = [recent.host, recent.user, recent.port, recent.key, recent.useKey ? 1 : 0];
                 if (tab === firstTab) quickBar.restoreForm(tab.form);
             }
-            if (desktopSettings.restoreSite) tab.profile = saved[i].site;
+            if (desktopSettings.restoreSite) {
+                tab.profile = saved[i].site;
+                tab.waiting = !!saved[i].site && !saved[i].connect;
+            }
             if (saved[i].connect) startup.push({ tab: tab, site: saved[i].site });
             if (saved[i].active) startupTarget = tab;
         }
@@ -475,6 +493,21 @@ Kirigami.ApplicationWindow {
             activate(startupTarget);
             startupTarget = null;
             if (desktopSettings.startupSiteManager) siteManager.open();
+        }
+    }
+
+    // After a login, restored tabs for the same server log in too, without being opened first.
+    function connectWaiting(session) {
+        if (!session?.net?.connected) return;
+        const site = session.net.current_site();
+        const sites = Array.from(session.net.siteRows || []);
+        for (const tab of sessions) {
+            if (!tab.waiting || tab.net.busy || tab.net.connected) continue;
+            const saved = sites.find(row => row.id === tab.profile);
+            if (!saved || ["host", "user", "port"].some(key => saved[key] !== site[key])) continue;
+            applyConnectionPreferences(tab);
+            tab.unattended = true;
+            if (!tab.net.connect_site(tab.profile, trustDirectory)) tab.unattended = false;
         }
     }
 
@@ -540,6 +573,40 @@ Kirigami.ApplicationWindow {
         property int serial: 0
         property string profile: ""
         property int proxyGeneration: -1
+        // Restored from the last run with a saved site, and not connected since.
+        property bool waiting: false
+        // Logging in because another tab did. A background tab never opens a dialog.
+        property bool unattended: false
+        property string unattendedTicket: ""
+        function answerUnattended() {
+            if (!net.hostPrompt && !net.secretPrompt) return;
+            if (window.currentTab === session) {
+                if (net.hostPrompt) hostDialog.open();
+                else window.requestCredentials(net.secretTicket);
+            } else if (net.secretPrompt && net.walletId && !net.walletRetry) {
+                unattendedTicket = net.secretTicket;
+                window.wallet.lookup(window, net.secretTicket, net.walletId, net.walletScope);
+            } else {
+                stopUnattended();
+            }
+        }
+        function stopUnattended() {
+            net.cancel();
+            net.log_local_message(qsTr("Not logged in automatically because the server needs an answer from you. Use Reconnect to log in."), false);
+        }
+        property Connections walletEvents: Connections {
+            target: window.wallet
+            enabled: session.unattended
+            function onLookupFinished(ticket, status, password) {
+                if (session.unattendedTicket !== ticket) return;
+                session.unattendedTicket = "";
+                if (session.net.secretTicket !== ticket || !session.net.secretPrompt) return;
+                if (status === "found" && session.net.submit_wallet_secret(ticket, password)) return;
+                // Opened meanwhile: ask as usual.
+                if (window.currentTab === session) window.requestCredentials(ticket);
+                else session.stopUnattended();
+            }
+        }
         property bool forgetSession: false
         property string label: ""
         property string initialFolder: ""
@@ -574,6 +641,11 @@ Kirigami.ApplicationWindow {
         property ConnectionBrowser net: ConnectionBrowser {
             keepLinkPaths: desktopSettings.keepLinkPaths
             Component.onCompleted: initialize_sites(window.siteFile)
+            // The window answers the prompts of the current tab.
+            onHostPromptChanged: if (hostPrompt && session.unattended && window.currentTab !== session)
+                Qt.callLater(session.answerUnattended)
+            onSecretPromptChanged: if (secretPrompt && session.unattended && window.currentTab !== session)
+                Qt.callLater(session.answerUnattended)
             onEntryChanged: entryId => {
                 session.remoteSelection = [entryId];
                 if (window.currentTab === session) remoteFiles.revealEntry(entryId);
@@ -592,7 +664,10 @@ Kirigami.ApplicationWindow {
                 session.remoteVisits.visit(remotePath);
                 session.remoteHistory = session.remember(session.remoteHistory, remotePath);
             }
-            onBusyChanged: if (!busy) {
+            onBusyChanged: if (busy) {
+                session.waiting = false;
+            } else {
+                session.unattended = false;
                 session.remoteVisits.pending = -1;
                 // After remoteListed, or without one if the folder could not be read.
                 Qt.callLater(session.forgetWanted);
@@ -610,6 +685,7 @@ Kirigami.ApplicationWindow {
                     session.label = current_site().label;
                     session.profile = canReconnect ? lastSavedSite : "";
                     proxyCredentials.authenticated(session.proxyGeneration, proxy_password_host());
+                    Qt.callLater(window.connectWaiting, session);
                 } else {
                     queueOwner.detach_session(session.serial);
                     session.pendingProfileFolder = "";
@@ -813,6 +889,20 @@ Kirigami.ApplicationWindow {
         onTriggered: {
             desktopSettings.showQueue = true;
             queue.focusFailures();
+        }
+    }
+
+    // Startup settings changed from their defaults are an answer already.
+    readonly property bool startupUndecided: !desktopSettings.startupAsked && desktopSettings.restoreSite
+        && !desktopSettings.autoConnect && !desktopSettings.startupSiteManager
+    StartupDialog {
+        id: startupDialog
+        parent: Controls.Overlay.overlay
+        onChosen: (restoreTabs, connect) => {
+            desktopSettings.restoreSite = restoreTabs;
+            desktopSettings.autoConnect = connect;
+            desktopSettings.startupAsked = true;
+            Qt.callLater(window.quit);
         }
     }
 

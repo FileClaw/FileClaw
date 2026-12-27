@@ -15,6 +15,7 @@ Item {
     TestFiles { id: files }
     QuitDialog { id: quitPrompt; parent: root }
     ClearPrivateData { id: clearPrompt; parent: root }
+    StartupDialog { id: startupPrompt; parent: root }
     DialogButtons { id: box; width: 700 }
 
     TestCase {
@@ -46,7 +47,7 @@ Item {
         }
 
         function test_realDialogs() {
-            for (const dialog of [quitPrompt, clearPrompt]) {
+            for (const dialog of [quitPrompt, clearPrompt, startupPrompt]) {
                 dialog.open();
                 tryCompare(dialog, "opened", true);
                 const texts = order(dialog.footer);

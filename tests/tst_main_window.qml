@@ -521,6 +521,120 @@ Item {
             tryVerify(() => !app.local.busy);
         }
 
+        // Logging in to a server also logs in the tabs restored for it, but not other tabs.
+        function test_3_restoredTabs() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const settings = findChild(app, "desktopSettings");
+            const trusted = app.trustDirectory;
+            const site = (name, user) => app.browser.save_site("", "", [name, "127.0.0.1", user, root.port, "", root.scratch + "/remote", ""],
+                                                               "file://" + root.fixture + "/client_key", 1, 0);
+            const same = site("Same", files.env("USER"));
+            const other = site("Other", "someone-else");
+            verify(same && other);
+            const restore = () => {
+                app.browser.disconnect();
+                while (app.sessions.length > 1) app.closeSession(app.sessions[1]);
+                settings.tabs = JSON.stringify([same, same, other].map((id, i) => ({ site: id, local: root.scratch + "/local", active: i === 0 })));
+                app.restoreDesktop();
+                tryVerify(() => app.tabsReady && app.sessions.length === 3);
+                verify(app.sessions.every(tab => !tab.net.connected && !tab.net.busy));
+            };
+
+            restore();
+            let [first, second, third] = app.sessions;
+            verify(first.net.connect_site(same, app.trustDirectory));
+            tryVerify(() => second.net.connected && !second.net.busy, 20000);
+            compare(second.net.remotePath, root.scratch + "/remote");
+            compare(app.currentTab, first);
+            verify(!third.net.connected && !third.net.busy && third.waiting);
+
+            // A tab disconnected by hand stays that way.
+            second.net.disconnect();
+            first.net.reconnect();
+            tryVerify(() => first.net.connected && !first.net.busy, 20000);
+            wait(100);
+            verify(!second.net.connected && !second.net.busy);
+
+            // A login that needs an answer opens no dialog from the background.
+            app.trustDirectory = root.scratch + "/trust-once";
+            restore();
+            [first, second, third] = app.sessions;
+            verify(first.net.connect_site(same, app.trustDirectory));
+            tryVerify(() => first.net.hostPrompt.length > 0, 20000);
+            first.net.accept_host(true, false);
+            tryVerify(() => second.net.messageLog.includes("Not logged in automatically"), 20000);
+            verify(first.net.connected && !second.net.connected && !second.net.busy && !second.net.hostPrompt);
+
+            app.trustDirectory = trusted;
+            while (app.sessions.length > 1) app.closeSession(app.sessions[1]);
+            tryVerify(() => first.net.connected && !first.net.busy, 20000);
+        }
+
+        // Quitting with several tabs asks once what the next start should do with them.
+        function test_3_startupQuestion() {
+            const settings = findChild(app, "desktopSettings");
+            const dialog = findChild(app, "startupDialog");
+            const newTab = () => {
+                app.showNormal();
+                app.requestActivate();
+                tryCompare(app, "active", true);
+                tryVerify(() => app.tabsReady);
+                if (app.sessions.length < 2) keyClick(Qt.Key_T, Qt.ControlModifier);
+                compare(app.sessions.length, 2);
+                tryVerify(() => app.tabsReady && !app.local.busy);
+            };
+            const reset = () => {
+                settings.restoreSite = true;
+                settings.autoConnect = false;
+                settings.startupAsked = false;
+            };
+            const ask = () => {
+                app.close();
+                tryCompare(dialog, "opened", true);
+                verify(app.visible);
+            };
+            reset();
+            newTab();
+
+            // Cancel keeps the app open, and the question for next time.
+            ask();
+            dialog.reject();
+            tryCompare(dialog, "visible", false);
+            verify(app.visible && !settings.startupAsked);
+
+            for (const [choice, restore, connect] of [["reopenTabs", true, false], ["reopenAndConnect", true, true], ["startFresh", false, false]]) {
+                reset();
+                newTab();
+                ask();
+                verify(findChild(dialog.contentItem, "reopenTabs").checked);
+                mouseClick(findChild(dialog.contentItem, choice));
+                dialog.accept();
+                tryCompare(app, "visible", false);
+                compare([settings.restoreSite, settings.autoConnect, settings.startupAsked], [restore, connect, true]);
+                compare(settings.tabs.length > 0, restore);
+            }
+
+            // Answered: never again, whatever the choice was.
+            settings.restoreSite = true;
+            newTab();
+            app.close();
+            tryCompare(app, "visible", false);
+            verify(!dialog.visible);
+
+            // The finished queue quits without waiting for an answer.
+            reset();
+            newTab();
+            app.quit(true);
+            tryCompare(app, "visible", false);
+            verify(!settings.startupAsked);
+
+            app.showNormal();
+            app.requestActivate();
+            tryCompare(app, "active", true);
+            app.closeSession(app.sessions[1]);
+            compare(app.sessions.length, 1);
+        }
+
         // Editing a remote file, through every question, up to quitting with unsent changes.
         function test_4_editing() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");

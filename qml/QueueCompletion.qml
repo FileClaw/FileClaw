@@ -17,7 +17,7 @@ QtObject {
         case 3:
         case 6:
             if (pane.completionAction === 6) pane.completionAction = 0;
-            appWindow.quit();
+            appWindow.quit(true);
             break;
         case 4:
             if (!appWindow.desktopServices.runQueueCommand(pane.completionCommand))
