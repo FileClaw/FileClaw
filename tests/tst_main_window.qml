@@ -136,6 +136,44 @@ Item {
             usePane(localBar, localList, app.local, () => app.local.path);
         }
 
+        // The column menu turns the item counts of local folders off and on.
+        function test_1_folderCounts() {
+            const size = () => {
+                const row = localList.model.rowNamed("Movies");
+                return localList.displayText(localList.model.entry(row), 1);
+            };
+            const choose = name => {
+                const header = findChild(localList, "columnHeader");
+                const menu = findChild(header, "columnsMenu");
+                mouseClick(header, 50, 10, Qt.RightButton);
+                tryCompare(menu, "opened", true);
+                waitForRendering(menu.contentItem);
+                for (let i = 0; i < menu.count; ++i)
+                    if (menu.itemAt(i).text === name) mouseClick(menu.itemAt(i));
+                tryCompare(menu, "visible", false);
+            };
+            app.local.navigate(root.scratch + "/local");
+            tryVerify(() => size() === "1 item");
+            choose("Show Number of Items in Folders");
+            compare(size(), "");
+            verify(!findChild(app, "desktopSettings").localFolderCounts);
+
+            // Folders listed while it is off are counted once it is on again.
+            app.local.refresh();
+            wait(200);
+            tryVerify(() => !app.local.busy && !localList.sorting);
+            compare(localList.model.entry(localList.model.rowNamed("Movies")).items, "", "nothing is counted while off");
+            choose("Show Number of Items in Folders");
+            tryVerify(() => size() === "1 item");
+
+            choose("Show Number of Items in Folders");
+            choose("Reset Columns to Defaults");
+            tryVerify(() => size() === "1 item");
+
+            const remoteMenu = findChild(findChild(remoteList, "columnHeader"), "columnsMenu");
+            verify(!remoteMenu.countsFolders);
+        }
+
         // Without a connection there is no remote path to edit, and no other pane steps in.
         function test_2_disconnectedPane() {
             localList.focusList();

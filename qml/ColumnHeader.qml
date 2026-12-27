@@ -23,6 +23,9 @@ Rectangle {
     required property string sortLabel
     property int minimumFlexible: 100
     property alias hiddenColumns: menu.hiddenColumns
+    property alias countsFolders: menu.countsFolders
+    property alias folderCounts: menu.folderCounts
+    signal folderCountsRequested(bool shown)
     property string savedLayout: ""
     signal sortRequested(int column)
     signal layoutReset()
@@ -161,6 +164,7 @@ Rectangle {
         headings: header.headings
         sidePadding: header.sideInset > 0
         automatic: header.automatic
+        onFolderCountsRequested: shown => header.folderCountsRequested(shown)
         onPaddingRequested: padded => header.save({ padded })
         onModeRequested: automatic => {
             if (automatic === header.automatic) return;

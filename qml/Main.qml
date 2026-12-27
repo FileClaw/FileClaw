@@ -191,6 +191,7 @@ Kirigami.ApplicationWindow {
         property alias remoteColumnLayout: remoteFiles.columnLayout
         property alias queueColumnLayout: queue.columnLayout
         property alias localHiddenColumns: localFiles.hiddenColumns
+        property alias localFolderCounts: localFiles.folderCounts
         property alias remoteHiddenColumns: remoteFiles.hiddenColumns
         property alias queueHiddenColumns: queue.hiddenColumns
         property alias localSort: localFiles.sortKey

@@ -205,9 +205,9 @@ Item {
                 const full = header.width;
                 const sizes = header.widths.slice();
                 verify(header.automatic);
-                chooseColumnOption(header, menu, 11);
+                chooseColumnOption(header, menu, 12);
                 verify(!header.automatic);
-                verify(menu.itemAt(11).checked && !menu.itemAt(10).checked);
+                verify(menu.itemAt(12).checked && !menu.itemAt(11).checked);
                 chooseColumnOption(header, menu, 9);
                 compare(header.width, full - 40);
                 compare(header.view.width, header.width);
@@ -218,14 +218,14 @@ Item {
                 pane.columnLayout = saved;
                 compare(header.sideInset, 20);
                 verify(!header.automatic);
-                chooseColumnOption(header, menu, 10);
+                chooseColumnOption(header, menu, 11);
                 verify(header.automatic);
-                verify(menu.itemAt(10).checked && !menu.itemAt(11).checked);
+                verify(menu.itemAt(11).checked && !menu.itemAt(12).checked);
                 verify(header.widths[0] < sizes[0]);
                 mouseDrag(header, header.widths[0] - 3, 10, -20, 0, Qt.LeftButton);
                 verify(!header.automatic);
                 compare(header.sideInset, 20);
-                chooseColumnOption(header, menu, 13);
+                chooseColumnOption(header, menu, 14);
                 verify(header.automatic);
                 compare(header.sideInset, 0);
                 compare(header.widths, sizes);
@@ -237,7 +237,7 @@ Item {
                 const menu = findChild(pane, "columnsMenu");
                 tryCompare(menu, "opened", true);
                 waitForRendering(menu.contentItem);
-                compare(menu.count, 14);
+                compare(menu.count, 15);
                 verify(!menu.itemAt(0).enabled);
                 mouseClick(menu.itemAt(1));
                 tryCompare(pane, "hiddenColumns", 2);
@@ -516,6 +516,10 @@ Item {
             compare(sorter.displayText({ kind: "Folder", bytes: "", items: "1" }, 1), "1 item");
             compare(sorter.displayText({ kind: "Folder", bytes: "", items: "0" }, 1), "0 items");
             compare(sorter.displayText({ kind: "Folder", bytes: "", items: "" }, 1), "");
+            sorter.folderCounts = false;
+            compare(sorter.displayText({ kind: "Folder", bytes: "", items: "8" }, 1), "");
+            compare(sorter.displayText({ kind: "File", bytes: "7", items: "" }, 1), "7 B");
+            sorter.folderCounts = true;
             sorter.nameSort = 0;
             sorter.folderSort = 0;
         }

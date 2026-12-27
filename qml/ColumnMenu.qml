@@ -10,6 +10,10 @@ PaneMenu {
     property int hiddenColumns: 0
     required property bool sidePadding
     required property bool automatic
+    // Only lists that count what folders hold offer to show it.
+    property bool countsFolders: false
+    property bool folderCounts: true
+    signal folderCountsRequested(bool shown)
     signal paddingRequested(bool padded)
     signal modeRequested(bool automatic)
     signal resetRequested()
@@ -62,6 +66,15 @@ PaneMenu {
         checkable: true
         checked: menu.sidePadding
         onTriggered: menu.paddingRequested(checked)
+    }
+    Controls.MenuItem {
+        objectName: "folderCounts"
+        text: qsTr("Show Number of Items in Folders")
+        visible: menu.countsFolders
+        height: visible ? implicitHeight : 0
+        checkable: true
+        checked: menu.folderCounts
+        onTriggered: menu.folderCountsRequested(checked)
     }
     WidthOption { text: qsTr("Automatic Column Widths"); automatic: true }
     WidthOption { text: qsTr("Custom Column Widths"); automatic: false }
