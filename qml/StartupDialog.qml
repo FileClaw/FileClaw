@@ -28,6 +28,14 @@ Controls.Dialog {
         }
         Controls.RadioButton { id: reopen; objectName: "reopenTabs"; text: qsTr("Reopen the tabs") }
         Controls.RadioButton { id: connect; objectName: "reopenAndConnect"; text: qsTr("Reopen the tabs and log in to saved sites") }
+        Controls.Label {
+            Layout.fillWidth: true
+            Layout.leftMargin: connect.contentItem.leftPadding + connect.leftPadding
+            Layout.topMargin: -Kirigami.Units.largeSpacing
+            wrapMode: Text.Wrap
+            opacity: 0.7
+            text: qsTr("Asks at startup for passwords that aren't saved")
+        }
         Controls.RadioButton { id: fresh; objectName: "startFresh"; text: qsTr("Start with one empty tab") }
         Controls.Label {
             Layout.fillWidth: true
