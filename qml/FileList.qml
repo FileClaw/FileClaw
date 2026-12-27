@@ -192,10 +192,6 @@ ColumnLayout {
     property int sizeWidth: 0
     property alias hiddenColumns: header.hiddenColumns
     property alias columnLayout: header.savedLayout
-    // Local lists only: how many entries folders hold, in the Filesize column. Counting
-    // folders on a server would mean listing each of them.
-    property bool folderCounts: true
-    onFolderCountsChanged: countVisible.restart()
     // Remote lists only: names in the Owner/Group column, or numeric IDs when false.
     property bool ownerNames: true
     readonly property var fields: ["name", "bytes", "typeName", "modified", "permissions", ownerNames ? "ownerNames" : "owner"]
@@ -229,7 +225,7 @@ ColumnLayout {
         if (column === 3 && value) return DateFormat.format(value, dateFormat, Qt.locale());
         if (column === 1 && value) return SizeFormat.format(value, sizeFormat, Qt.locale(), false);
         // Local folders and links to them show how many entries they hold.
-        if (column === 1 && folderCounts && row?.items) return itemCount(Number(row.items));
+        if (column === 1 && row?.items) return itemCount(Number(row.items));
         return value;
     }
 
@@ -248,7 +244,7 @@ ColumnLayout {
     Timer {
         interval: 60
         id: countVisible
-        onTriggered: if (fileList.folderCounts) listModel.count_visible(table.topRow, table.bottomRow)
+        onTriggered: listModel.count_visible(table.topRow, table.bottomRow)
     }
     Connections {
         target: table
@@ -576,11 +572,7 @@ ColumnLayout {
         headings: fileList.columns.slice(0, fileList.columnCount)
         defaults: [0, fileList.sizeWidth || 82, fileList.typeWidth || 88, 158, 112, 124]
         minimumFlexible: 140
-        countsFolders: !fileList.remote
-        folderCounts: fileList.folderCounts
-        onFolderCountsRequested: shown => fileList.folderCounts = shown
         onLayoutReset: {
-            fileList.folderCounts = true;
             // Clear widths stored by profiles predating the full column layout.
             fileList.sizeWidth = 0;
             fileList.typeWidth = 0;
