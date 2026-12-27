@@ -11,6 +11,7 @@ Rectangle {
     property int rowCount: rows.length
     property var rowAt: row => rows[row]
     required property var cellText
+    // The rows' font, which the column widths follow.
     property font rowFont: Kirigami.Theme.defaultFont
     property int firstColumnIconWidth: 0
     required property var headings
@@ -187,8 +188,8 @@ Rectangle {
                 z: header.headings.length - index
                 readonly property int column: header.order[index]
                 text: header.headings[column]
-                // The header uses the rows' font, so it lines up with the rows below.
-                font: header.rowFont
+                // Zooming the rows leaves the titles at their normal size.
+                font: Kirigami.Theme.defaultFont
                 width: header.widths[column]
                 visible: width > 0
                 sorted: header.sortColumn === column

@@ -135,12 +135,15 @@ Item {
                 waitForRendering(view, 100);
                 const row = pane === sorter ? view.itemAtCell(Qt.point(0, 0)) : view.itemAtIndex(0);
                 const height = row.height;
+                const headerHeight = header.height;
                 pathField.forceActiveFocus();
                 mouseMove(view, 30, 10);
                 tryCompare(pane.listZoom.pointer, "hovered", true);
                 keyClick(Qt.Key_Plus, Qt.ControlModifier);
                 tryVerify(() => row.height > height);
                 verify(header.rowFont.pointSize > initial);
+                waitForRendering(header, 100);
+                compare(header.height, headerHeight, "the column titles keep their size");
                 keyClick(Qt.Key_Minus, Qt.ControlModifier);
                 compare(header.rowFont.pointSize, initial);
                 keyClick(Qt.Key_Plus, Qt.ControlModifier | Qt.ShiftModifier);
