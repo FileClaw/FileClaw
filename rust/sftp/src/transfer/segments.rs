@@ -8,7 +8,7 @@ use futures_util::{
     stream::{self, FuturesUnordered},
 };
 use russh_sftp::{client::RawSftpSession, protocol::SftpHandle};
-use std::{collections::VecDeque, os::unix::fs::FileExt, time::Duration};
+use std::{collections::VecDeque, os::unix::fs::FileExt};
 
 const MIB: u64 = 1024 * 1024;
 const MAX_RANGES: u64 = 8192;
@@ -557,7 +557,8 @@ async fn process(
         }
         idle.push(reader);
     }
-    let closed = finish_workers(idle, identity).await;
+    let stopped = failure.as_ref().is_some_and(no_reply);
+    let closed = tidy(stopped, finish_workers(idle, identity)).await;
     if let Some(e) = failure {
         checks.record.offset = durable;
         return Err(e);

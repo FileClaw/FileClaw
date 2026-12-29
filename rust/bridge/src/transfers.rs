@@ -3,8 +3,8 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use cxx_qt::{CxxQtType, Threading};
@@ -36,12 +36,18 @@ use fileclaw_core::store::{
 use fileclaw_sftp::local_names;
 use fileclaw_sftp::throttle::Throttle;
 
+/// How long the server may take to answer before a transfer is shown as waiting for it.
+const SILENCE_SHOWN: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub(super) struct Queue {
     store: Option<Arc<Store>>,
     writer: writer::Writer,
     pending_writes: usize,
     active: HashMap<Uuid, Active>,
+    /// Cancelled transfers that still wait for the server before they can tidy up, by the
+    /// session they need for it.
+    unanswered: Vec<(Weak<BrowserSession>, watch::Receiver<bool>)>,
     // Explicit edit requests may run while ordinary queue processing is off.
     requested_edits: HashSet<Uuid>,
     pause_generation: u64,
@@ -125,6 +131,8 @@ struct Active {
     speed: Speed,
     publishing: bool,
     paused: bool,
+    /// The server has owed this transfer's session a reply for a while.
+    waiting: bool,
 }
 
 impl Active {
@@ -184,14 +192,32 @@ impl Queue {
         &mut self,
         session: &Arc<BrowserSession>,
     ) -> Vec<watch::Receiver<bool>> {
-        self.active
+        let active = self
+            .active
             .values_mut()
             .filter(|active| Arc::ptr_eq(&active.session, session))
             .map(|active| {
                 active.cancel();
                 active.completion.clone()
-            })
-            .collect()
+            });
+        let unanswered = self
+            .unanswered
+            .iter()
+            .filter(|(owner, _)| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(session)))
+            .map(|(_, completion)| completion.clone());
+        active.chain(unanswered).collect()
+    }
+
+    /// Take a transfer whose outcome is recorded off the running ones.
+    fn retire(&mut self, id: Uuid) -> Option<Active> {
+        let worker = self.active.remove(&id)?;
+        self.unanswered
+            .retain(|(_, completion)| !*completion.borrow());
+        if !*worker.completion.borrow() {
+            self.unanswered
+                .push((Arc::downgrade(&worker.session), worker.completion.clone()));
+        }
+        Some(worker)
     }
 
     // Finish the borrowed interactive slot before waking ordinary workers.

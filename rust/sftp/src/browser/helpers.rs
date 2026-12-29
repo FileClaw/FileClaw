@@ -1,6 +1,5 @@
 //! Extra transports belong to a single transfer. No cross-tab credential pool.
 use super::*;
-use std::sync::Weak;
 
 #[derive(Debug)]
 pub(crate) struct KeyMismatch;
@@ -65,12 +64,31 @@ impl BrowserSession {
         });
     }
 
+    /// The replies of a new channel, which [`BrowserSession::silence`] looks at while it is open.
+    pub(super) fn watched_channel(&self) -> Arc<Replies> {
+        let replies = Arc::default();
+        let mut channels = self.replies.lock().unwrap();
+        channels.retain(|channel| channel.strong_count() != 0);
+        channels.push(Arc::downgrade(&replies));
+        replies
+    }
+
+    /// How long this server has left transfers without a reply it owes them. With several
+    /// connections at work, the last one to hear anything counts.
+    pub fn silence(&self) -> Option<Duration> {
+        let channels = self.replies.lock().unwrap();
+        let open = channels.iter().filter_map(Weak::upgrade);
+        open.filter_map(|channel| channel.silence()).min()
+    }
+
     pub(crate) fn primary_reader(&self) -> Arc<RawSftpSession> {
         self.sftp.clone()
     }
 
     pub(crate) async fn extra_channel(&self) -> Result<Arc<RawSftpSession>> {
-        Ok(Arc::new(open_raw_session(&self.ssh).await?))
+        Ok(Arc::new(
+            open_transfer_channel(&self.ssh, self.watched_channel()).await?,
+        ))
     }
 
     pub(crate) async fn helper(&self, limit: usize) -> Result<Option<Helper>> {
@@ -108,7 +126,7 @@ impl BrowserSession {
         if !ok {
             return Ok(None);
         }
-        let raw = Arc::new(open_raw_session(&ssh).await?);
+        let raw = Arc::new(open_transfer_channel(&ssh, self.watched_channel()).await?);
         Ok(Some(Helper {
             raw,
             _ssh: ssh,

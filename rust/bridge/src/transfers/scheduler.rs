@@ -213,6 +213,7 @@ impl ffi::ConnectionBrowser {
                 speed: Speed::new(Instant::now()),
                 publishing: false,
                 paused: false,
+                waiting: false,
             },
         );
 
@@ -226,12 +227,25 @@ impl ffi::ConnectionBrowser {
                 });
                 return;
             }
-            let request = match &job.kind {
-                JobKind::File => TransferRequest::File,
-                JobKind::Folder => TransferRequest::ScanTree,
-                JobKind::Member { root, directory, .. } => TransferRequest::TreeMember { root, directory: *directory },
+            let mut transfer = tokio::spawn({
+                let (job, session, control) = (job.clone(), session.clone(), control.clone());
+                async move {
+                    let request = match &job.kind {
+                        JobKind::File => TransferRequest::File,
+                        JobKind::Folder => TransferRequest::ScanTree,
+                        JobKind::Member { root, directory, .. } => TransferRequest::TreeMember { root, directory: *directory },
+                    };
+                    session.transfer(&job.paths, request, job.policy, &control).await
+                }
+            });
+            let mut unanswered = None;
+            let result = tokio::select! {
+                result = &mut transfer => result.context("The transfer ended unexpectedly").and_then(|result| result),
+                () = control.cancel_overdue() => {
+                    unanswered = Some(transfer);
+                    Err(TransferIssue::Cancelled.into())
+                }
             };
-            let result = session.transfer(&job.paths, request, job.policy, &control).await;
             let cancelled = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
                 Some(TransferIssue::Cancelled)));
             let published = matches!(result, Ok(TransferResult::Published(_)));
@@ -254,14 +268,25 @@ impl ffi::ConnectionBrowser {
                     store.finish(id, state)
                 }
             }).await.context("Recording the transfer outcome").and_then(|result| result);
-            completed.send_replace(true);
+            match unanswered {
+                // The session has to stay open until the server has answered.
+                Some(transfer) => {
+                    tokio::spawn(async move {
+                        let _ = transfer.await;
+                        completed.send_replace(true);
+                    });
+                }
+                None => {
+                    completed.send_replace(true);
+                }
+            }
             let direction = match &job.paths {
                 TransferPaths::Upload { .. } => "upload",
                 TransferPaths::Download { .. } => "download",
             };
             let _ = qt_thread.queue(move |mut object| {
                 if object.rust().transfers.active.get(&id).is_none_or(|a| a.attempt != attempt) { return; }
-                let retired = object.as_mut().rust_mut().transfers.active.remove(&id);
+                let retired = object.as_mut().rust_mut().transfers.retire(id);
                 if retired.is_some_and(|worker| worker.interactive) && *object.processing() {
                     object.rust().transfers.resume_workers();
                 }
@@ -344,6 +369,7 @@ impl ffi::ConnectionBrowser {
             }
         }
     }
+
     pub(super) fn check_queue_finished(mut self: Pin<&mut Self>) {
         let pending = self.rust().transfers.pending_writes != 0;
         self.as_mut().rust_mut().transfers.completion_deferred = pending;

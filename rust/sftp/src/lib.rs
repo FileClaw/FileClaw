@@ -21,13 +21,24 @@ pub mod local;
 pub mod local_names;
 pub mod permissions;
 pub mod proxy;
+mod replies;
 pub mod throttle;
 pub mod trace;
 pub mod transfer;
 
+use replies::{Replies, Watched};
 use transfer::{DestinationPolicy, TransferControl, download_file, upload_file};
 
 const HOST: &str = "127.0.0.1";
+
+// A sleeping disk answers only once it is up, which takes 10 to 20 seconds, and a folder
+// that spans several disks may wake them one after another. So a slow reply is no error:
+// the keepalives of `transfer_transport` find out whether the server is gone. These limits
+// only end the wait for a server that is there but never answers.
+const REPLY_LIMIT: Duration = Duration::from_secs(120);
+/// Nobody may be there to start a transfer again, and unlike a file operation in a panel
+/// it can be cancelled at any time.
+const TRANSFER_REPLY_LIMIT: Duration = Duration::from_secs(600);
 
 // Mirror OpenSSH's client order: post-quantum hybrid first, then curve25519,
 // NIST ECDH and finite-field DH for older servers. SHA-1 methods stay off.
@@ -66,6 +77,9 @@ fn transfer_transport() -> client::Config {
     let mut config = client::Config::default();
     config.window_size = 8 * 1024 * 1024;
     config.preferred = ssh_algorithms();
+    // Ends a connection on which nothing at all has arrived for a minute.
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
     config
 }
 
@@ -80,6 +94,7 @@ fn transfer_config(channel_open: Duration) -> russh_sftp::client::Config {
         } else {
             64
         },
+        request_timeout_secs: TRANSFER_REPLY_LIMIT.as_secs(),
         ..Default::default()
     }
 }
@@ -201,7 +216,7 @@ impl client::Handler for HostPin {
 }
 
 pub async fn open_sftp(ssh: &client::Handle<HostPin>) -> Result<SftpSession> {
-    open_session(ssh).await
+    open_session(ssh, Arc::default()).await
 }
 
 /// A low-level SFTP channel, as the browser uses for everything but transfers.
@@ -210,6 +225,22 @@ pub async fn open_raw_sftp(ssh: &client::Handle<HostPin>) -> Result<RawSftpSessi
 }
 
 async fn open_raw_session<H: client::Handler>(ssh: &client::Handle<H>) -> Result<RawSftpSession> {
+    raw_session(ssh, REPLY_LIMIT, Arc::default()).await
+}
+
+/// A low-level channel for one of the connections of a parallel transfer.
+async fn open_transfer_channel<H: client::Handler>(
+    ssh: &client::Handle<H>,
+    replies: Arc<Replies>,
+) -> Result<RawSftpSession> {
+    raw_session(ssh, TRANSFER_REPLY_LIMIT, replies).await
+}
+
+async fn raw_session<H: client::Handler>(
+    ssh: &client::Handle<H>,
+    limit: Duration,
+    replies: Arc<Replies>,
+) -> Result<RawSftpSession> {
     let channel = ssh
         .channel_open_session()
         .await
@@ -218,12 +249,20 @@ async fn open_raw_session<H: client::Handler>(ssh: &client::Handle<H>) -> Result
         .request_subsystem(true, "sftp")
         .await
         .context("Requesting SFTP subsystem")?;
-    let sftp = RawSftpSession::new(channel.into_stream());
+    let config = russh_sftp::client::Config {
+        request_timeout_secs: limit.as_secs(),
+        ..Default::default()
+    };
+    let stream = Watched::new(channel.into_stream(), replies);
+    let sftp = RawSftpSession::new_with_config(stream, config);
     sftp.init().await.context("Initializing SFTP")?;
     Ok(sftp)
 }
 
-async fn open_session<H: client::Handler>(ssh: &client::Handle<H>) -> Result<SftpSession> {
+async fn open_session<H: client::Handler>(
+    ssh: &client::Handle<H>,
+    replies: Arc<Replies>,
+) -> Result<SftpSession> {
     let started = std::time::Instant::now();
     let channel = ssh
         .channel_open_session()
@@ -238,7 +277,7 @@ async fn open_session<H: client::Handler>(ssh: &client::Handle<H>) -> Result<Sft
         .request_subsystem(true, "sftp")
         .await
         .context("Requesting SFTP subsystem")?;
-    SftpSession::new_with_config(channel.into_stream(), config)
+    SftpSession::new_with_config(Watched::new(channel.into_stream(), replies), config)
         .await
         .context("Initializing SFTP")
 }

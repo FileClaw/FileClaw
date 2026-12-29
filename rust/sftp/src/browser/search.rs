@@ -211,10 +211,6 @@ impl BrowserSession {
             _ => (self.sftp.clone(), FOLDERS_SHARED),
         };
         let own = !Arc::ptr_eq(&sftp, &self.sftp);
-        if own {
-            // The last of many requests waits for all those before it.
-            sftp.set_timeout(60);
-        }
         let mut walk = Walk {
             sftp: sftp.clone(),
             at_once,

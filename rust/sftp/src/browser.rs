@@ -12,7 +12,7 @@ use std::net::Ipv6Addr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,14 +25,19 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use crate::errors::{no_reply, tidy};
 use crate::files::{EntryKind, FileChange, owner_from_longname, require_basename};
 use crate::proxy::ProxyKind;
+use crate::replies::Replies;
 use crate::trace::{Level, SessionMark, Trace};
 use crate::transfer::{
     DestinationPolicy, FileStamp, TransferControl, TransferIssue, TransferPaths, TransferRequest,
     TransferResult,
 };
-use crate::{RemoteEntry, finish_listing, open_raw_session, open_session, remote_entry};
+use crate::{
+    REPLY_LIMIT, RemoteEntry, finish_listing, open_raw_session, open_session,
+    open_transfer_channel, remote_entry,
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub struct Endpoint {
@@ -780,6 +785,8 @@ pub struct BrowserSession {
     /// each listing entry's `ls -l` line, which has the owner and group names.
     sftp: Arc<RawSftpSession>,
     transfer_channel: Mutex<Option<Arc<SftpSession>>>,
+    /// The replies owed on each channel that serves transfers.
+    replies: std::sync::Mutex<Vec<Weak<Replies>>>,
     /// The server turned out to run no commands, only SFTP.
     no_shell: AtomicBool,
     identity: SiteIdentity,
@@ -812,34 +819,30 @@ pub struct LinkTarget {
 
 /// Resolve only explicitly selected links. Recursive transfers still skip nested links.
 pub async fn resolve_link(sftp: &RawSftpSession, path: RemotePath) -> Result<LinkTarget> {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        let path = canonicalize(sftp, path)
-            .await
-            .context("Resolving the symbolic link")?;
-        ensure!(
-            path.as_bytes().starts_with(b"/"),
-            "Expected an absolute target path"
-        );
-        let attrs = sftp
-            .lstat(path.clone())
-            .await
-            .context("Reading the link target")?
-            .attrs;
-        let kind = if attrs.file_type().is_dir() {
-            EntryKind::Directory
-        } else if attrs.file_type().is_file() {
-            EntryKind::File
-        } else {
-            bail!("The target is not a regular file or directory");
-        };
-        Ok(LinkTarget {
-            path,
-            kind,
-            size: attrs.size,
-        })
+    let path = canonicalize(sftp, path)
+        .await
+        .context("Resolving the symbolic link")?;
+    ensure!(
+        path.as_bytes().starts_with(b"/"),
+        "Expected an absolute target path"
+    );
+    let attrs = sftp
+        .lstat(path.clone())
+        .await
+        .context("Reading the link target")?
+        .attrs;
+    let kind = if attrs.file_type().is_dir() {
+        EntryKind::Directory
+    } else if attrs.file_type().is_file() {
+        EntryKind::File
+    } else {
+        bail!("The target is not a regular file or directory");
+    };
+    Ok(LinkTarget {
+        path,
+        kind,
+        size: attrs.size,
     })
-    .await
-    .context("Resolving the symbolic link timed out")?
 }
 
 /// Compare the successful mkdir with its refresh before hidden entries are filtered.
@@ -867,6 +870,19 @@ pub fn folder_warning(
         ));
     }
     None
+}
+
+/// Whether a transfer ended for a reason that says nothing about the connection.
+fn decided(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(
+            TransferIssue::Cancelled
+                | TransferIssue::DestinationExists
+                | TransferIssue::EditedFileDeleted
+                | TransferIssue::ReplacementUnavailable
+        )
+    )
 }
 
 impl BrowserSession {
@@ -922,9 +938,7 @@ impl BrowserSession {
         dial.trace
             .clone()
             .scope(async move {
-                let mut config = crate::transfer_transport();
-                config.keepalive_interval = Some(Duration::from_secs(30));
-                config.keepalive_max = 3;
+                let config = crate::transfer_transport();
                 let verifier = HostVerifier::new(&endpoint, &trust_store, &prompts, false);
                 let accepted = verifier.accepted.clone();
                 let trace = dial.trace.session();
@@ -1025,9 +1039,10 @@ impl BrowserSession {
                 trace.trace().log(Level::Info, "Trace:", || {
                     "Authenticated; opening the SFTP channel".to_owned()
                 });
-                let sftp = tokio::time::timeout(Duration::from_secs(15), open_raw_session(&ssh))
+                // Starting the SFTP server reads the user's home folder, which may be asleep.
+                let sftp = tokio::time::timeout(REPLY_LIMIT, open_raw_session(&ssh))
                     .await
-                    .context("Opening the SFTP session timed out after 15 seconds")??;
+                    .context("Opening the SFTP session timed out")??;
                 let fingerprint = accepted
                     .get()
                     .context("The SSH session has no verified host key")?
@@ -1040,6 +1055,7 @@ impl BrowserSession {
                     jump,
                     sftp: Arc::new(sftp),
                     transfer_channel: Mutex::new(None),
+                    replies: Default::default(),
                     no_shell: AtomicBool::new(false),
                     identity: SiteIdentity {
                         endpoint,
@@ -1064,7 +1080,8 @@ impl BrowserSession {
         trace.log(Level::Verbose, "Trace:", || {
             "Opening a transfer channel".to_owned()
         });
-        let opened = tokio::time::timeout(Duration::from_secs(15), open_session(&self.ssh))
+        let opening = open_session(&self.ssh, self.watched_channel());
+        let opened = tokio::time::timeout(REPLY_LIMIT, opening)
             .await
             .context("Connecting the transfer channel timed out")??;
         let sftp = Arc::new(opened);
@@ -1121,16 +1138,7 @@ impl BrowserSession {
                     format!("{verb} \"{from}\" \"{to}\"")
                 });
                 let started = std::time::Instant::now();
-                let sftp = self.transfer_sftp(trace).await?;
-                let mut scan;
-                let control = if matches!(request, TransferRequest::ScanTree) {
-                    scan = control.clone();
-                    scan.scan_channel = Some(self.sftp.clone());
-                    &scan
-                } else {
-                    control
-                };
-                let result = paths.transfer(&sftp, request, policy, control).await;
+                let result = self.run_transfer(paths, request, policy, control).await;
                 match &result {
                     Ok(TransferResult::Published(bytes)) => {
                         trace.log(Level::Info, "Response:", || {
@@ -1143,52 +1151,65 @@ impl BrowserSession {
                             format!("{} entries to transfer", plan.entries.len())
                         })
                     }
-                    Err(error) => trace.log(Level::Warning, "Warning:", || {
-                        format!("Transfer stopped · {}", crate::error_message(error))
-                    }),
-                }
-                if let Err(error) = &result
-                    && !matches!(
-                        error.downcast_ref(),
-                        Some(
-                            TransferIssue::Cancelled
-                                | TransferIssue::DestinationExists
-                                | TransferIssue::EditedFileDeleted
-                                | TransferIssue::ReplacementUnavailable
-                        )
-                    )
-                    && sftp.canonicalize(".").await.is_err()
-                {
-                    let mut channel = self.transfer_channel.lock().await;
-                    if channel
-                        .as_ref()
-                        .is_some_and(|cached| Arc::ptr_eq(cached, &sftp))
-                    {
-                        let _ = sftp.close().await;
-                        *channel = None;
+                    Err(error) if control.is_cancelled() || decided(error) => {
+                        trace.log(Level::Warning, "Warning:", || {
+                            format!("Transfer stopped · {}", crate::error_message(error))
+                        })
                     }
-                    if !control.is_publishing() {
-                        return result.context(TransferIssue::ConnectionInterrupted);
-                    }
-                }
-                if control.is_resuming()
-                    && !control.is_publishing()
-                    && let Err(error) = &result
-                    && !matches!(
-                        error.downcast_ref(),
-                        Some(
-                            TransferIssue::Cancelled
-                                | TransferIssue::DestinationExists
-                                | TransferIssue::EditedFileDeleted
-                                | TransferIssue::ReplacementUnavailable
-                        )
-                    )
-                {
-                    return result.context(TransferIssue::ResumeRejected);
+                    Err(error) => trace.error(&format!(
+                        "{} · {}",
+                        match paths {
+                            TransferPaths::Upload { local, .. } =>
+                                format!("Could not upload {local:?}"),
+                            TransferPaths::Download { remote, .. } =>
+                                format!("Could not download {remote:?}"),
+                        },
+                        crate::error_message(error)
+                    )),
                 }
                 result
             })
             .await
+    }
+
+    async fn run_transfer(
+        &self,
+        paths: &TransferPaths,
+        request: TransferRequest<'_>,
+        policy: DestinationPolicy,
+        control: &TransferControl,
+    ) -> Result<TransferResult> {
+        let sftp = self.transfer_sftp(self.trace.trace()).await?;
+        let mut scan;
+        let control = if matches!(request, TransferRequest::ScanTree) {
+            scan = control.clone();
+            scan.scan_channel = Some(self.sftp.clone());
+            &scan
+        } else {
+            control
+        };
+        let result = paths.transfer(&sftp, request, policy, control).await;
+        if let Err(error) = &result
+            && !decided(error)
+        {
+            if tidy(no_reply(error), sftp.canonicalize(".")).await.is_err() {
+                let mut channel = self.transfer_channel.lock().await;
+                if channel
+                    .as_ref()
+                    .is_some_and(|cached| Arc::ptr_eq(cached, &sftp))
+                {
+                    let _ = sftp.close().await;
+                    *channel = None;
+                }
+                if !control.is_publishing() {
+                    return result.context(TransferIssue::ConnectionInterrupted);
+                }
+            }
+            if control.is_resuming() && !control.is_publishing() {
+                return result.context(TransferIssue::ResumeRejected);
+            }
+        }
+        result
     }
 
     /// List `path`. With `keep_links` an absolute path is listed as named; otherwise the
@@ -1206,7 +1227,7 @@ impl BrowserSession {
                     format!("ls \"{}\"", path.to_string_lossy())
                 });
                 let started = std::time::Instant::now();
-                let listing = tokio::time::timeout(Duration::from_secs(20), async {
+                let listing: Result<_> = async {
                     let actual = match logical_path(&path).filter(|_| keep_links) {
                         Some(logical) => logical,
                         None => canonicalize(&self.sftp, path.clone())
@@ -1231,9 +1252,8 @@ impl BrowserSession {
                         )
                     });
                     Ok((actual, files))
-                })
-                .await
-                .context("Reading the remote folder timed out after 20 seconds")?;
+                }
+                .await;
                 let (actual, files) = match listing {
                     Ok(listing) => listing,
                     Err(error) => {

@@ -110,6 +110,13 @@ impl Trace {
         }
     }
 
+    /// A failure nobody else reports, which every tab shows whatever its level.
+    pub(crate) fn error(&self, text: &str) {
+        if let Some(inner) = &self.inner {
+            (inner.sink)(Level::Warning, "Error:", text.to_owned());
+        }
+    }
+
     /// A line of the server's own directory listing; shown whenever raw listings are on.
     pub fn listing(&self, line: &str) {
         if let Some(inner) = &self.inner

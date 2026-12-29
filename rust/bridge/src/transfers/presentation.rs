@@ -167,6 +167,11 @@ impl Queue {
                 );
                 ("queued", scan_status.as_str())
             }
+            State::Active(_) if active.is_some_and(|active| active.waiting) => {
+                // Sorted by status, a row keeps its place while it waits.
+                phase = Some("Transferring");
+                ("queued", "Waiting for the server")
+            }
             State::Active(_) => ("queued", "Transferring"),
             State::Expanded { .. } => folder_status.as_ref().map_or(
                 ("failed", "Folder entries are unavailable"),
@@ -363,13 +368,20 @@ impl ffi::ConnectionBrowser {
                     .sampled_at
                     .saturating_duration_since(active.started)
                     .as_secs();
-            changed |=
-                active.bytes != bytes || active.publishing != publishing || active.paused != paused;
+            let waiting = active
+                .session
+                .silence()
+                .is_some_and(|silence| silence >= SILENCE_SHOWN);
+            changed |= active.bytes != bytes
+                || active.publishing != publishing
+                || active.paused != paused
+                || active.waiting != waiting;
             active.bytes = bytes;
             active.sampled_at = now;
             active.publishing = publishing;
             newly_paused |= paused && !active.paused;
             active.paused = paused;
+            active.waiting = waiting;
         }
         if newly_paused && !*self.processing() && !self.rust().transfers.requested_edits.is_empty()
         {

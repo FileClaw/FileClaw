@@ -731,6 +731,18 @@ Item {
             verify(queue.queueSaving);
             tryVerify(() => !queue.queueSaving && !queue.transferRows.length);
             compare(finished.count, beforeSkip + 1);
+
+            // A failed transfer says why in its tab's message log, whatever the debug level.
+            const problems = () => queueTab.messageLog.split("\n").filter(line => /^(Error|Warning):/.test(line));
+            compare(problems(), []);
+            const five = scratch + "/five";
+            verify(files.copy(one, five) && files.setMode(remote, 0o555));
+            queue.queue_selection(queueTab, queueLocal, [five], "external", true, "");
+            tryVerify(() => ids("failed").length === 1, 20000, "a locked folder");
+            verify(files.setMode(remote, 0o755));
+            compare(problems().length, 1);
+            verify(problems()[0].startsWith(`Error:    Could not upload "${five}" · `), problems()[0]);
+            verify(problems()[0].endsWith("Permission denied"), problems()[0]);
             queueTab.disconnect();
             files.remove(remote);
         }

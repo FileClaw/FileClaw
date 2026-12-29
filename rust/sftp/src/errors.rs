@@ -1,4 +1,6 @@
 //! Present SFTP failures without changing the typed errors used for recovery.
+use std::time::Duration;
+
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{Status, StatusCode};
 
@@ -24,6 +26,7 @@ fn status_message(status: &Status) -> String {
 pub(crate) fn client_message(error: &SftpError) -> String {
     match error {
         SftpError::Status(status) => status_message(status),
+        SftpError::Timeout => "The server stopped answering".into(),
         _ => error.to_string(),
     }
 }
@@ -36,6 +39,30 @@ fn client_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a 
             .get_ref()?
             .downcast_ref()
     })
+}
+
+/// How long to wait for the replies that tidy up after a server stopped answering.
+const TIDY_LIMIT: Duration = Duration::from_secs(5);
+
+/// Whether the server left a request unanswered for as long as it was allowed to.
+pub(crate) fn no_reply(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(client_error(cause), Some(SftpError::Timeout)))
+}
+
+/// Send a request that tidies up a transfer. If the server has stopped answering, as told
+/// by [`no_reply`], it still gets the request, but not another long wait for its reply.
+pub(crate) async fn tidy<T, E: From<SftpError>>(
+    stopped: bool,
+    request: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    if !stopped {
+        return request.await;
+    }
+    tokio::time::timeout(TIDY_LIMIT, request)
+        .await
+        .unwrap_or_else(|_| Err(SftpError::Timeout.into()))
 }
 
 // Keep the OS explanation, without the numeric errno in the normal log.

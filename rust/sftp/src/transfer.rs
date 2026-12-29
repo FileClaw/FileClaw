@@ -4,6 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use russh_sftp::client::{SftpSession, error::Error as SftpError};
@@ -16,6 +17,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::browser::RemotePath;
+use crate::errors::{no_reply, tidy};
 use crate::files::require_basename;
 
 mod recovery;
@@ -286,6 +288,9 @@ pub enum JournalEvent {
     Publishing,
 }
 
+/// How long a cancelled transfer may take to stop before nobody waits for it any longer.
+const CANCEL_LIMIT: Duration = Duration::from_secs(2);
+
 type Journal = Arc<dyn Fn(JournalEvent) -> Result<()> + Send + Sync>;
 
 /// One control per transfer. After publication starts, pause and cancel are no longer accepted.
@@ -427,7 +432,15 @@ impl TransferControl {
 
     async fn record(&self, event: JournalEvent) -> Result<()> {
         if let Some(journal) = self.journal.clone() {
-            tokio::task::spawn_blocking(move || journal(event)).await??;
+            let state = self.state.clone();
+            tokio::task::spawn_blocking(move || {
+                // Its job may already be over, or even running again.
+                if *state.borrow() == State::Cancelled {
+                    return Err(TransferIssue::Cancelled.into());
+                }
+                journal(event)
+            })
+            .await??;
         }
         Ok(())
     }
@@ -446,6 +459,23 @@ impl TransferControl {
         self.set_if(State::Cancelled, |state| {
             matches!(state, State::Running | State::Pausing | State::Paused)
         })
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.state.borrow() == State::Cancelled
+    }
+
+    /// Returns once this transfer was cancelled and has had time to stop, which it cannot
+    /// while the server does not answer. The caller may then leave it to itself: it can no
+    /// longer publish or record anything, and removes its incomplete file when it can.
+    pub async fn cancel_overdue(&self) {
+        // Nothing follows cancellation, and the sender in `self` keeps the channel open.
+        let _ = self
+            .state
+            .subscribe()
+            .wait_for(|state| *state == State::Cancelled)
+            .await;
+        tokio::time::sleep(CANCEL_LIMIT).await;
     }
 
     /// Bytes streamed into the temporary file. Successful publication is reported separately.
@@ -557,6 +587,7 @@ async fn upload_from(
     if let Err(error) = &result
         && let Some(original) = error.downcast_ref::<uploads::UnsafeWrite>()
         && !control.is_publishing()
+        && !no_reply(error)
     {
         let (session, _) = control.upload.as_ref().unwrap();
         session.log_upload(format!(
@@ -813,8 +844,8 @@ async fn upload_attempt(
     }
     .await;
     // Close even when validation failed. A failed close also prevents publication.
-    let closed = output
-        .shutdown()
+    let stopped = prepared.as_ref().is_err_and(no_reply);
+    let closed = tidy(stopped, output.shutdown())
         .await
         .context("Closing the incomplete remote file");
     drop(output);
@@ -854,12 +885,15 @@ async fn upload_attempt(
         && (error.is::<uploads::UnsafeWrite>()
             || matches!(error.downcast_ref(), Some(TransferIssue::DestinationExists))
             || control.is_publishing()
-            || (saved.is_none() && matches!(error.downcast_ref(), Some(TransferIssue::Cancelled)))
+            || (saved.is_none() && control.is_cancelled())
             || checkpoints
                 .as_ref()
                 .is_none_or(|checkpoint| checkpoint.offset() == 0))
     {
-        if verify_parent && let Err(parent_error) = tree::verify_remote_path(sftp, &directory).await
+        let stopped = no_reply(error);
+        if verify_parent
+            && let Err(parent_error) =
+                tidy(stopped, tree::verify_remote_path(sftp, &directory)).await
         {
             return result.with_context(|| {
                 format!(
@@ -868,7 +902,7 @@ async fn upload_attempt(
                 )
             });
         }
-        if let Err(cleanup) = sftp.remove_file(&partial).await
+        if let Err(cleanup) = tidy(stopped, sftp.remove_file(&partial)).await
             && !matches!(&cleanup, SftpError::Status(status) if status.status_code == StatusCode::NoSuchFile)
         {
             return result.with_context(|| {
@@ -1095,7 +1129,10 @@ async fn download_into(
         )
         .await
     };
-    let closed = input.shutdown().await.context("Closing the remote reader");
+    let stopped = streamed.as_ref().is_err_and(no_reply);
+    let closed = tidy(stopped, input.shutdown())
+        .await
+        .context("Closing the remote reader");
     let unchanged = match (&streamed, &checkpoints) {
         (Ok(_), Some(checkpoint)) => match sftp.symlink_metadata(source).await {
             Ok(current) => remote_identity(&current)
@@ -1108,7 +1145,7 @@ async fn download_into(
     let (bytes, digest) = match streamed.and_then(|bytes| closed.and(unchanged).map(|()| bytes)) {
         Ok(bytes) => bytes,
         Err(error) => {
-            if !matches!(error.downcast_ref(), Some(TransferIssue::Cancelled))
+            if !control.is_cancelled()
                 && checkpoints
                     .as_ref()
                     .is_some_and(|checkpoint| checkpoint.offset() > 0)
@@ -1367,6 +1404,9 @@ fn remote_parent(path: &RemotePath) -> Result<RemotePath> {
     require_basename(name)?;
     Ok(RemotePath::from(parent))
 }
+
+#[cfg(test)]
+mod sleeping_disk;
 
 #[cfg(test)]
 mod tests {
