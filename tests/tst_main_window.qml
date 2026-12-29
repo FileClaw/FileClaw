@@ -563,6 +563,66 @@ Item {
             tryVerify(() => !browser.busy && !app.local.busy);
         }
 
+        // A transfer goes on by itself after its connection was cut.
+        function test_3_remoteTransfersResume() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            let view = findChild(app.contentItem, "transferList");
+            while (!view.bridge) view = view.parent;
+            const queue = view.bridge;
+            const settled = () => browser.connected && !browser.busy;
+            const folder = root.scratch + "/remote/lost";
+            const source = root.scratch + "/source/big";
+            verify(files.makeDirectory(folder) && files.makeDirectory(root.scratch + "/source"));
+            // Numbered lines, so that a gap or a repeated part shows.
+            const lines = Array.from({ length: 6 * 128 * 1024 }, (_, line) => String(line).padStart(7, "0") + "\n");
+            verify(files.write(source, lines.join("")));
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && settled(), 20000);
+            const parts = () => files.entries(folder).filter(name => name.includes(".part")).length;
+            const bytes = row => Number(queue.progressRows[row.id]?.bytes ?? row.bytes);
+
+            verify(queue.apply_transfer_options(true, 1024, 1024, 0, "_", false));
+            tryVerify(() => !queue.queueSaving && queue.speedLimits);
+            browser.clear_message_log();
+            remoteList.droppedEntries([source], "external", "");
+            tryVerify(() => queue.transferRows.some(row => row.category === "queued" && bytes(row) > 2.5 * 1024 * 1024), 20000);
+            compare(parts(), 1);
+            verify(files.cutConnections(root.fixture) > 0);
+            tryVerify(() => browser.reconnectDelay > 0, 5000, "the loss is noticed");
+            compare(queue.transferRows.filter(row => row.category === "failed").length, 0);
+            verify(!queue.transfersRunning);
+            verify(browser.messageLog.includes("Warning:  Connection lost. Reconnecting in 5 seconds"), browser.messageLog);
+            verify(browser.messageLog.includes(`Warning:  The upload of "${source}" was interrupted`), browser.messageLog);
+
+            tryVerify(() => queue.transfersRunning, 15000, "the transfer goes on");
+            compare(browser.reconnectDelay, 0);
+            // It had more than 2 MiB, and none of them are sent again.
+            tryVerify(() => bytes(queue.transferRows.find(row => row.category === "queued") ?? {}) > 2 * 1024 * 1024, 1500, "from where it was");
+            tryVerify(() => files.exists(folder + "/big") && !queue.transfersRunning, 20000);
+            verify(files.read(folder + "/big") === files.read(source), "the same content");
+            compare(parts(), 0);
+            tryVerify(settled);
+            compare(browser.remotePath, folder, "the tab is back in its folder");
+            verify(!browser.messageLog.includes("Error:"), browser.messageLog);
+
+            // Once nothing waits for the connection any more, it is not restored.
+            verify(files.remove(folder + "/big"));
+            remoteList.droppedEntries([source], "external", "");
+            tryVerify(() => queue.transfersRunning, 20000);
+            verify(files.cutConnections(root.fixture) > 0);
+            tryVerify(() => browser.reconnectDelay > 0, 5000);
+            const lost = queue.transferRows.find(row => row.category === "queued");
+            queue.cancel_transfer(lost.id);
+            tryVerify(() => !browser.connected && browser.reconnectDelay === 0, 10000);
+            verify(!browser.busy);
+
+            verify(queue.apply_transfer_options(false, 1000, 100, 0, "_", false));
+            tryVerify(() => !queue.queueSaving);
+            browser.reconnect();
+            tryVerify(settled, 20000);
+        }
+
         // Logging in to a server also logs in the tabs restored for it, but not other tabs.
         function test_3_restoredTabs() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");

@@ -110,10 +110,10 @@ impl Trace {
         }
     }
 
-    /// A failure nobody else reports, which every tab shows whatever its level.
-    pub(crate) fn error(&self, text: &str) {
+    /// Something nobody else reports, which every tab shows whatever its level.
+    pub(crate) fn always(&self, label: &'static str, text: String) {
         if let Some(inner) = &self.inner {
-            (inner.sink)(Level::Warning, "Error:", text.to_owned());
+            (inner.sink)(Level::Warning, label, text);
         }
     }
 

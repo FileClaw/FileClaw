@@ -50,6 +50,15 @@ pub struct SourceIdentity {
     pub local: Option<(u64, u64, i64, i64, i64)>,
 }
 
+/// Whether the file at `path` is named like the incomplete files of transfers.
+pub(crate) fn is_partial_name(path: &[u8]) -> bool {
+    path.rsplit(|byte| *byte == b'/')
+        .next()
+        .and_then(|name| name.strip_prefix(b".fileclaw-"))
+        .and_then(|name| name.strip_suffix(b".part"))
+        .is_some_and(|token| Uuid::try_parse_ascii(token).is_ok())
+}
+
 impl Recovery {
     pub(super) fn filename(&self) -> Result<&[u8]> {
         let name = self
@@ -57,11 +66,10 @@ impl Recovery {
             .rsplit(|byte| *byte == b'/')
             .next()
             .unwrap_or_default();
-        let token = name
-            .strip_prefix(b".fileclaw-")
-            .and_then(|name| name.strip_suffix(b".part"))
-            .context("The incomplete file does not have an app-generated name")?;
-        Uuid::try_parse_ascii(token).context("The incomplete file has an invalid ID")?;
+        ensure!(
+            is_partial_name(name),
+            "The incomplete file does not have an app-generated name"
+        );
         ensure!(
             self.offset > 0 && self.offset <= self.size,
             "The saved offset is out of range"

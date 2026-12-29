@@ -75,12 +75,25 @@ mod ffi {
         fn owner_names(self: &TestFiles, path: &QString) -> QString;
         #[qinvokable]
         fn env(self: &TestFiles, name: &QString) -> QString;
+        /// Cuts every connection to the server from tools/sftp-fixture.sh, which goes on
+        /// accepting new ones. Returns how many there were.
+        #[qinvokable]
+        #[cxx_name = "cutConnections"]
+        fn cut_connections(self: &TestFiles, fixture: &QString) -> i32;
     }
 }
 
 #[derive(Default)]
 pub struct TestFilesRust {
     folders: Vec<tempfile::TempDir>,
+}
+
+fn children(process: &str) -> Vec<String> {
+    std::fs::read_to_string(format!("/proc/{process}/task/{process}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn path(text: &QString) -> std::path::PathBuf {
@@ -204,6 +217,27 @@ impl ffi::TestFiles {
             .filter(|output| output.status.success())
             .map(|output| QString::from(String::from_utf8_lossy(&output.stdout).trim()))
             .unwrap_or_default()
+    }
+
+    fn cut_connections(&self, fixture: &QString) -> i32 {
+        let Ok(server) = std::fs::read_to_string(path(fixture).join("sshd.pid")) else {
+            return 0;
+        };
+        // Each connection has several processes below the server's, and any may hold it.
+        let mut ended = children(server.trim());
+        let connections = ended.len();
+        let mut next = 0;
+        while let Some(process) = ended.get(next) {
+            let below = children(process);
+            ended.extend(below);
+            next += 1;
+        }
+        // Some may end by themselves as soon as another one is gone.
+        let kill = std::process::Command::new("kill")
+            .arg("-KILL")
+            .args(&ended)
+            .status();
+        if kill.is_ok() { connections as i32 } else { 0 }
     }
 
     fn env(&self, name: &QString) -> QString {

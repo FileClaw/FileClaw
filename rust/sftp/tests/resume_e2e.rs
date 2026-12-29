@@ -487,6 +487,119 @@ async fn parallel_upload_recovers_high_range_into_a_new_remote_file() -> Result<
     Ok(())
 }
 
+/// Ends every connection to the server at once. The server goes on accepting new ones.
+fn cut_connections(fixture: &Fixture) -> Result<()> {
+    fn children(process: &str) -> Vec<String> {
+        std::fs::read_to_string(format!("/proc/{process}/task/{process}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    }
+    let server = std::fs::read_to_string(fixture.directory.join("sshd.pid"))?;
+    let mut ended = children(server.trim());
+    ensure!(!ended.is_empty(), "nothing is connected");
+    let mut next = 0;
+    while let Some(process) = ended.get(next) {
+        let below = children(process);
+        ended.extend(below);
+        next += 1;
+    }
+    std::process::Command::new("kill")
+        .arg("-KILL")
+        .args(ended)
+        .status()?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs tools/sftp-fixture.sh"]
+async fn parallel_upload_keeps_its_file_when_the_connection_is_cut() -> Result<()> {
+    use fileclaw_sftp::{
+        throttle::Throttle,
+        transfer::{JournalEvent, ParallelOptions, TransferIssue, TransferPaths, TransferRequest},
+    };
+    use std::sync::{Arc, Mutex};
+    let fixture = Fixture::from_env()?;
+    let session = fixture.browser().await?;
+    let temp = tempfile::tempdir()?;
+    let local = temp.path().join("input");
+    let dir = tempfile::tempdir_in(fixture.directory.join("remote").canonicalize()?)?;
+    let remote = dir.path().join("cut-upload");
+    std::fs::write(&local, content().repeat(2))?;
+    let paths = TransferPaths::Upload {
+        local: local.clone(),
+        remote: remote.as_os_str().as_bytes().into(),
+    };
+    let planned = Arc::new(Mutex::new(Vec::new()));
+    let saved = Arc::new(Mutex::new(None));
+    let (plans, checkpoints) = (planned.clone(), saved.clone());
+    let options = ParallelOptions {
+        workers: 2,
+        range_mib: 1,
+        threshold_mib: 1,
+        ..Default::default()
+    };
+    let throttle = Arc::new(Throttle::default());
+    throttle.set(2 * 1024 * 1024, Duration::from_millis(100));
+    let control = TransferControl::with_journal(move |event| {
+        match event {
+            JournalEvent::PartialPlanned(path) => plans.lock().unwrap().push(path),
+            JournalEvent::Checkpoint(record) => *checkpoints.lock().unwrap() = Some(record),
+            JournalEvent::Publishing => {}
+        }
+        Ok(())
+    })
+    .with_throttle(throttle)
+    .with_upload_workers(session.clone(), options, Arc::default());
+    let cut = async {
+        while saved.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cut_connections(&fixture)
+    };
+    let policy = DestinationPolicy::KeepExisting;
+    let transfer = session.transfer(&paths, TransferRequest::File, policy, &control);
+    let (result, cut) = tokio::join!(transfer, cut);
+    cut?;
+    let error = result.err().context("The upload finished regardless")?;
+    ensure!(
+        matches!(
+            error.downcast_ref(),
+            Some(TransferIssue::ConnectionInterrupted)
+        ),
+        "{error:#}"
+    );
+    let record = saved.lock().unwrap().take().unwrap();
+    ensure!(record.ranges.is_some(), "it was not a parallel upload");
+    // Nothing else was begun, so the file with the checkpoint is the only one.
+    assert_eq!(
+        planned.lock().unwrap().as_slice(),
+        std::slice::from_ref(&record.partial)
+    );
+    let partial = PathBuf::from(std::ffi::OsStr::from_bytes(&record.partial));
+    assert!(partial.exists());
+
+    let session = fixture.browser().await?;
+    let control = TransferControl::with_journal(|_| Ok(()))
+        .resume_from(record.clone())
+        .with_upload_workers(session.clone(), options, Arc::default());
+    session
+        .transfer(&paths, TransferRequest::File, policy, &control)
+        .await?;
+    assert!(std::fs::read(&remote)? == std::fs::read(&local)?);
+    assert!(!partial.exists());
+
+    // Only names of incomplete files are ever removed, and none has to be there.
+    session.remove_partial(&paths, &record.partial).await?;
+    let other = remote.as_os_str().as_bytes();
+    assert!(session.remove_partial(&paths, other).await.is_err());
+    std::fs::write(&partial, b"left behind")?;
+    session.remove_partial(&paths, &record.partial).await?;
+    assert!(!partial.exists() && remote.exists());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "needs tools/sftp-fixture.sh"]
 async fn parallel_upload_compatibility_and_safe_overwrite() -> Result<()> {

@@ -6,9 +6,11 @@ mod permissions;
 pub use permissions::PermissionChange;
 mod search;
 pub use search::{Found, MAX_FOUND, SearchEnd, SearchEvent, SearchOutcome, SearchRequest};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::net::Ipv6Addr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -18,9 +20,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use russh::client;
 use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
+use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 pub use russh_sftp::protocol::SftpString as RemotePath;
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -800,6 +803,11 @@ pub struct SiteIdentity {
 }
 
 impl SiteIdentity {
+    /// Whether `fingerprint` is the host key this site was verified with.
+    pub fn has_key(&self, fingerprint: &str) -> bool {
+        self.fingerprint == fingerprint
+    }
+
     pub fn label(&self) -> String {
         format!("{}@{}", self.endpoint.user, self.endpoint.address())
     }
@@ -882,6 +890,14 @@ fn decided(error: &anyhow::Error) -> bool {
                 | TransferIssue::EditedFileDeleted
                 | TransferIssue::ReplacementUnavailable
         )
+    )
+}
+
+/// Whether a transfer that ended with `error` may go on or start again later.
+fn resumable(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(TransferIssue::ConnectionInterrupted | TransferIssue::ResumeRejected)
     )
 }
 
@@ -1151,25 +1167,69 @@ impl BrowserSession {
                             format!("{} entries to transfer", plan.entries.len())
                         })
                     }
-                    Err(error) if control.is_cancelled() || decided(error) => {
+                    Err(error) if control.is_cancelled() || decided(error) || resumable(error) => {
                         trace.log(Level::Warning, "Warning:", || {
                             format!("Transfer stopped · {}", crate::error_message(error))
                         })
                     }
-                    Err(error) => trace.error(&format!(
-                        "{} · {}",
-                        match paths {
-                            TransferPaths::Upload { local, .. } =>
-                                format!("Could not upload {local:?}"),
-                            TransferPaths::Download { remote, .. } =>
-                                format!("Could not download {remote:?}"),
-                        },
-                        crate::error_message(error)
-                    )),
+                    Err(error) => self.log_failure(paths, error),
                 }
                 result
             })
             .await
+    }
+
+    /// Say in the tab's log that a transfer failed. [`Self::transfer`] does so itself, except
+    /// after a lost connection or a refused resume, which the caller may try again.
+    pub fn log_failure(&self, paths: &TransferPaths, error: &anyhow::Error) {
+        let (verb, source) = paths.described();
+        let reason = crate::error_message(error);
+        self.trace
+            .trace()
+            .always("Error:", format!("Could not {verb} {source} · {reason}"));
+    }
+
+    /// Say in the tab's log that the caller tries a transfer again after `error`.
+    pub fn log_retry(&self, paths: &TransferPaths, error: &anyhow::Error) {
+        let (verb, source) = paths.described();
+        let next = match error.downcast_ref() {
+            Some(TransferIssue::ResumeRejected) => "could not go on and starts again",
+            _ => "was interrupted and will go on when the server is back",
+        };
+        self.trace
+            .trace()
+            .always("Warning:", format!("The {verb} of {source} {next}"));
+    }
+
+    /// Whether the connection has ended. Nothing works on this session any more then.
+    pub fn is_closed(&self) -> bool {
+        self.ssh.is_closed()
+    }
+
+    /// Remove an incomplete file that an earlier attempt at the transfer to `paths` could
+    /// not remove without a connection. It may be gone already.
+    pub async fn remove_partial(&self, paths: &TransferPaths, partial: &[u8]) -> Result<()> {
+        ensure!(
+            crate::transfer::is_partial_name(partial),
+            "The incomplete file does not have an app-generated name"
+        );
+        match paths {
+            TransferPaths::Upload { .. } => {
+                let sftp = self.transfer_sftp(self.trace.trace()).await?;
+                match sftp.remove_file(RemotePath::from(partial)).await {
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::NoSuchFile => {}
+                    removed => removed?,
+                }
+            }
+            TransferPaths::Download { .. } => {
+                match tokio::fs::remove_file(Path::new(OsStr::from_bytes(partial))).await {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    removed => removed?,
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn run_transfer(
@@ -1179,7 +1239,12 @@ impl BrowserSession {
         policy: DestinationPolicy,
         control: &TransferControl,
     ) -> Result<TransferResult> {
-        let sftp = self.transfer_sftp(self.trace.trace()).await?;
+        let sftp = match self.transfer_sftp(self.trace.trace()).await {
+            Err(error) if self.is_closed() => {
+                return Err(error.context(TransferIssue::ConnectionInterrupted));
+            }
+            opened => opened?,
+        };
         let mut scan;
         let control = if matches!(request, TransferRequest::ScanTree) {
             scan = control.clone();

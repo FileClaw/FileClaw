@@ -197,6 +197,16 @@ impl Job {
         self.policy = DestinationPolicy::KeepExisting;
         Ok(())
     }
+    /// Cancel a job that is not running. It may have been waiting to go on.
+    pub fn cancel_waiting(&mut self) {
+        if matches!(self.state, State::Waiting) {
+            let resume = self.resume.take();
+            self.retained_partials
+                .extend(resume.map(|saved| saved.partial));
+            self.state = State::Cancelled;
+        }
+    }
+
     pub fn resume_from_checkpoint(&mut self) -> Result<()> {
         let State::Interrupted {
             checkpoint: Some(checkpoint),

@@ -11,6 +11,7 @@ impl ffi::ConnectionBrowser {
                 proxy,
                 answer,
             } => {
+                self.as_mut().mark_asked();
                 self.as_mut().rust_mut().host_answer = Some(answer);
                 self.as_mut().report(match (proxy, saved_fingerprint.is_some()) {
                     (false, true) => "Host key changed · Authentication blocked pending verification",
@@ -43,6 +44,10 @@ impl ffi::ConnectionBrowser {
                     let scope = serde_json::to_string(&(&options.endpoint, fingerprint)).ok()?;
                     Some((id, QString::from(scope)))
                 });
+                // A saved password is supplied without asking the user.
+                if wallet.is_none() || retry {
+                    self.as_mut().mark_asked();
+                }
                 let (wallet_id, wallet_scope) = wallet.unwrap_or_default();
                 self.as_mut().set_wallet_id(wallet_id);
                 self.as_mut().set_wallet_scope(wallet_scope);

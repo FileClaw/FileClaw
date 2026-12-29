@@ -39,6 +39,36 @@ use fileclaw_sftp::throttle::Throttle;
 /// How long the server may take to answer before a transfer is shown as waiting for it.
 const SILENCE_SHOWN: Duration = Duration::from_secs(3);
 
+/// How often in a row a transfer may lose the connection without getting any further before
+/// it counts as failed. Otherwise a file that brings the server down would do so forever.
+const RETRIES: u32 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Retry {
+    /// The attempts in a row that got no further than `saved`.
+    failures: u32,
+    /// The bytes that the last checkpoint covered.
+    saved: u64,
+    /// Incomplete files that the next attempt removes, as it does not go on from them.
+    left: Vec<Vec<u8>>,
+}
+
+impl Retry {
+    /// The attempt after one that ended with `saved` bytes, if there is to be one.
+    fn next(&self, saved: u64) -> Option<Self> {
+        let failures = if saved > self.saved {
+            1
+        } else {
+            self.failures + 1
+        };
+        (failures <= RETRIES).then_some(Self {
+            failures,
+            saved,
+            left: Vec::new(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     store: Option<Arc<Store>>,
@@ -60,6 +90,8 @@ pub(super) struct Queue {
     /// The folders each folder transfer has put something in, so that only the first file
     /// in each reports the folders above it as changed.
     reported_folders: HashSet<(Uuid, PathBuf)>,
+    /// Transfers that go on by themselves after they lost the connection.
+    retries: HashMap<Uuid, Retry>,
     sessions: HashMap<i32, (Arc<BrowserSession>, SiteLimits)>,
     /// Speed limits shared by every transfer in each direction, across all tabs.
     download_throttle: Arc<Throttle>,
@@ -283,7 +315,15 @@ impl Queue {
     fn connected_to(&self, site: &SiteIdentity) -> bool {
         self.sessions
             .values()
-            .any(|(session, _)| session.identity() == site)
+            .any(|(session, _)| session.identity() == site && !session.is_closed())
+    }
+
+    /// Whether a transfer waits for `site`.
+    pub(super) fn awaits(&self, site: &SiteIdentity) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            let waiting = store.first_waiting(std::iter::once(site), None, |_| Some(()));
+            waiting.is_some()
+        })
     }
 }
 
@@ -718,10 +758,8 @@ impl ffi::ConnectionBrowser {
             active.cancel();
         }
         self.edit_queue(move |job| {
-            if (job.id == id || job.kind.parent() == Some(id))
-                && matches!(job.state, State::Waiting)
-            {
-                job.state = State::Cancelled;
+            if job.id == id || job.kind.parent() == Some(id) {
+                job.cancel_waiting();
             }
         });
     }
@@ -1403,4 +1441,18 @@ fn folder_transfers_report_the_folders_above_each_new_folder_once() {
     // An empty folder is itself the member. A single file reports only its own folder.
     assert_eq!(changed("album", true), ["/srv"]);
     assert_eq!(changed("album/d", false), ["/srv/album"]);
+}
+
+#[test]
+fn transfers_go_on_after_a_lost_connection_while_they_get_further() {
+    let mut retry = Retry::default();
+    for saved in [10, 20, 30, 40, 50] {
+        retry = retry.next(saved).unwrap();
+        assert_eq!((retry.failures, retry.saved), (1, saved));
+    }
+    let retry = retry.next(50).unwrap();
+    assert_eq!(retry.next(50), None, "no further three times");
+    // Without any checkpoint, the first loss counts already.
+    let retry = Retry::default().next(0).and_then(|retry| retry.next(0));
+    assert_eq!(retry.unwrap().next(0), None);
 }

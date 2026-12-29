@@ -27,6 +27,7 @@ pub type DownloadOptions = ParallelOptions;
 use segments::uploads;
 mod tree;
 use recovery::Checkpoints;
+pub(crate) use recovery::is_partial_name;
 pub use recovery::{RangeMap, Recovery, SourceIdentity};
 pub use tree::{TransferRequest, TransferResult, TreeEntry, TreePlan};
 
@@ -98,6 +99,14 @@ mod remote_bytes {
 }
 
 impl TransferPaths {
+    /// The direction and the source, for a message.
+    pub(crate) fn described(&self) -> (&'static str, String) {
+        match self {
+            Self::Upload { local, .. } => ("upload", format!("{local:?}")),
+            Self::Download { remote, .. } => ("download", format!("{remote:?}")),
+        }
+    }
+
     /// The source's and the destination's size and modification time, for a conflict
     /// prompt. A side that cannot be read stays unknown.
     pub async fn stamps(&self, sftp: &SftpSession) -> (FileStamp, FileStamp) {
@@ -461,7 +470,7 @@ impl TransferControl {
         })
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         *self.state.borrow() == State::Cancelled
     }
 
@@ -588,6 +597,8 @@ async fn upload_from(
         && let Some(original) = error.downcast_ref::<uploads::UnsafeWrite>()
         && !control.is_publishing()
         && !no_reply(error)
+        // Without a connection, the writes are fine and a later attempt can go on from them.
+        && sftp.symlink_metadata(&remote_parent(destination)?).await.is_ok()
     {
         let (session, _) = control.upload.as_ref().unwrap();
         session.log_upload(format!(

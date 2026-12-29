@@ -41,6 +41,48 @@ fn client_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a 
     })
 }
 
+/// The proxy works, but could not reach the server.
+#[derive(Debug)]
+pub(crate) struct Unreachable(pub(crate) String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// Whether connecting failed on the way to the server, so that the same attempt may work
+/// later. Anything else, such as a refused login, needs an answer from the user, and trying
+/// it over and over could get this computer blocked.
+pub fn may_connect_later(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<std::io::Error>()
+            || cause.is::<tokio::time::error::Elapsed>()
+            || cause.is::<Unreachable>()
+            || matches!(
+                cause.downcast_ref(),
+                Some(SftpError::Timeout | SftpError::IO(_))
+            )
+            || matches!(
+                cause.downcast_ref(),
+                Some(
+                    russh::Error::IO(_)
+                        | russh::Error::Disconnect
+                        | russh::Error::HUP
+                        | russh::Error::ConnectionTimeout
+                        | russh::Error::KeepaliveTimeout
+                        | russh::Error::InactivityTimeout
+                        | russh::Error::SendError
+                        | russh::Error::RecvError
+                        | russh::Error::Elapsed(_)
+                        | russh::Error::ChannelOpenFailure(_)
+                )
+            )
+    })
+}
+
 /// How long to wait for the replies that tidy up after a server stopped answering.
 const TIDY_LIMIT: Duration = Duration::from_secs(5);
 
@@ -135,6 +177,33 @@ mod tests {
             language_tag: String::new(),
         })
         .into()
+    }
+
+    #[test]
+    fn only_trouble_on_the_way_to_the_server_is_worth_another_attempt() {
+        use anyhow::{Context, anyhow};
+        let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let later: [anyhow::Error; 4] = [
+            anyhow::Error::from(refused()).context("Could not connect to nas:22"),
+            russh::Error::IO(refused()).into(),
+            Err::<(), _>(russh::Error::Disconnect)
+                .context("Connecting to the SSH proxy")
+                .unwrap_err(),
+            anyhow::Error::from(Unreachable("The proxy refused the connection".into()))
+                .context("Connecting"),
+        ];
+        for error in later {
+            assert!(may_connect_later(&error), "{error:#}");
+        }
+        let never = [
+            anyhow!("Authentication failed for \"user\""),
+            russh::Error::UnknownKey.into(),
+            russh::Error::NotAuthenticated.into(),
+            failure(StatusCode::PermissionDenied, "Permission denied"),
+        ];
+        for error in never {
+            assert!(!may_connect_later(&error), "{error:#}");
+        }
     }
 
     #[test]

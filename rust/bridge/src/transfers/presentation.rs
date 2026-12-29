@@ -5,6 +5,7 @@ impl Queue {
         let sites: HashSet<_> = self
             .sessions
             .values()
+            .filter(|(session, _)| !session.is_closed())
             .map(|(session, _)| session.identity())
             .collect();
         let mut folders = HashMap::<Uuid, FolderProgress>::new();
@@ -147,6 +148,9 @@ impl Queue {
         let mut phase = None;
         let (category, status) = match &job.state {
             State::Waiting if active.is_some() => ("queued", "Starting"),
+            State::Waiting if !matching_site && self.retries.contains_key(&job.id) => {
+                ("queued", "Waiting to reconnect")
+            }
             State::Waiting if !matching_site => ("queued", "Waiting for the original site"),
             State::Waiting if job.priority != Priority::Normal => {
                 ("queued", queued_at(job.priority))

@@ -38,6 +38,7 @@ mod messages;
 mod navigation;
 mod qt;
 mod quickconnect;
+mod recovery;
 mod remote_tree;
 mod search;
 mod secret_store;
@@ -103,6 +104,8 @@ mod ffi {
         #[qproperty(bool, stoppable)]
         #[qproperty(bool, connected)]
         #[qproperty(bool, can_reconnect, cxx_name = "canReconnect")]
+        /// Seconds until a lost connection is tried again, or 0 if none is to be restored.
+        #[qproperty(i32, reconnect_delay, cxx_name = "reconnectDelay")]
         #[qproperty(QString, listing)]
         #[qproperty(QVariant, tree_rows, cxx_name = "treeRows")]
         #[qproperty(QString, revision)]
@@ -515,6 +518,18 @@ mod ffi {
         );
         #[qinvokable]
         fn detach_session(self: Pin<&mut ConnectionBrowser>, id: i32);
+        /// Transfers wait for the tab `id`, whose connection is gone.
+        #[qsignal]
+        #[cxx_name = "sessionLost"]
+        fn session_lost(self: Pin<&mut ConnectionBrowser>, id: i32);
+        /// Whether transfers still wait for the connection that `tab` lost.
+        #[qinvokable]
+        unsafe fn awaits_session(self: &ConnectionBrowser, tab: *mut ConnectionBrowser) -> bool;
+        #[qinvokable]
+        fn connection_lost(self: Pin<&mut ConnectionBrowser>);
+        /// Tries once to log in again after `connection_lost`.
+        #[qinvokable]
+        fn restore_connection(self: Pin<&mut ConnectionBrowser>);
         #[qinvokable]
         fn drop_path(self: &ConnectionBrowser, target: &QString) -> QString;
         #[qinvokable]
@@ -872,6 +887,9 @@ pub struct ConnectionBrowserRust {
     stop: Arc<AtomicBool>,
     connected: bool,
     can_reconnect: bool,
+    reconnect_delay: i32,
+    /// The connection to restore for the transfers that need it.
+    lost: Option<recovery::Lost>,
     listing: QString,
     tree_rows: QVariant,
     revision: QString,
@@ -1028,6 +1046,8 @@ impl Default for ConnectionBrowserRust {
             stop: Arc::default(),
             connected: false,
             can_reconnect: false,
+            reconnect_delay: 0,
+            lost: None,
             listing: QString::default(),
             tree_rows: tree.rows(&current_path),
             revision: entries.revision(),
@@ -1171,6 +1191,7 @@ impl ffi::ConnectionBrowser {
         options: ConnectionOptions,
         password: Option<Secret>,
     ) {
+        self.as_mut().stop_reconnecting();
         self.as_mut().rust_mut().last_connection = Some(options.clone());
         self.as_mut().set_can_reconnect(true);
         self.start_connection(options, password);
@@ -1181,6 +1202,7 @@ impl ffi::ConnectionBrowser {
         remembered::clear();
         self.as_mut().rust_mut().pending_remember = None;
         self.as_mut().set_last_saved_site(QString::default());
+        self.as_mut().stop_reconnecting();
         if !*self.connected() && !*self.busy() {
             self.as_mut().rust_mut().last_connection = None;
         }
@@ -1221,8 +1243,9 @@ impl ffi::ConnectionBrowser {
             None => String::new(),
         };
         self.as_mut()
-            .report(format!("Connecting to {}{via}", options.endpoint.address()));
+            .report_attempt(format!("Connecting to {}{via}", options.endpoint.address()));
         let request = self.rust().request;
+        let lost = self.lost_site();
         // An SSH proxy without a password logs in with the agent and key files from Settings.
         let dial = self
             .rust()
@@ -1252,6 +1275,16 @@ impl ffi::ConnectionBrowser {
                 tokio::select! {
                     result = &mut connection => break result,
                     Some(prompt) = prompt_rx.recv() => {
+                        // The user may have trusted this key for the lost connection only.
+                        let prompt = match prompt {
+                            Prompt::HostKey { proxy: false, saved_fingerprint: None, fingerprint, answer, .. }
+                                if lost.as_ref().is_some_and(|site| site.has_key(&fingerprint)) =>
+                            {
+                                let _ = answer.send(TrustDecision::Once);
+                                continue;
+                            }
+                            prompt => prompt,
+                        };
                         // Only the verified session can request its first password.
                         let cached = match &prompt {
                             Prompt::Secret { is_passphrase: false, retry: false, verified_fingerprint: Some(fingerprint), .. }
@@ -1301,6 +1334,7 @@ impl ffi::ConnectionBrowser {
                 object.as_mut().finish_request();
                 match result {
                     Ok(session) => {
+                        object.as_mut().stop_reconnecting();
                         object.as_mut().rust_mut().session = Some(Arc::new(session));
                         object.as_mut().rust_mut().active_site_limit = options.site_limit;
                         object.as_mut().rust_mut().active_upload_workers = options.upload_workers;
@@ -1326,7 +1360,7 @@ impl ffi::ConnectionBrowser {
 
                         object.load(options.remote_start);
                     }
-                    Err(error) => object.report(format!("Error · {}", fileclaw_sftp::error_message(&error))),
+                    Err(error) => object.connection_failed(&error),
                 }
             });
         });
@@ -1342,6 +1376,7 @@ impl ffi::ConnectionBrowser {
             }
             return;
         }
+        self.as_mut().stop_reconnecting();
         self.as_mut().abort_request();
         self.report("Cancelled");
     }
@@ -1350,6 +1385,7 @@ impl ffi::ConnectionBrowser {
         if *self.mutating() {
             return;
         }
+        self.as_mut().stop_reconnecting();
         self.as_mut().disconnect_session();
         self.report("Disconnected");
     }

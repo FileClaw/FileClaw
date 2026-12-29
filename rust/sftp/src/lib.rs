@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 pub mod browser;
 mod errors;
-pub use errors::error_message;
+pub use errors::{error_message, may_connect_later};
 pub mod files;
 pub mod local;
 pub mod local_names;

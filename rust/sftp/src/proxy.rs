@@ -13,6 +13,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use anyhow::{Context, Result, bail, ensure};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::errors::Unreachable;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyKind {
     Http,
@@ -239,13 +241,14 @@ impl Proxy {
                 bail!("The HTTP proxy requires a user name and password")
             }
             Some(407) => bail!("The HTTP proxy rejected the user name or password"),
-            Some(code) => bail!(
+            Some(code) => Err(Unreachable(format!(
                 "The HTTP proxy refused the connection: {}",
                 status_line
                     .trim()
                     .split_once(' ')
                     .map_or(code.to_string(), |(_, rest)| rest.to_owned())
-            ),
+            ))
+            .into()),
             None => bail!("The proxy did not answer as an HTTP proxy"),
         }
     }
@@ -287,7 +290,7 @@ impl Proxy {
         match reply[1] {
             0x5a => Ok(()),
             0x5c | 0x5d => bail!("The SOCKS 4 proxy could not verify the user name"),
-            _ => bail!("The SOCKS 4 proxy refused the connection"),
+            _ => Err(Unreachable("The SOCKS 4 proxy refused the connection".into()).into()),
         }
     }
 
@@ -369,10 +372,11 @@ impl Proxy {
             .context("The SOCKS 5 proxy closed the connection")?;
         ensure!(reply[0] == 5, "The proxy did not answer as a SOCKS 5 proxy");
         if reply[1] != 0 {
-            bail!(
+            return Err(Unreachable(format!(
                 "The SOCKS 5 proxy could not connect: {}",
                 socks5_error(reply[1])
-            );
+            ))
+            .into());
         }
         // Skip the address the proxy bound for the tunnel.
         let length = match reply[3] {

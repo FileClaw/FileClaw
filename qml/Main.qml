@@ -402,7 +402,8 @@ Kirigami.ApplicationWindow {
         target: window.sleepInhibitor
         property: "active"
         value: desktopSettings.preventSleep
-            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.searchPane?.search.running || (tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt)))
+            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.searchPane?.search.running || (tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt)
+                || (tab.net.reconnectDelay > 0 && tab.net.reconnectDelay < 60)))
     }
     Binding {
         target: window.sleepInhibitor
@@ -555,6 +556,9 @@ Kirigami.ApplicationWindow {
         Component.onCompleted: initialize_queue(window.queueDirectory)
         onTransferErrorChanged: if (transferError.length) window.logError(transferError)
         onTransfersRunningChanged: if (!transfersRunning && window.exiting) Qt.callLater(window.close)
+        onSessionLost: serial => {
+            if (!window.exiting) window.sessions.find(tab => tab.serial === serial)?.net.connection_lost();
+        }
         onEditReady: path => {
             if (desktopSettings.watchEdits && !window.fileEditor.watch(path)) {
                 window.logError(qsTr("Could not monitor changes. Reopen the remote file to try again."));
@@ -587,7 +591,8 @@ Kirigami.ApplicationWindow {
         property int proxyGeneration: -1
         // Restored from the last run with a saved site, and not connected since.
         property bool waiting: false
-        // Logging in because another tab did. A background tab never opens a dialog.
+        // Logging in because another tab did, or again after losing the connection. A background
+        // tab never opens a dialog.
         property bool unattended: false
         property string unattendedTicket: ""
         function answerUnattended() {
@@ -605,6 +610,20 @@ Kirigami.ApplicationWindow {
         function stopUnattended() {
             net.cancel();
             net.log_local_message(qsTr("Not logged in automatically because the server needs an answer from you. Use Reconnect to log in."), false);
+        }
+        property Timer reconnect: Timer {
+            interval: session.net.reconnectDelay * 1000
+            repeat: true
+            running: session.net.reconnectDelay > 0 && !session.net.busy
+            onTriggered: {
+                if (!queueOwner.awaits_session(session.net)) {
+                    session.net.disconnect();
+                    return;
+                }
+                window.applyConnectionPreferences(session);
+                session.net.restore_connection();
+                session.unattended = session.net.busy;
+            }
         }
         property Connections walletEvents: Connections {
             target: window.wallet
@@ -826,7 +845,7 @@ Kirigami.ApplicationWindow {
         siteManager.select(tab.profile);
     }
 
-    readonly property bool tabsReady: actionsReady && !startupTarget && (!browser.busy || browser.connected)
+    readonly property bool tabsReady: actionsReady && !startupTarget && (!browser.busy || browser.connected || currentTab.unattended)
         && !browser.mutating && !localFiles.dragging && !remoteFiles.dragging
     Controls.Action {
         id: newTab
@@ -1084,7 +1103,8 @@ Kirigami.ApplicationWindow {
         text: qsTr("Disconnect")
         icon.name: "network-disconnect"
         shortcut: "Ctrl+D"
-        enabled: window.actionsReady && browser.connected && !browser.mutating
+        // Also ends the attempts to restore a lost connection.
+        enabled: window.actionsReady && (browser.connected || browser.reconnectDelay > 0) && !browser.mutating
         onTriggered: browser.disconnect()
     }
     Kirigami.Action {

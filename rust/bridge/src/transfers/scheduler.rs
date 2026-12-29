@@ -45,7 +45,12 @@ impl ffi::ConnectionBrowser {
         };
         let Ok(runtime) = runtime() else { return true };
         let mut sessions = HashMap::new();
+        let mut lost = Vec::new();
         for (serial, (session, cap)) in &self.rust().transfers.sessions {
+            if session.is_closed() {
+                lost.push((*serial, session.clone()));
+                continue;
+            }
             let entry = sessions
                 .entry(session.identity().clone())
                 .or_insert_with(|| (*serial, session.clone(), *cap));
@@ -54,6 +59,23 @@ impl ffi::ConnectionBrowser {
                 entry.0 = *serial;
                 entry.1 = session.clone();
             }
+        }
+        // A transfer on a lost connection ends by itself. Once all have, one tab per site
+        // logs in again for those that wait.
+        lost.sort_by_key(|(serial, _)| *serial);
+        let mut asked = HashSet::new();
+        lost.retain(|(_, session)| {
+            let queue = &self.rust().transfers;
+            !sessions.contains_key(session.identity())
+                && !queue
+                    .active
+                    .values()
+                    .any(|active| Arc::ptr_eq(&active.session, session))
+                && queue.awaits(session.identity())
+                && asked.insert(session.identity().clone())
+        });
+        for (serial, _) in lost {
+            self.as_mut().session_lost(serial);
         }
         if sessions.is_empty() {
             return true;
@@ -149,13 +171,18 @@ impl ffi::ConnectionBrowser {
         } else {
             self.rust().transfers.upload_throttle.clone()
         };
+        let retry = self.as_mut().rust_mut().transfers.retries.remove(&id);
+        let retry = retry.unwrap_or_default();
+        // Going on compares what is there with the source first. Reading all of it again at
+        // the end as well would take longer than to start over after each lost connection.
+        let resumed_by_user = job.resume.is_some() && retry.failures == 0;
         let mut control = TransferControl::with_journal(move |event| journal.record(id, event))
             .with_throttle(throttle)
             .with_download_verification(
                 download
                     && (*self.verify_downloads()
                         || job.conflict.batch.is_none()
-                        || job.resume.is_some()),
+                        || resumed_by_user),
             )
             .with_preallocation(options.preallocate)
             .with_replacement(options.replacement);
@@ -195,6 +222,8 @@ impl ffi::ConnectionBrowser {
         let (completed, completion) = watch::channel(false);
         let attempt = Uuid::new_v4();
         let interactive = !*self.processing();
+        // The paused transfers next to an interactive one would keep a lost connection.
+        let may_retry = !interactive || self.rust().transfers.active.is_empty();
         self.as_mut().rust_mut().transfers.active.insert(
             id,
             Active {
@@ -229,7 +258,23 @@ impl ffi::ConnectionBrowser {
             }
             let mut transfer = tokio::spawn({
                 let (job, session, control) = (job.clone(), session.clone(), control.clone());
+                let (left, store) = (retry.left.clone(), store.clone());
                 async move {
+                    let mut removed = Vec::new();
+                    for partial in left {
+                        if session.remove_partial(&job.paths, &partial).await.is_ok() {
+                            removed.push(partial);
+                        }
+                    }
+                    if !removed.is_empty() {
+                        // If this fails, the job goes on listing files that are gone.
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store.change_job(id, |job| {
+                                job.retained_partials.retain(|partial| !removed.contains(partial));
+                                Ok(())
+                            })
+                        }).await;
+                    }
                     let request = match &job.kind {
                         JobKind::File => TransferRequest::File,
                         JobKind::Folder => TransferRequest::ScanTree,
@@ -246,6 +291,11 @@ impl ffi::ConnectionBrowser {
                     Err(TransferIssue::Cancelled.into())
                 }
             };
+            // Cancelling may be what a transfer was doing when it lost the connection.
+            let result = match result {
+                Err(_) if control.is_cancelled() => Err(TransferIssue::Cancelled.into()),
+                result => result,
+            };
             let cancelled = result.as_ref().is_err_and(|error| matches!(error.downcast_ref(),
                 Some(TransferIssue::Cancelled)));
             let published = matches!(result, Ok(TransferResult::Published(_)));
@@ -257,15 +307,39 @@ impl ffi::ConnectionBrowser {
             // Both sides' size and time, for conditional overwrites and the prompt.
             let stamps = if conflict { Some(session.stamps(&job.paths).await) } else { None };
 
+            let (tab, paths, before) = (session.clone(), job.paths.clone(), job.resume.clone());
             let saved = tokio::task::spawn_blocking(move || match result {
-                Ok(TransferResult::Expanded(tree)) => store.expand(id, tree),
-                Ok(TransferResult::Published(bytes)) => store.finish_with_digest(id, State::Succeeded { bytes }, control.edit_digest()),
+                Ok(TransferResult::Expanded(tree)) => store.expand(id, tree).map(|()| None),
+                Ok(TransferResult::Published(bytes)) => store
+                    .finish_with_digest(id, State::Succeeded { bytes }, control.edit_digest())
+                    .map(|()| None),
                 Err(error) => {
+                    let saved = match store.job(id).map(|job| job.state) {
+                        Some(State::Active(attempt)) => attempt.saved_bytes(),
+                        _ => 0,
+                    };
+                    let next = match error.downcast_ref() {
+                        Some(TransferIssue::ConnectionInterrupted) if may_retry => retry.next(saved),
+                        // What the server kept after a crash may not match the checkpoint.
+                        Some(TransferIssue::ResumeRejected) if retry.failures > 0 => retry.next(0),
+                        _ => None,
+                    };
+                    if let Some(mut next) = next {
+                        let resume = matches!(error.downcast_ref(), Some(TransferIssue::ConnectionInterrupted));
+                        next.left = store.queue_again(id, resume, before)?;
+                        tab.log_retry(&paths, &error);
+                        return Ok(Some(next));
+                    }
+                    if matches!(error.downcast_ref(),
+                        Some(TransferIssue::ConnectionInterrupted | TransferIssue::ResumeRejected))
+                    {
+                        tab.log_failure(&paths, &error);
+                    }
                     let mut state = transfer_failure(error);
                     if let (State::Conflict { source, target, .. }, Some(stamps)) = (&mut state, stamps) {
                         (*source, *target) = stamps;
                     }
-                    store.finish(id, state)
+                    store.finish(id, state).map(|()| None)
                 }
             }).await.context("Recording the transfer outcome").and_then(|result| result);
             match unanswered {
@@ -290,9 +364,15 @@ impl ffi::ConnectionBrowser {
                 if retired.is_some_and(|worker| worker.interactive) && *object.processing() {
                     object.rust().transfers.resume_workers();
                 }
-                if let Err(error) = saved {
-                    object.storage_error(error.context("Could not save the transfer outcome. Review the destination after reopening"));
-                    return;
+                match saved {
+                    Ok(Some(retry)) => {
+                        object.as_mut().rust_mut().transfers.retries.insert(id, retry);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        object.storage_error(error.context("Could not save the transfer outcome. Review the destination after reopening"));
+                        return;
+                    }
                 }
                 if let Some(edit) = deleted_edit {
                     object.as_mut().end_deleted_edit(edit);

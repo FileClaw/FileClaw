@@ -464,6 +464,11 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    /// How many bytes the last checkpoint covers.
+    pub fn saved_bytes(&self) -> u64 {
+        self.checkpoint.as_ref().map_or(0, |saved| saved.offset)
+    }
+
     pub fn from_checkpoint(checkpoint: Option<Recovery>) -> Self {
         Self {
             partial: checkpoint.as_ref().map(|saved| saved.partial.clone()),
@@ -1042,6 +1047,39 @@ impl Store {
         })
     }
 
+    /// Put a running transfer back in the queue, to go on from its last checkpoint. That is
+    /// the one it began with, `before`, if it moved to a new incomplete file and got no
+    /// further. With `resume` false, or without any checkpoint, it starts again. The user's
+    /// decisions about it stay in force. Returns the incomplete files it has no use for.
+    pub fn queue_again(
+        &self,
+        id: Uuid,
+        resume: bool,
+        before: Option<Recovery>,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut left = Vec::new();
+        self.change_job(id, |job| {
+            let State::Active(attempt) = &mut job.state else {
+                anyhow::bail!("Cannot repeat a transfer that is not active");
+            };
+            ensure!(
+                !attempt.publishing,
+                "Cannot repeat a transfer that may have finished"
+            );
+            left.extend(before.as_ref().map(|saved| saved.partial.clone()));
+            left.extend(attempt.partial.take());
+            left.dedup();
+            job.resume = attempt.checkpoint.take().or(before).filter(|_| resume);
+            if let Some(saved) = &job.resume {
+                left.retain(|partial| *partial != saved.partial);
+            }
+            job.retained_partials.extend(left.clone());
+            job.state = State::Waiting;
+            Ok(())
+        })?;
+        Ok(left)
+    }
+
     pub fn finish(&self, id: Uuid, state: State) -> Result<()> {
         self.finish_with_digest(id, state, None)
     }
@@ -1230,6 +1268,94 @@ mod tests {
         assert_eq!(jobs[0].state.partial(), Some(b"old.part".as_slice()));
         assert!(jobs[0].resume.is_none() && !jobs[0].state.restartable());
         assert!(matches!(jobs[1].state, State::Waiting));
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_connection_queues_the_transfer_again_where_it_was() -> Result<()> {
+        use std::slice::from_ref;
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().to_owned())?;
+        let partial = b"/remote/.fileclaw-attempt.part".to_vec();
+        let checkpoint = Recovery {
+            ranges: None,
+            partial: partial.clone(),
+            offset: 10,
+            prefix: [4; 32],
+            source: [5; 32],
+            size: 12,
+            identity: None,
+        };
+        let mut row = job(State::Active(Attempt::default()));
+        row.policy = DestinationPolicy::Replace;
+        let id = row.id;
+        store.edit(|jobs| {
+            jobs.push(row);
+            Ok(())
+        })?;
+        let run = |store: &Store| {
+            store.change_job(id, |job| {
+                job.state = State::Active(Attempt::from_checkpoint(job.resume.clone()));
+                Ok(())
+            })
+        };
+        store.record(id, JournalEvent::PartialPlanned(partial.clone()))?;
+        store.record(id, JournalEvent::Checkpoint(checkpoint.clone()))?;
+        assert!(store.queue_again(id, true, None)?.is_empty());
+        let row = store.job(id).unwrap();
+        assert!(matches!(row.state, State::Waiting));
+        assert!(row.resume == Some(checkpoint) && row.retained_partials.is_empty());
+        assert!(
+            row.policy == DestinationPolicy::Replace,
+            "already agreed to"
+        );
+
+        // Cancelled while it waits: the incomplete file stays known.
+        store.change_job(id, |job| {
+            let mut cancelled = job.clone();
+            cancelled.cancel_waiting();
+            assert!(matches!(cancelled.state, State::Cancelled) && cancelled.resume.is_none());
+            assert_eq!(cancelled.retained_partials.as_slice(), from_ref(&partial));
+            Ok(())
+        })?;
+
+        // A parallel upload goes on in a new file. The old one is of use until that has a
+        // checkpoint of its own.
+        let before = store.job(id).unwrap().resume;
+        let moved = b"/remote/.fileclaw-moved.part".to_vec();
+        run(&store)?;
+        store.record(id, JournalEvent::PartialPlanned(moved.clone()))?;
+        let left = store.queue_again(id, true, before.clone())?;
+        assert_eq!(left, from_ref(&moved));
+        assert!(store.job(id).unwrap().resume == before);
+        run(&store)?;
+        store.record(id, JournalEvent::PartialPlanned(moved.clone()))?;
+        let further = Recovery {
+            partial: moved.clone(),
+            offset: 11,
+            ..before.clone().unwrap()
+        };
+        store.record(id, JournalEvent::Checkpoint(further.clone()))?;
+        assert_eq!(store.queue_again(id, true, before)?, from_ref(&partial));
+        assert!(store.job(id).unwrap().resume.as_ref() == Some(&further));
+
+        // From the start, for example because the server refuses to go on.
+        run(&store)?;
+        let left = store.queue_again(id, false, Some(further))?;
+        assert_eq!(left, from_ref(&moved));
+        let row = store.job(id).unwrap();
+        assert!(matches!(row.state, State::Waiting) && row.resume.is_none());
+        assert_eq!(
+            row.retained_partials,
+            [moved.clone(), partial.clone(), moved]
+        );
+
+        // It may already have replaced the destination.
+        run(&store)?;
+        store.record(id, JournalEvent::PartialPlanned(partial))?;
+        store.record(id, JournalEvent::Publishing)?;
+        assert!(store.queue_again(id, true, None).is_err());
+        assert!(matches!(store.job(id).unwrap().state, State::Active(_)));
         Ok(())
     }
 
