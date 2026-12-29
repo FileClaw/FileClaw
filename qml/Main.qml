@@ -467,14 +467,16 @@ Kirigami.ApplicationWindow {
         window.applyConnectionPreferences();
         window.syncDebugMenu();
         queueOwner.set_momentary_speed(desktopSettings.momentarySpeed);
-        window.syncHidden();
         const saved = browser.restore_tabs(desktopSettings.tabs, desktopSettings.lastSite,
                                             desktopSettings.restoreSite, desktopSettings.autoConnect,
                                             desktopSettings.startupSiteManager);
+        const sites = Array.from(browser.siteRows || []);
         const restored = [firstTab];
+        let front = firstTab;
         for (let i = 0; i < saved.length; ++i) {
             const tab = i ? tabFactory.createObject(window, { serial: ++nextSerial }) : firstTab;
             if (i) restored.push(tab);
+            if (saved[i].active) front = tab;
             tab.openInitialFolder(saved[i].local);
             const recent = saved[i].recent;
             if (recent) {
@@ -486,28 +488,74 @@ Kirigami.ApplicationWindow {
                 tab.profile = saved[i].site;
                 tab.waiting = !!saved[i].site && !saved[i].connect;
             }
-            if (saved[i].connect) startup.push({ tab: tab, site: saved[i].site });
-            if (saved[i].active) startupTarget = tab;
+            if (saved[i].connect) {
+                tab.profile = saved[i].site;
+                // What the tab is called once it is connected, so that the tabs don't move then.
+                tab.label = sites.find(row => row.id === tab.profile)?.label || "";
+                if (tab === front) startup.unshift(tab);
+                else startup.push(tab);
+            }
         }
         sessions = restored;
-        activate(startupTarget);
+        filesystem.setShowHidden(desktopSettings.localHidden);
+        activate(front);
+        openSitesAtStartup = desktopSettings.startupSiteManager;
         continueStartup();
     }
 
+    // Tabs that log in at startup and haven't begun to. All of them do so where they are, without
+    // coming to the front, but one at a time for each server: a host key accepted or a password
+    // entered for the first then counts for the rest.
     property var startup: []
-    property var startupTarget
+    property bool openSitesAtStartup: false
     function continueStartup() {
-        if (!startupTarget || browser.busy || proxyCredentials.proxyPasswordPending) return;
-        const next = startup.shift();
+        if (exiting || proxyCredentials.proxyPasswordPending) return;
+        if (openSitesAtStartup) {
+            openSitesAtStartup = false;
+            siteManager.open();
+        }
+        for (const tab of Array.from(startup)) {
+            if (sessions.some(other => other.starting && serverOf(other) === serverOf(tab))) continue;
+            startup = startup.filter(other => other !== tab);
+            logIn(tab, true);
+        }
+        showQuestion();
+    }
+    // Every login first meets the same SSH proxy, if there is one.
+    function serverOf(tab) {
+        const site = Array.from(browser.siteRows || []).find(row => row.id === tab.profile);
+        return site && desktopSettings.proxyType !== 4 ? site.host + " " + site.port : "";
+    }
+    function logIn(tab, starting) {
+        applyConnectionPreferences(tab);
+        tab.unattended = true;
+        tab.starting = starting;
+        if (!tab.net.connect_site(tab.profile, trustDirectory)) tab.unattended = tab.starting = false;
+    }
+
+    // A login at startup that needs an answer waits until the tab in front is done and nothing
+    // else is open. Then its tab comes to the front to ask, and the previous one returns.
+    property var askingTab: null
+    property var previousTab: null
+    function showQuestion() {
+        if (askingTab !== currentTab) askingTab = previousTab = null;
+        if (exiting || !tabsReady || currentTab.starting) return;
+        const next = sessions.find(tab => tab.asking);
         if (next) {
-            activate(next.tab);
-            if (!browser.connect_site(next.site, trustDirectory)) Qt.callLater(continueStartup);
-        } else {
-            activate(startupTarget);
-            startupTarget = null;
-            if (desktopSettings.startupSiteManager) siteManager.open();
+            const previous = askingTab ? previousTab : currentTab;
+            activate(next);
+            askingTab = next;
+            previousTab = previous;
+        } else if (askingTab) {
+            // The next tab for the same server may be about to ask as well.
+            const server = serverOf(askingTab);
+            if (startup.concat(sessions.filter(tab => tab.starting)).some(tab => serverOf(tab) === server)) return;
+            const previous = previousTab;
+            askingTab = previousTab = null;
+            if (sessions.includes(previous)) activate(previous);
         }
     }
+    onTabsReadyChanged: if (tabsReady) Qt.callLater(showQuestion)
 
     // After a login, restored tabs for the same server log in too, without being opened first.
     function connectWaiting(session) {
@@ -518,9 +566,7 @@ Kirigami.ApplicationWindow {
             if (!tab.waiting || tab.net.busy || tab.net.connected) continue;
             const saved = sites.find(row => row.id === tab.profile);
             if (!saved || ["host", "user", "port"].some(key => saved[key] !== site[key])) continue;
-            applyConnectionPreferences(tab);
-            tab.unattended = true;
-            if (!tab.net.connect_site(tab.profile, trustDirectory)) tab.unattended = false;
+            logIn(tab, false);
         }
     }
 
@@ -594,20 +640,31 @@ Kirigami.ApplicationWindow {
         // Logging in because another tab did, or again after losing the connection. A background
         // tab never opens a dialog.
         property bool unattended: false
+        // One of those logins, at startup: it waits for an answer instead of stopping.
+        property bool starting: false
+        property bool asking: false
         property string unattendedTicket: ""
+        // What the password storage said about that ticket, if it had no password for it.
+        property string unattendedStatus: ""
         function answerUnattended() {
             if (!net.hostPrompt && !net.secretPrompt) return;
             if (window.currentTab === session) {
                 if (net.hostPrompt) hostDialog.open();
-                else window.requestCredentials(net.secretTicket);
+                else window.requestCredentials(net.secretTicket, unattendedTicket === net.secretTicket ? unattendedStatus : "");
             } else if (net.secretPrompt && net.walletId && !net.walletRetry) {
                 unattendedTicket = net.secretTicket;
+                unattendedStatus = "";
                 window.wallet.lookup(window, net.secretTicket, net.walletId, net.walletScope);
             } else {
                 stopUnattended();
             }
         }
         function stopUnattended() {
+            if (starting) {
+                asking = true;
+                Qt.callLater(window.showQuestion);
+                return;
+            }
             net.cancel();
             net.log_local_message(qsTr("Not logged in automatically because the server needs an answer from you. Use Reconnect to log in."), false);
         }
@@ -629,12 +686,12 @@ Kirigami.ApplicationWindow {
             target: window.wallet
             enabled: session.unattended
             function onLookupFinished(ticket, status, password) {
-                if (session.unattendedTicket !== ticket) return;
-                session.unattendedTicket = "";
+                if (session.unattendedTicket !== ticket || session.unattendedStatus) return;
                 if (session.net.secretTicket !== ticket || !session.net.secretPrompt) return;
                 if (status === "found" && session.net.submit_wallet_secret(ticket, password)) return;
+                session.unattendedStatus = status;
                 // Opened meanwhile: ask as usual.
-                if (window.currentTab === session) window.requestCredentials(ticket);
+                if (window.currentTab === session) session.answerUnattended();
                 else session.stopUnattended();
             }
         }
@@ -695,10 +752,13 @@ Kirigami.ApplicationWindow {
                 session.remoteVisits.visit(remotePath);
                 session.remoteHistory = session.remember(session.remoteHistory, remotePath);
             }
+            onAuthenticationFinished: (ticket, success) => window.wallet.authenticationFinished(ticket, success)
             onBusyChanged: if (busy) {
                 session.waiting = false;
+                window.startup = window.startup.filter(tab => tab !== session);
             } else {
-                session.unattended = false;
+                session.unattended = session.starting = session.asking = false;
+                Qt.callLater(window.continueStartup);
                 session.remoteVisits.pending = -1;
                 // After remoteListed, or without one if the folder could not be read.
                 Qt.callLater(session.forgetWanted);
@@ -757,6 +817,13 @@ Kirigami.ApplicationWindow {
             }
         }
         function openInitialFolder(path) {
+            // Before anything is read, so that no list is read twice.
+            if (!disk.busy && !net.busy) {
+                appliedLocalHidden = desktopSettings.localHidden;
+                disk.set_show_hidden(appliedLocalHidden);
+                appliedRemoteHidden = desktopSettings.remoteHidden;
+                net.set_show_hidden(appliedRemoteHidden);
+            }
             initialFolder = path || window.initialLocalPath;
             disk.navigate(initialFolder);
         }
@@ -842,10 +909,14 @@ Kirigami.ApplicationWindow {
                 remoteFiles.restoreSelection(tab.remoteSelection);
             });
         }
+        if (tab.asking) {
+            tab.asking = false;
+            Qt.callLater(tab.answerUnattended);
+        }
         siteManager.select(tab.profile);
     }
 
-    readonly property bool tabsReady: actionsReady && !startupTarget && (!browser.busy || browser.connected || currentTab.unattended)
+    readonly property bool tabsReady: actionsReady && (!browser.busy || browser.connected || currentTab.unattended)
         && !browser.mutating && !localFiles.dragging && !remoteFiles.dragging
     Controls.Action {
         id: newTab
@@ -871,6 +942,7 @@ Kirigami.ApplicationWindow {
         const index = sessions.indexOf(tab);
         if (!closeTab.enabled || index < 0) return;
         const wasCurrent = currentTab === tab;
+        startup = startup.filter(item => item !== tab);
         tab.net.disconnect();
         sessions = sessions.filter(item => item !== tab);
         if (wasCurrent) activate(sessions[Math.min(index, sessions.length - 1)]);
@@ -1664,16 +1736,29 @@ Kirigami.ApplicationWindow {
 
     property string walletLookupTicket: ""
 
-    function requestCredentials(ticket) {
+    // `status` is what the password storage said, if it was asked already.
+    function requestCredentials(ticket, status = "") {
         if (browser.secretTicket !== ticket || browser.secretPrompt.length === 0) return;
         if (browser.walletId.length === 0) {
             openSecret(browser.secretDetails?.rememberedRejected
                        ? qsTr("The server rejected the remembered password. Enter the current password.") : "", false);
         } else if (browser.walletRetry) {
             openSecret(qsTr("The server rejected the saved password. Enter the current password."), true);
+        } else if (status) {
+            openSecretAfterLookup(status);
         } else {
             walletLookupTicket = ticket;
             wallet.lookup(window, ticket, browser.walletId, browser.walletScope);
+        }
+    }
+
+    function openSecretAfterLookup(status) {
+        if (status === "missing") {
+            openSecret(qsTr("No password is saved for this site."), true);
+        } else if (status === "different") {
+            openSecret(qsTr("The saved password is linked to a different verified server key."), true);
+        } else {
+            openSecret(qsTr("The password storage is unavailable or access was declined. Enter the password for this connection."), false);
         }
     }
 
@@ -1692,13 +1777,7 @@ Kirigami.ApplicationWindow {
                 || browser.secretPrompt.length === 0) return;
             window.walletLookupTicket = "";
             if (status === "found" && browser.submit_wallet_secret(ticket, password)) return;
-            if (status === "missing") {
-                window.openSecret(qsTr("No password is saved for this site."), true);
-            } else if (status === "different") {
-                window.openSecret(qsTr("The saved password is linked to a different verified server key."), true);
-            } else {
-                window.openSecret(qsTr("The password storage is unavailable or access was declined. Enter the password for this connection."), false);
-            }
+            window.openSecretAfterLookup(status);
         }
         function onNotice(message) { window.logError(message); }
         function onCleanupFinished(ids) {
@@ -1709,7 +1788,7 @@ Kirigami.ApplicationWindow {
     Connections {
         target: browser
         function onLastSavedSiteChanged() { desktopSettings.lastSite = browser.lastSavedSite; }
-        function onBusyChanged() { if (!browser.busy) { Qt.callLater(window.syncHidden); Qt.callLater(window.continueStartup); } }
+        function onBusyChanged() { if (!browser.busy) Qt.callLater(window.syncHidden); }
         function onHostPromptChanged() {
             if (browser.hostPrompt.length > 0) hostDialog.open();
             else hostDialog.close();
@@ -1721,9 +1800,6 @@ Kirigami.ApplicationWindow {
                 secretDialog.close();
             }
         }
-        function onAuthenticationFinished(ticket, success) {
-            window.wallet.authenticationFinished(ticket, success);
-        }
         function onWalletCleanupChanged() {
             if (siteManager.visible && browser.walletCleanup.length > 0)
                 Qt.callLater(window.removeSavedPasswords);
@@ -1732,6 +1808,7 @@ Kirigami.ApplicationWindow {
 
     Controls.Dialog {
         id: hostDialog
+        objectName: "hostDialog"
         anchors.centerIn: parent
         width: Math.min(window.width - 32, 490)
         readonly property bool changed: browser.savedHostFingerprint.length > 0

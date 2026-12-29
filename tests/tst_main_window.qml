@@ -719,6 +719,75 @@ Item {
             tryVerify(() => first.net.connected && !first.net.busy, 20000);
         }
 
+        // At startup, tabs log in behind the one in front. Only a question brings one to the front.
+        function test_3_restoredTabsLogIn() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const settings = findChild(app, "desktopSettings");
+            const dialog = findChild(app, "hostDialog");
+            const trusted = app.trustDirectory;
+            const site = (name, host) => app.browser.save_site("", "", [name, host, files.env("USER"), root.port, "", root.scratch + "/remote", ""],
+                                                               "file://" + root.fixture + "/client_key", 1, 0);
+            const one = site("One", "127.0.0.1");
+            const two = site("Two", "localhost");
+            verify(one && two);
+            let front = [];
+            const changed = () => front.push(app.sessions.indexOf(app.currentTab));
+            const start = (ids, active) => {
+                while (app.sessions.length > 1) app.closeSession(app.sessions[1]);
+                app.browser.disconnect();
+                tryVerify(() => !app.browser.connected && !app.browser.busy && !app.local.busy);
+                settings.tabs = JSON.stringify(ids.map((id, i) => ({ site: id, local: root.scratch + "/local", active: i === active })));
+                app.restoreDesktop();
+                compare(app.sessions.indexOf(app.currentTab), active);
+                verify(app.tabsReady);
+                front = [];
+            };
+            const connected = () => app.sessions.every(tab => tab.net.connected && !tab.net.busy);
+            const names = () => app.sessions.map(tab => tab.label);
+            settings.autoConnect = true;
+            app.currentTabChanged.connect(changed);
+
+            // The first server is known. Accepting the key of the second one counts for both its tabs.
+            start([one, two, two, one], 0);
+            const expected = names();
+            compare(expected[0], files.env("USER") + "@127.0.0.1:" + root.port);
+            tryCompare(dialog, "opened", true, 20000);
+            compare(front, [1]);
+            app.browser.accept_host(true, true);
+            tryVerify(connected, 20000);
+            tryVerify(() => app.sessions.indexOf(app.currentTab) === 0);
+            compare(front, [1, 0]);
+            verify(!dialog.visible);
+            compare(names(), expected);
+
+            // Nothing to ask: the tab in front stays there.
+            start([one, two, two, one], 2);
+            tryVerify(connected, 20000);
+            wait(100);
+            compare(front, []);
+            compare(names(), expected);
+
+            // The tab in front asks first. Without saving the key, each tab asks for itself.
+            app.trustDirectory = root.scratch + "/trust-startup";
+            start([two, one, two], 1);
+            for (const [index, shown] of [[1, []], [0, [0]], [2, [0, 2]]]) {
+                tryVerify(() => dialog.opened && app.sessions.indexOf(app.currentTab) === index, 20000);
+                compare(front, shown);
+                app.browser.accept_host(true, false);
+                tryCompare(dialog, "visible", false);
+            }
+            tryVerify(connected, 20000);
+            tryVerify(() => app.sessions.indexOf(app.currentTab) === 1);
+            compare(front, [0, 2, 1]);
+
+            app.currentTabChanged.disconnect(changed);
+            app.trustDirectory = trusted;
+            settings.autoConnect = false;
+            start([one], 0);
+            app.browser.connect_site(one, trusted);
+            tryVerify(connected, 20000);
+        }
+
         // Quitting with several tabs asks once what the next start should do with them.
         function test_3_startupQuestion() {
             const settings = findChild(app, "desktopSettings");
