@@ -2256,6 +2256,9 @@ Kirigami.ApplicationWindow {
                                         boundsBehavior: Flickable.StopAtBounds
                                         anchors.fill: parent
                                         clip: true
+                                        // Qt builds rows outside the view in steps. If a new folder list arrives in
+                                        // between, it drops the unfinished row but warns about it when the app exits.
+                                        cacheBuffer: 0
                                         model: Array.from(browser.treeRows || [])
                                         onModelChanged: Qt.callLater(function() {
                                             const index = remoteTree.model.findIndex(row => row.current);
