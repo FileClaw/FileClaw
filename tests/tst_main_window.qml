@@ -521,6 +521,48 @@ Item {
             tryVerify(() => !app.local.busy);
         }
 
+        // A folder shows up in the list it is transferred to, without a manual refresh.
+        function test_3_remoteTransfers() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            const folder = root.scratch + "/remote/transfers";
+            const local = root.scratch + "/local/transfers";
+            const source = root.scratch + "/source/album";
+            const entry = (list, name) => {
+                for (let row = 0; row < list.model.count; ++row)
+                    if (list.model.entry(row).name === name) return list.model.entry(row).entryId;
+                return "";
+            };
+            for (const path of [folder, local, source + "/disc/scans"]) verify(files.makeDirectory(path));
+            for (const name of ["cover.txt", "disc/one.txt", "disc/scans/back.txt"])
+                verify(files.write(source + "/" + name, name));
+            browser.navigate(folder);
+            app.local.navigate(local);
+            tryVerify(() => browser.remotePath === folder && !browser.busy && app.local.path === local && !app.local.busy, 20000);
+
+            remoteList.droppedEntries([source], "external", "");
+            tryVerify(() => files.exists(folder + "/album/disc/scans/back.txt"), 20000);
+            tryVerify(() => entry(remoteList, "album") !== "", 5000, "the uploaded folder is listed");
+            tryVerify(() => !browser.busy);
+
+            remoteList.transferEntries([entry(remoteList, "album")], true);
+            tryVerify(() => files.exists(local + "/album/disc/scans/back.txt"), 20000);
+            tryVerify(() => entry(localList, "album") !== "", 5000, "the downloaded folder is listed");
+
+            // The open folder is inside the uploaded one, and only its subfolders get files.
+            browser.navigate(folder + "/album");
+            tryVerify(() => browser.remotePath === folder + "/album" && !browser.busy, 20000);
+            const more = root.scratch + "/more/album";
+            verify(files.makeDirectory(more + "/bonus/live"));
+            verify(files.write(more + "/bonus/live/two.txt", "two"));
+            remoteList.droppedEntries([more], "external", "..");
+            tryVerify(() => files.exists(folder + "/album/bonus/live/two.txt"), 20000);
+            tryVerify(() => entry(remoteList, "bonus") !== "", 5000, "a new subfolder is listed");
+
+            app.local.navigate(root.scratch + "/local");
+            tryVerify(() => !browser.busy && !app.local.busy);
+        }
+
         // Logging in to a server also logs in the tabs restored for it, but not other tabs.
         function test_3_restoredTabs() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");

@@ -282,7 +282,7 @@ impl ffi::ConnectionBrowser {
                         let store=store.clone();
                         store.with_index(|jobs|object.as_mut().sync_edits(jobs));
                     }
-                    object.as_mut().notify_destination(&job.paths, session.identity());
+                    object.as_mut().notify_destination(&job, session.identity());
                     let serial = object.rust().transfers.sessions.iter()
                         .find(|(_, (registered, _))| Arc::ptr_eq(registered, &session))
                         .map(|(serial, _)| *serial);
@@ -323,32 +323,24 @@ impl ffi::ConnectionBrowser {
         Ok(())
     }
 
-    fn notify_destination(mut self: Pin<&mut Self>, paths: &TransferPaths, site: &SiteIdentity) {
-        match paths {
-            TransferPaths::Upload { remote, .. } => {
-                let folder = std::path::Path::new(std::ffi::OsStr::from_bytes(remote.as_bytes()))
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("/"));
-                let folder = QString::from(folder.to_string_lossy().into_owned());
-                let tabs = self
-                    .rust()
-                    .transfers
-                    .sessions
+    fn notify_destination(mut self: Pin<&mut Self>, job: &Job, site: &SiteIdentity) {
+        let folders = self.as_mut().rust_mut().transfers.changed_folders(job);
+        // Every tab on the site for an upload. The local folders belong to no session.
+        let (remote, serials) = match &job.paths {
+            TransferPaths::Upload { .. } => {
+                let sessions = &self.rust().transfers.sessions;
+                let tabs = sessions
                     .iter()
                     .filter_map(|(id, (tab, _))| (tab.identity() == site).then_some(*id))
-                    .collect::<Vec<_>>();
-                for serial in tabs {
-                    self.as_mut().destination_changed(true, serial, &folder);
-                }
+                    .collect();
+                (true, tabs)
             }
-            TransferPaths::Download { local, .. } => {
-                if let Some(folder) = local.parent() {
-                    self.as_mut().destination_changed(
-                        false,
-                        0,
-                        &QString::from(folder.to_string_lossy().into_owned()),
-                    );
-                }
+            TransferPaths::Download { .. } => (false, vec![0]),
+        };
+        for folder in folders {
+            let folder = QString::from(folder.to_string_lossy().as_ref());
+            for serial in &serials {
+                self.as_mut().destination_changed(remote, *serial, &folder);
             }
         }
     }
@@ -372,7 +364,9 @@ impl ffi::ConnectionBrowser {
                 })
             })
         {
-            self.as_mut().rust_mut().transfers.completion_pending = false;
+            let mut state = self.as_mut().rust_mut();
+            state.transfers.completion_pending = false;
+            state.transfers.reported_folders.clear();
             self.queue_finished();
         }
     }

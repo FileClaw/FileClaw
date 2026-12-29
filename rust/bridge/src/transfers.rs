@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
@@ -50,6 +51,9 @@ pub(super) struct Queue {
     successful_removals: HashSet<Uuid>,
     completion_pending: bool,
     completion_deferred: bool,
+    /// The folders each folder transfer has put something in, so that only the first file
+    /// in each reports the folders above it as changed.
+    reported_folders: HashSet<(Uuid, PathBuf)>,
     sessions: HashMap<i32, (Arc<BrowserSession>, SiteLimits)>,
     /// Speed limits shared by every transfer in each direction, across all tabs.
     download_throttle: Arc<Throttle>,
@@ -83,6 +87,13 @@ struct CachedRow {
     shares_batch: bool,
     category: usize,
     row: QVariant,
+}
+
+fn destination(paths: &TransferPaths) -> &Path {
+    match paths {
+        TransferPaths::Upload { remote, .. } => Path::new(OsStr::from_bytes(remote.as_bytes())),
+        TransferPaths::Download { local, .. } => local,
+    }
 }
 
 /// Whether other jobs share the conflict batch of `job`, so a batch action applies.
@@ -210,6 +221,31 @@ impl Queue {
         self.completion_deferred = false;
         self.pause_edits();
         self.active.values_mut().for_each(Active::cancel);
+    }
+
+    /// The folders whose listing changed when `job` was published. A folder transfer creates
+    /// its folders along with the files, so the first file in each also changes the folders
+    /// above, up to the one the transfer went to.
+    fn changed_folders(&mut self, job: &Job) -> Vec<PathBuf> {
+        let Some(mut folder) = destination(&job.paths).parent() else {
+            return Vec::new();
+        };
+        let mut changed = vec![folder.to_owned()];
+        if let JobKind::Member {
+            folder: transfer,
+            root,
+            ..
+        } = &job.kind
+        {
+            while folder.starts_with(destination(root))
+                && self.reported_folders.insert((*transfer, folder.to_owned()))
+                && let Some(parent) = folder.parent()
+            {
+                folder = parent;
+                changed.push(folder.to_owned());
+            }
+        }
+        changed
     }
 
     fn store(&self) -> Result<&Arc<Store>> {
@@ -1289,4 +1325,56 @@ fn pause_invalidates_editor_writes_still_in_flight() {
     assert!(!queue.requested_edits.contains(&id));
     queue.request_edit(id, queue.pause_generation);
     assert!(queue.requested_edits.contains(&id));
+}
+
+#[test]
+fn folder_transfers_report_the_folders_above_each_new_folder_once() {
+    let site = serde_json::from_value(serde_json::json!({
+        "endpoint": { "host": "127.0.0.1", "port": 22, "user": "fixture" },
+        "fingerprint": "SHA256:fixture"
+    }))
+    .unwrap();
+    let paths = |path: &str| TransferPaths::Upload {
+        local: PathBuf::from("/local").join(path),
+        remote: RemotePath::from("/srv").join(path),
+    };
+    let transfer = Uuid::new_v4();
+    let mut queue = Queue::default();
+    let mut changed = |path: &str, member: bool| {
+        let conflict = ConflictHandling::default();
+        let mut job = waiting_job(&site, paths(path), None, EntryKind::File, conflict);
+        if member {
+            job.kind = JobKind::Member {
+                folder: transfer,
+                root: paths("album"),
+                directory: false,
+            };
+        }
+        let folders = queue.changed_folders(&job);
+        folders
+            .iter()
+            .map(|folder| folder.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        changed("album/disc/scans/a", true),
+        [
+            "/srv/album/disc/scans",
+            "/srv/album/disc",
+            "/srv/album",
+            "/srv"
+        ]
+    );
+    assert_eq!(
+        changed("album/disc/scans/b", true),
+        ["/srv/album/disc/scans"]
+    );
+    assert_eq!(changed("album/cover", true), ["/srv/album"]);
+    assert_eq!(
+        changed("album/live/c", true),
+        ["/srv/album/live", "/srv/album"]
+    );
+    // An empty folder is itself the member. A single file reports only its own folder.
+    assert_eq!(changed("album", true), ["/srv"]);
+    assert_eq!(changed("album/d", false), ["/srv/album"]);
 }
