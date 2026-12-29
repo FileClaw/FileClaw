@@ -680,12 +680,10 @@ impl DialOptions {
             user: proxy.user().to_owned(),
         };
         let address = proxy_endpoint.address();
-        let config = client::Config {
-            keepalive_interval: Some(Duration::from_secs(30)),
-            keepalive_max: 3,
-            preferred: crate::ssh_algorithms(),
-            ..Default::default()
-        };
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(Duration::from_secs(30));
+        config.keepalive_max = 3;
+        config.preferred = crate::ssh_algorithms();
         let verifier = HostVerifier::new(&proxy_endpoint, trust_store, prompts, true);
         if let Some(key) = &self.jump_pin {
             let _ = verifier.accepted.set(key.clone());
@@ -924,11 +922,9 @@ impl BrowserSession {
         dial.trace
             .clone()
             .scope(async move {
-                let config = client::Config {
-                    keepalive_interval: Some(Duration::from_secs(30)),
-                    keepalive_max: 3,
-                    ..crate::transfer_transport()
-                };
+                let mut config = crate::transfer_transport();
+                config.keepalive_interval = Some(Duration::from_secs(30));
+                config.keepalive_max = 3;
                 let verifier = HostVerifier::new(&endpoint, &trust_store, &prompts, false);
                 let accepted = verifier.accepted.clone();
                 let trace = dial.trace.session();

@@ -63,11 +63,10 @@ fn ssh_algorithms() -> russh::Preferred {
 // Keep enough receive credit for a full read pipeline (~4 MiB) while
 // the peer waits for the half-window replenishment to arrive.
 fn transfer_transport() -> client::Config {
-    client::Config {
-        window_size: 8 * 1024 * 1024,
-        preferred: ssh_algorithms(),
-        ..Default::default()
-    }
+    let mut config = client::Config::default();
+    config.window_size = 8 * 1024 * 1024;
+    config.preferred = ssh_algorithms();
+    config
 }
 
 fn transfer_config(channel_open: Duration) -> russh_sftp::client::Config {

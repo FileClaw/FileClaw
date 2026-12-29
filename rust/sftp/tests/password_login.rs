@@ -155,6 +155,14 @@ fn fixture_key(seed: u8) -> PrivateKey {
     PrivateKey::new(Ed25519Keypair::from_seed(&[seed; 32]).into(), "").unwrap()
 }
 
+fn server_config(seed: u8) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    config.keys = vec![fixture_key(seed)];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    Arc::new(config)
+}
+
 async fn attempt(
     endpoint: &Endpoint,
     store: &Path,
@@ -224,12 +232,7 @@ async fn verifies_host_rotation_and_password_authentication_over_loopback() -> R
         let meter = attempts.clone();
         let server = tokio::spawn(async move {
             for seed in [1, 1, 1, 2, 2, 2, 2, 2] {
-                let config = Arc::new(russh::server::Config {
-                    keys: vec![fixture_key(seed)],
-                    auth_rejection_time: Duration::ZERO,
-                    auth_rejection_time_initial: Some(Duration::ZERO),
-                    ..Default::default()
-                });
+                let config = server_config(seed);
                 let (stream, _) = listener.accept().await?;
                 let handler = PasswordServer {
                     attempts: meter.clone(),
@@ -396,12 +399,7 @@ async fn connect_with_preferences(
         channel: None,
     };
     tokio::spawn(async move {
-        let config = Arc::new(russh::server::Config {
-            keys: vec![fixture_key(1)],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let config = server_config(1);
         let (stream, _) = listener.accept().await.unwrap();
         russh::server::run_stream(config, stream, handler)
             .await
