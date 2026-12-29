@@ -104,6 +104,18 @@ async fn search(session: &BrowserSession, request: &SearchRequest) -> Result<Don
     })
 }
 
+/// The fixture allows two channels, and the one of the search before may still be closing.
+async fn search_with_find(session: &BrowserSession, request: &SearchRequest) -> Result<Done> {
+    for _ in 0..40 {
+        let done = search(session, request).await?;
+        if done.command.is_some() == has_shell() {
+            return Ok(done);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    search(session, request).await
+}
+
 #[tokio::test]
 #[ignore = "needs tools/sftp-fixture.sh"]
 async fn both_ways_of_searching_find_the_same_entries() -> Result<()> {
@@ -131,7 +143,7 @@ async fn both_ways_of_searching_find_the_same_entries() -> Result<()> {
 
     let session = session().await?;
     let walked = search(&session, &request(root.path(), false)).await?;
-    let helped = search(&session, &request(root.path(), true)).await?;
+    let helped = search_with_find(&session, &request(root.path(), true)).await?;
     // Again, now that a server without a shell is known to have none.
     let started = Instant::now();
     let again = search(&session, &request(root.path(), true)).await?;
@@ -232,18 +244,13 @@ async fn stopping_ends_the_servers_find() -> Result<()> {
     };
     let outcome = session.search(&slow, stopped, &report).await?;
     ensure!(outcome.end == SearchEnd::Stopped, "{outcome:?}");
-    for _ in 0..100 {
-        if running(&slow.pattern) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(running(&slow.pattern), 0);
-    // Every search frees its channel: the fixture allows only two at a time.
+    // Every search frees its channel, the stopped one as soon as its `find` has ended: the
+    // fixture allows only two at a time.
     let home = std::env::var("SFTP_FIXTURE_DIR")?;
     for _ in 0..3 {
-        let done = search(&session, &request(Path::new(&home), true)).await?;
+        let done = search_with_find(&session, &request(Path::new(&home), true)).await?;
         assert!(done.command.is_some());
     }
+    assert_eq!(running(&slow.pattern), 0);
     Ok(())
 }

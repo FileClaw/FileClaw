@@ -76,18 +76,22 @@ impl<H: client::Handler> Search<'_, H> {
         } else {
             Ok(Attempt::NoShell)
         };
-        // Closing its input also ends a search that is still running. Its output is read until
-        // the server has closed the channel too: unread, it would hold up the connection.
+        // Ending its input also ends a search that is still running. Its output is read until
+        // the server closes the channel: unread, it would hold up the connection. russh passes
+        // on nothing more once this side has closed, not even that the server has too, so this
+        // side closes first only if the server takes too long.
         let closed = tokio::spawn(async move {
-            let close = async {
+            let ended = async {
                 let _ = input.eof().await;
-                let _ = input.close().await;
+                while output.wait().await.is_some() {}
             };
-            tokio::join!(close, async { while output.wait().await.is_some() {} });
+            if tokio::time::timeout(START, ended).await.is_err() {
+                let _ = input.close().await;
+            }
         });
         if !is_stopped(stop) {
             // The server may allow no other channel before this one is gone.
-            let _ = tokio::time::timeout(START, closed).await;
+            let _ = closed.await;
         }
         attempt
     }
