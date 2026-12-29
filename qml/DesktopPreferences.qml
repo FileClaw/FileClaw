@@ -1005,6 +1005,9 @@ EditorDialog {
                                 wrapMode: TextEdit.NoWrap
                                 placeholderText: "ini /usr/bin/kwrite %f"
                                 Accessible.name: qsTr("Custom filetype associations")
+                                // Extensions and commands are no prose. The style would also load its
+                                // spell checker in the background whenever Settings opens.
+                                Kirigami.SpellCheck.enabled: false
                             }
                         }
                         Hint {
