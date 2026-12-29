@@ -171,7 +171,10 @@ Item {
             interval: 100
             repeat: true
             running: editQueue.transfersRunning
-            onTriggered: editQueue.sample_transfer_progress()
+            onTriggered: {
+                editQueue.sample_transfer_progress();
+                editQueue.refresh_transfer_lists();
+            }
         }
         SignalSpy { id: completed; target: editQueue; signalName: "transferCompleted" }
         SignalSpy { id: modified; target: editor; signalName: "modified" }

@@ -99,9 +99,9 @@ pub(super) struct Queue {
     /// Show the speed over the last two seconds instead of the average since the start.
     momentary: bool,
     edits: Registry,
-    /// Jobs changed since the rows were last published. While transfers run, progress
-    /// sampling publishes them, so a burst of small files does not rebuild every row for
-    /// each file.
+    /// Jobs changed since the rows were last published. While transfers run,
+    /// `refresh_transfer_lists` publishes them, so a burst of small files does not rebuild
+    /// every row for each file.
     rows_stale: bool,
     /// The rows last published, the position of each job in them, and how many jobs
     /// share each conflict batch, so progress can replace only the rows of running jobs.

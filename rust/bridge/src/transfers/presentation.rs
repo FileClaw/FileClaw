@@ -1,5 +1,8 @@
 //! Queue rows, progress sampling and publication.
 use super::*;
+/// Rows by job, as `progressRows` publishes them.
+type ProgressRows = QMap<QMapPair_QString_QVariant>;
+
 impl Queue {
     fn rows(&mut self, processing: bool, jobs: &[Job]) -> (QVariant, [QVariant; 3]) {
         let sites: HashSet<_> = self
@@ -94,25 +97,40 @@ impl Queue {
         )
     }
 
+    /// `shown` with the rows of running jobs brought up to date, and whether every one of
+    /// them still fits the lists. A job that has ended keeps its last row, without a speed,
+    /// until the lists are rebuilt: they still have it as waiting.
+    ///
     /// Progress-only ticks never detach either of the full Qt lists.
-    fn refresh_active(&self, processing: bool, store: &Store) -> Option<QVariant> {
-        let mut progress = QMap::<QMapPair_QString_QVariant>::default();
-        for id in self.active.keys() {
-            let (_, category, _) = *self.positions.get(id)?;
-            let job = store.job(*id)?;
-            let (now, row) = self.row(
-                processing,
-                &job,
-                None,
-                &self.batches,
-                self.connected_to(&job.site),
-            );
-            if now != category {
-                return None;
-            }
-            progress.insert(QString::from(id.to_string()), row);
+    fn refresh_active(
+        &self,
+        processing: bool,
+        store: &Store,
+        shown: &ProgressRows,
+    ) -> (ProgressRows, bool) {
+        let mut progress = ProgressRows::default();
+        for (id, row) in shown.iter() {
+            progress.insert_clone(id, &without_speed(row));
         }
-        Some(QVariant::from(&progress))
+        let mut fits = true;
+        for id in self.active.keys() {
+            let row = self.positions.get(id).and_then(|(_, category, _)| {
+                let job = store.job(*id)?;
+                let (now, row) = self.row(
+                    processing,
+                    &job,
+                    None,
+                    &self.batches,
+                    self.connected_to(&job.site),
+                );
+                (now == *category).then_some(row)
+            });
+            match row {
+                Some(row) => progress.insert(QString::from(id.to_string()), row),
+                None => fits = false,
+            }
+        }
+        (progress, fits)
     }
 
     fn row(
@@ -393,23 +411,26 @@ impl ffi::ConnectionBrowser {
             return;
         }
         self.as_mut().update_working();
-        if self.rust().transfers.rows_stale {
-            if !self.as_mut().flush_successes() {
-                self.publish_transfers();
-            }
-        } else if changed {
-            let processing = *self.processing();
-            let store = self.rust().transfers.store.clone();
-            let rows = store.and_then(|store| {
-                self.as_mut()
-                    .rust_mut()
+        // Jobs that started or ended also change the rows shown, before the lists catch up.
+        if (changed || self.rust().transfers.rows_stale)
+            && let Some(store) = self.rust().transfers.store.clone()
+        {
+            let shown = self.progress_rows().value().unwrap_or_default();
+            let (progress, fits) =
+                self.rust()
                     .transfers
-                    .refresh_active(processing, &store)
-            });
-            match rows {
-                Some(progress) => self.set_progress_rows(progress),
-                None => self.publish_transfers(),
+                    .refresh_active(*self.processing(), &store, &shown);
+            if !fits {
+                self.as_mut().rust_mut().transfers.rows_stale = true;
             }
+            self.set_progress_rows(QVariant::from(&progress));
+        }
+    }
+
+    /// Rebuilds the lists if jobs started or ended since the last time.
+    pub(crate) fn refresh_transfer_lists(mut self: Pin<&mut Self>) {
+        if self.rust().transfers.rows_stale && !self.as_mut().flush_successes() {
+            self.publish_transfers();
         }
     }
 
@@ -438,7 +459,7 @@ impl ffi::ConnectionBrowser {
 
     fn set_transfer_groups(mut self: Pin<&mut Self>, rows: QVariant, groups: [QVariant; 3]) {
         let queue = &self.rust().transfers;
-        let mut progress = QMap::<QMapPair_QString_QVariant>::default();
+        let mut progress = ProgressRows::default();
         for id in queue.active.keys() {
             if let Some(&(position, _, _)) = queue.positions.get(id)
                 && let Some(row) = queue.published.get(position)
@@ -453,6 +474,15 @@ impl ffi::ConnectionBrowser {
         self.as_mut().set_successful_transfers(successful);
         self.set_transfer_rows(rows);
     }
+}
+
+/// The row of a job that no longer runs, so that its speed is not added to the total.
+fn without_speed(row: &QVariant) -> QVariant {
+    let mut fields: QMap<QMapPair_QString_QVariant> = row.value().unwrap_or_default();
+    for key in ["speed", "remaining"] {
+        fields.insert(QString::from(key), QVariant::from(&QString::default()));
+    }
+    QVariant::from(&fields)
 }
 
 fn prefix(rows: &QList<QVariant>, length: isize) -> QList<QVariant> {

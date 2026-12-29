@@ -623,6 +623,53 @@ Item {
             tryVerify(settled, 20000);
         }
 
+        // The rows of running transfers change more often than the lists. A file that is done
+        // keeps its row until the lists change, instead of showing up as waiting again.
+        function test_3_remoteTransfersUpdate() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            let view = findChild(app.contentItem, "transferList");
+            while (!view.bridge) view = view.parent;
+            const queue = view.bridge;
+            const folder = root.scratch + "/remote/updates";
+            const source = root.scratch + "/source/updates";
+            verify(files.makeDirectory(folder) && files.makeDirectory(source));
+            const names = Array.from({ length: 60 }, (_, i) => source + "/small" + i);
+            for (const name of names) verify(files.write(name, name));
+            verify(files.makeFile(source + "/big", 3 * 1024 * 1024));
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && !browser.busy, 20000);
+            verify(queue.apply_transfer_options(true, 1024, 1024, 0, "_", false));
+            tryVerify(() => !queue.queueSaving && queue.speedLimits);
+
+            const seen = { updates: 0, lists: 0, lost: 0, kept: 0, speeds: 0 };
+            let shown = [], missing = false;
+            const updated = () => {
+                const rows = queue.progressRows;
+                const now = Object.keys(rows);
+                if (missing) ++seen.lost;
+                missing = shown.some(id => !now.includes(id));
+                shown = now;
+                ++seen.updates;
+                if (now.length > queue.transferLimit) ++seen.kept;
+                seen.speeds = Math.max(seen.speeds, now.filter(id => rows[id].speed).length);
+            };
+            const listed = () => { missing = false; ++seen.lists; };
+            queue.progressRowsChanged.connect(updated);
+            queue.queuedTransfersChanged.connect(listed);
+            remoteList.droppedEntries([source + "/big"].concat(names), "external", "");
+            tryVerify(() => files.exists(folder + "/big") && files.entries(folder).length === 61 && !queue.transfersRunning, 30000);
+            queue.progressRowsChanged.disconnect(updated);
+            queue.queuedTransfersChanged.disconnect(listed);
+            compare(seen.lost, 0, JSON.stringify(seen));
+            verify(seen.kept > 0 && seen.speeds > 0 && seen.speeds <= queue.transferLimit, JSON.stringify(seen));
+            verify(seen.updates > seen.lists, JSON.stringify(seen));
+            compare(queue.transferRows.filter(row => row.category === "queued").length, 0);
+
+            verify(queue.apply_transfer_options(false, 1000, 100, 0, "_", false));
+            tryVerify(() => !queue.queueSaving);
+        }
+
         // Logging in to a server also logs in the tabs restored for it, but not other tabs.
         function test_3_restoredTabs() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");

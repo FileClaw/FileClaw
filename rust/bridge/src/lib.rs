@@ -564,8 +564,13 @@ mod ffi {
         fn stop_transfers(self: Pin<&mut ConnectionBrowser>);
         #[qinvokable]
         fn process_queue(self: Pin<&mut ConnectionBrowser>, processing: bool);
+        /// Update the rows of running transfers. This takes about as long for any queue.
         #[qinvokable]
         fn sample_transfer_progress(self: Pin<&mut ConnectionBrowser>);
+        /// Rebuild the lists if transfers started or ended. This takes longer the longer the
+        /// queue is.
+        #[qinvokable]
+        fn refresh_transfer_lists(self: Pin<&mut ConnectionBrowser>);
         #[qinvokable]
         fn apply_transfer_settings(
             self: Pin<&mut ConnectionBrowser>,

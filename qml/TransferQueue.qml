@@ -90,9 +90,15 @@ ColumnLayout {
     readonly property var layoutRows: rowsIn("queued")
     readonly property var progress: bridge.progressRows ?? null
     function current(row) { return progress?.[row?.id] ?? row; }
-    // Status order only changes when an active row changes phase.
-    readonly property string phases: sortColumn === 5 && progress
-        ? JSON.stringify(Object.keys(progress).map(id => [id, progress[id].phase ?? progress[id].status])) : ""
+    // The status of each running transfer, for sorting by status. Sorting costs time in
+    // proportion to the queue, so this changes only as often as the lists.
+    property string phases: ""
+    function updatePhases() {
+        phases = sortColumn === 5 && progress
+            ? JSON.stringify(Object.keys(progress).map(id => [id, progress[id].phase ?? progress[id].status])) : "";
+    }
+    onLayoutRowsChanged: updatePhases()
+    onSortColumnChanged: updatePhases()
     readonly property int waiting: layoutRows.length
     readonly property string summary: waiting ? qsTr("Queue: %1").arg(waiting) : qsTr("Queue: empty")
     // Bytes per second across active transfers, by direction.
@@ -200,13 +206,24 @@ ColumnLayout {
     spacing: 0
 
     Timer {
-        // Each refresh costs time in proportion to the queue, so very long queues refresh less
-        // often: 250 ms up to 5,000 waiting jobs, then up to once a second at 20,000.
-        // Transfers start as soon as a slot frees up either way; only the rows wait.
-        interval: Math.max(250, Math.min(1000, Math.round(queue.waiting / 20)))
+        // Only running transfers change here, which costs about the same for any queue.
+        interval: 100
         repeat: true
         running: queue.bridge.transfersRunning
         onTriggered: queue.bridge.sample_transfer_progress()
+    }
+    Timer {
+        // Files that started or ended. This costs time in proportion to the queue, so very
+        // long queues do it less often: every 250 ms up to 5,000 waiting jobs, then up to once
+        // a second at 20,000. Transfers start as soon as a slot frees up either way; only the
+        // rows wait.
+        interval: Math.max(250, Math.min(1000, Math.round(queue.waiting / 20)))
+        repeat: true
+        running: queue.bridge.transfersRunning
+        onTriggered: {
+            queue.bridge.refresh_transfer_lists();
+            queue.updatePhases();
+        }
     }
 
     // Keep only IDs. A preceding queue rule may resolve several jobs.

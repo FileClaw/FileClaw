@@ -28,6 +28,10 @@ Item {
             resolved = ["rule", id, action, scope];
         }
         property bool transfersRunning: false
+        property int progressUpdates: 0
+        property int listUpdates: 0
+        function sample_transfer_progress() { ++progressUpdates; }
+        function refresh_transfer_lists() { ++listUpdates; }
         property string transferError: ""
         property var transferRows: [{id: "first", category: "queued", site: "host", source: "/a",
             direction: "Upload", destination: "/b", total: "1", status: "Waiting", priority: "normal",
@@ -1042,6 +1046,38 @@ Item {
             compare(queue.current(first[0]).status, "Scanning folder · 900");
             backend.progressRows = null;
             queue.sortColumn = previous;
+        }
+        // Sorting a long queue takes long as well, so a new status moves a row with the lists.
+        function test_queueSortsRunningByStatus() {
+            const list = findChild(queue, "transferList");
+            const original = backend.transferRows, sort = queue.sortColumn, asc = queue.ascending;
+            const row = (id, status) => Object.assign({}, original[0], { id, status });
+            queue.sortColumn = 5;
+            queue.ascending = true;
+            backend.transferRows = [row("a", "Queued"), row("b", "Queued")];
+            backend.progressRows = { a: row("a", "Transferring") };
+            compare(list.visibleJobs.map(job => job.id), ["a", "b"]);
+            compare(queue.current(list.visibleJobs[0]).status, "Transferring");
+            backend.transfersRunning = true;
+            tryVerify(() => list.visibleJobs[0].id === "b", 5000);
+            backend.transfersRunning = false;
+            backend.progressRows = null;
+            backend.transferRows = original;
+            queue.sortColumn = sort;
+            queue.ascending = asc;
+        }
+        // Running transfers move as smoothly in a long queue, whose lists take long to rebuild.
+        function test_queueProgressInLongQueue() {
+            const original = backend.transferRows;
+            backend.transferRows = Array.from({ length: 20000 }, (_, i) => Object.assign({}, original[0], { id: "job" + i }));
+            backend.progressUpdates = backend.listUpdates = 0;
+            backend.transfersRunning = true;
+            tryVerify(() => backend.progressUpdates >= 3, 5000);
+            compare(backend.listUpdates, 0);
+            tryVerify(() => backend.listUpdates > 0, 5000);
+            verify(backend.progressUpdates > backend.listUpdates);
+            backend.transfersRunning = false;
+            backend.transferRows = original;
         }
         function test_queueSpeedAndDelete() {
             const original = backend.transferRows;

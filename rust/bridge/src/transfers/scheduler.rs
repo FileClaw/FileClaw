@@ -6,7 +6,7 @@ impl ffi::ConnectionBrowser {
     }
 
     /// Start every eligible job, then publish the rows. With `publish_now` false and
-    /// transfers still running, the next progress sample publishes them instead.
+    /// transfers still running, `refresh_transfer_lists` publishes them instead.
     fn dispatch(mut self: Pin<&mut Self>, publish_now: bool) {
         if (*self.processing() || !self.rust().transfers.requested_edits.is_empty())
             && *self.queue_ready()
