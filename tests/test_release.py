@@ -165,16 +165,21 @@ if grep -q snapshot.ubuntu.com "$LOG"; then exit 42; fi
     def test_smoke_checks_window_contents(self):
         with tempfile.TemporaryDirectory() as directory:
             image = pathlib.Path(directory, "test.AppImage")
-            image.write_text('#!/bin/sh\nmkdir squashfs-root\nln -s "$0.run" squashfs-root/AppRun\nln -s "$0.png" sample.png\n')
+            image.write_text('#!/bin/sh\nmkdir -p squashfs-root/usr/lib\nln -s "$0.run" squashfs-root/AppRun\n'
+                             'ln -s "$0.service" squashfs-root/usr/lib/libKF6Service.so.6\nln -s "$0.png" sample.png\n')
             image.chmod(0o700)
             app = pathlib.Path(str(image) + ".run")
             pathlib.Path(str(image) + ".png").symlink_to(pathlib.Path("screenshots/main-window.png").resolve())
-            for command, valid in [
-                ("exit 0", False),
-                ('echo invalid > "$FILECLAW_SNAPSHOT"', False),
-                ('cp sample.png "$FILECLAW_SNAPSHOT"', True),
+            library = pathlib.Path(str(image) + ".service")
+            for command, cache, valid in [
+                ("exit 0", "fileclaw", False),
+                ('echo invalid > "$FILECLAW_SNAPSHOT"', "fileclaw", False),
+                ('cp sample.png "$FILECLAW_SNAPSHOT"', "fileclaw", True),
+                # The desktop's own program cache, which the AppImage must not share.
+                ('cp sample.png "$FILECLAW_SNAPSHOT"', "ksycoca6", False),
             ]:
-                with self.subTest(command=command):
+                with self.subTest(command=command, cache=cache):
+                    library.write_bytes(b"\0" + cache.encode() + b"\0")
                     app.write_text("#!/bin/sh\n" + command + "\n")
                     app.chmod(0o700)
                     result = subprocess.run(["bash", "tools/smoke-appimage.sh", image], check=False)

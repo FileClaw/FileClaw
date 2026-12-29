@@ -104,15 +104,31 @@ package() {
 
     # What Qt loads by name at run time, so no import scanner finds it: the
     # KDE desktop style for Qt Quick Controls and Kirigami, the Breeze style
-    # it draws with, and Plasma's platform theme with its file dialog. linuxdeploy then adds the
+    # it draws with, Plasma's platform theme with its file dialog, and the KIO
+    # plugin that lists folders in that dialog. linuxdeploy then adds the
     # libraries they need.
     copy_from_qt "$qt_qml/org/kde/desktop" "$appdir/usr/qml/org/kde/desktop"
     copy_from_qt "$qt_qml/org/kde/qqc2desktopstyle" "$appdir/usr/qml/org/kde/qqc2desktopstyle"
     copy_from_qt "$qt_plugins/kf6/kwindowsystem" "$appdir/usr/plugins/kf6/kwindowsystem"
     copy_from_qt "$qt_plugins/kf6/kirigami" "$appdir/usr/plugins/kf6/kirigami"
+    copy_from_qt "$qt_plugins/kf6/kio/kio_file.so" "$appdir/usr/plugins/kf6/kio/kio_file.so"
     copy_from_qt "$qt_plugins/platformthemes/KDEPlasmaPlatformTheme6.so" \
         "$appdir/usr/plugins/platformthemes/KDEPlasmaPlatformTheme6.so"
     copy_from_qt "$qt_plugins/styles/breeze6.so" "$appdir/usr/plugins/styles/breeze6.so"
+    # KDE's list of installed programs is a cache file in ~/.cache, named the
+    # same for every version of KDE Frameworks. The version in here cannot read
+    # what a newer desktop writes, and then finds no program for View/Edit. So
+    # its copy of the library gets a file name of its own, of the same length.
+    # KDESYCOCA would do that too, but every program started from here inherits it.
+    # linuxdeploy keeps a library that is already in place.
+    local service=$appdir/usr/lib/libKF6Service.so.6
+    install -Dm644 "$("$QMAKE" -query QT_INSTALL_LIBS)/libKF6Service.so.6" "$service"
+    if [[ $(LC_ALL=C grep -aoF ksycoca6 "$service" | wc -l) != 1 ]]; then
+        echo "The name of KDE's program cache is not where it was in libKF6Service." >&2
+        exit 1
+    fi
+    LC_ALL=C sed -i 's/ksycoca6/fileclaw/' "$service"
+
     # The Wayland platform's own plugins, which linuxdeploy-plugin-qt does
     # not know to add for Qt 6.10's single Wayland plugin.
     local dir
@@ -141,6 +157,7 @@ package() {
     "$tools/linuxdeploy-x86_64.AppImage" --appdir "$appdir" \
         --deploy-deps-only "$appdir/usr/qml/org/kde" \
         --deploy-deps-only "$appdir/usr/plugins/kf6" \
+        --deploy-deps-only "$appdir/usr/plugins/kf6/kio" \
         --deploy-deps-only "$appdir/usr/plugins/platformthemes" \
         --deploy-deps-only "$appdir/usr/plugins/styles" \
         --deploy-deps-only "$appdir/usr/plugins/wayland-decoration-client" \
