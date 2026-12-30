@@ -1,7 +1,8 @@
 //! Remote navigation, listing publication and file operations.
 use super::*;
 use crate::deletion::{self, Deletion};
-use fileclaw_sftp::browser::{PermissionChange, folder_warning};
+use crate::visited::{Entries, Unconfirmed};
+use fileclaw_sftp::browser::{PermissionChange, folder_warning, logical_path};
 use fileclaw_sftp::deletion::{DeleteProgress, DeleteStep};
 use fileclaw_sftp::error_message;
 use fileclaw_sftp::permissions::ModeChange;
@@ -26,6 +27,11 @@ impl ffi::ConnectionBrowser {
             current.clone()
         } else if path.starts_with('/') {
             RemotePath::from(path)
+        } else if path == ".."
+            // The folder shown has no links or dots left to resolve, so this names its parent.
+            && let Some(parent) = logical_path(&current.join(path))
+        {
+            parent
         } else {
             current.join(path)
         }
@@ -379,8 +385,10 @@ impl ffi::ConnectionBrowser {
             return;
         };
         let Ok(runtime) = runtime() else { return };
-        self.as_mut().abort_request();
+        self.as_mut().stop_request();
+        // Busy before anything changes on screen, so that nothing takes the list for a fresh one.
         self.as_mut().set_busy(true);
+        self.as_mut().show_visited(&target);
         self.as_mut()
             .set_status(QString::from("Reading remote directory…"));
         self.as_mut().rust_mut().listing_requested = std::time::Instant::now();
@@ -406,13 +414,57 @@ impl ffi::ConnectionBrowser {
         self.rust_mut().task = Some(task);
     }
 
+    /// Shows a folder as it was when last listed, until the server answers.
+    fn show_visited(mut self: Pin<&mut Self>, path: &RemotePath) {
+        let state = self.rust();
+        let shown = state.current_path.clone();
+        let entries = state.visited.recall(path).filter(|_| shown != *path);
+        let checking = entries.is_some() || (state.unconfirmed.is_some() && shown == *path);
+        if let Some(entries) = entries {
+            let show_hidden = state.show_hidden;
+            let mut state = self.as_mut().rust_mut();
+            let previous = state.unconfirmed.take().map_or(shown, |list| list.previous);
+            state.unconfirmed = Some(Unconfirmed {
+                entries: entries.clone(),
+                show_hidden,
+                previous,
+            });
+            self.as_mut().show_folder(path, &entries);
+        }
+        self.set_checking(checking);
+    }
+
+    /// After a request failed or was cancelled, never leaves a list on screen that the server
+    /// did not confirm. `checking` tells whether the request was for that list.
+    pub(super) fn settle_unconfirmed(mut self: Pin<&mut Self>, checking: bool) {
+        if self.rust().unconfirmed.is_none() {
+            return;
+        }
+        let path = self.rust().current_path.clone();
+        if !checking {
+            // Another folder could not be opened from here, so the user stays.
+            return self.load(path);
+        }
+        let mut state = self.as_mut().rust_mut();
+        state.visited.forget(&path);
+        let previous = state.unconfirmed.take().map(|list| list.previous);
+        let previous = previous.unwrap_or(path);
+        let entries = state.visited.recall(&previous).unwrap_or_default();
+        self.show_folder(&previous, &entries);
+    }
+
+    pub(super) fn keep_selection(mut self: Pin<&mut Self>, ids: &QStringList) {
+        let names = self.rust().entries.names(ids);
+        self.as_mut().rust_mut().kept_selection = names;
+    }
+
     pub(super) fn apply_listing(
         mut self: Pin<&mut Self>,
         listing: anyhow::Result<(RemotePath, Vec<RemoteEntry>)>,
         operation: Option<(String, bool)>,
     ) {
         let (path, entries) = match listing {
-            Ok(listing) => listing,
+            Ok((path, entries)) => (path, Arc::new(entries)),
             Err(error) => {
                 let mut reason = error_message(&error);
                 if let Some((message, changed)) = operation {
@@ -423,15 +475,44 @@ impl ffi::ConnectionBrowser {
                 } else {
                     reason = format!("Error · {reason}");
                 }
+                let checking = *self.checking();
                 self.as_mut().finish_request();
-                self.report(reason);
+                self.as_mut().report(reason);
+                self.settle_unconfirmed(checking);
                 return;
             }
         };
+        let mut state = self.as_mut().rust_mut();
+        state.visited.remember(&path, &entries);
+        let unconfirmed = state.unconfirmed.take();
+        let unconfirmed = unconfirmed.filter(|_| state.current_path == path);
+        let unchanged = unconfirmed.as_ref().is_some_and(|shown| {
+            shown.show_hidden == state.show_hidden && shown.entries == entries
+        });
+        if !unchanged {
+            if unconfirmed.is_some() {
+                self.as_mut().listing_outdated();
+            }
+            self.as_mut().show_folder(&path, &entries);
+            let kept = std::mem::take(&mut self.as_mut().rust_mut().kept_selection);
+            if !kept.is_empty() {
+                let ids = self.rust().entries.ids(&kept);
+                self.as_mut().selection_kept(&ids);
+            }
+        }
+        let count = self.rust().entries.len();
+        self.as_mut().finish_request();
+        self.as_mut().report(
+            operation.map_or_else(|| messages::listed(&path, count), |(message, _)| message),
+        );
+        self.remote_listed();
+    }
+
+    fn show_folder(mut self: Pin<&mut Self>, path: &RemotePath, entries: &Entries) {
         let show_hidden = self.rust().show_hidden;
         let keep_links = self.rust().keep_link_paths;
         let entries: Vec<_> = entries
-            .into_iter()
+            .iter()
             .filter(|entry| visible_name(&entry.name, show_hidden))
             .map(|entry| {
                 let kind = if entry.kind.is_dir() {
@@ -445,14 +526,13 @@ impl ffi::ConnectionBrowser {
                 };
                 let size = entry.size.filter(|_| kind == EntryKind::File);
                 Entry {
-                    name: entry.name,
-                    details: entry.details,
+                    name: entry.name.clone(),
+                    details: entry.details.clone(),
                     kind,
                     size,
                 }
             })
             .collect();
-        let count = entries.len();
         let directories = entries
             .iter()
             // With link paths kept, links to folders too, so a folder entered through one has
@@ -468,18 +548,13 @@ impl ffi::ConnectionBrowser {
         self.as_mut()
             .rust_mut()
             .tree
-            .show_directory(&path, directories);
+            .show_directory(path, directories);
         self.as_mut().rust_mut().entries.replace(entries);
         self.as_mut().rust_mut().current_path = path.clone();
         self.as_mut()
             .set_remote_path(QString::from(path.to_string_lossy().as_ref()));
         self.as_mut().publish_rows();
-        self.as_mut().publish_tree();
-        self.as_mut().finish_request();
-        self.as_mut().report(
-            operation.map_or_else(|| messages::listed(&path, count), |(message, _)| message),
-        );
-        self.remote_listed();
+        self.publish_tree();
     }
 
     pub(super) fn publish_rows(mut self: Pin<&mut Self>) {

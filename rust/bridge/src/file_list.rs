@@ -32,6 +32,10 @@ impl<Name: Clone> Snapshot<Name> {
         self.entries = entries;
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn revision(&self) -> QString {
         QString::from(self.revision.to_string())
     }
@@ -129,6 +133,14 @@ impl<Name: Clone> Snapshot<Name> {
             });
         }
         Ok((names, modes))
+    }
+
+    /// The names of the entries that these IDs still stand for.
+    pub fn names(&self, ids: &QStringList) -> Vec<Name> {
+        ids.iter()
+            .filter_map(|id| self.entry(id).ok())
+            .map(|entry| entry.name.clone())
+            .collect()
     }
 
     /// The current IDs of the entries with these names.

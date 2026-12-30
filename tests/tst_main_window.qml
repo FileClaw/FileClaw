@@ -593,6 +593,93 @@ Item {
             tryVerify(() => !app.local.busy);
         }
 
+        // Going back to a folder shows it at once as it was, and then what changed since.
+        function test_3_remoteVisited() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            const list = remoteList;
+            const base = root.scratch + "/remote/visited";
+            const first = base + "/first", second = base + "/second";
+            for (const path of [first, second]) verify(files.makeDirectory(path) && files.fill(path, 0, 120));
+            const names = () => list.orderedEntries().map(entry => entry.name);
+            const settle = path => tryVerify(() => browser.remotePath === path && !browser.busy && !list.sorting, 20000);
+            const open = path => { browser.navigate(path); settle(path); };
+            // Earlier transfers can still have a refresh of the folder waiting.
+            tryVerify(() => !app.currentTab.refreshRemote.running && !browser.busy, 20000);
+            open(base);
+            open(first);
+            const listed = names();
+            open(second);
+
+            // Nothing changed: the rows are there at once and are never replaced. Until the
+            // server has answered they can be looked at, but not acted on.
+            browser.navigate(first);
+            compare(browser.remotePath, first);
+            compare(names(), listed);
+            verify(browser.busy && browser.checking && !list.canEdit && !app.canTransfer);
+            const revision = browser.revision;
+            settle(first);
+            verify(!browser.checking && list.canEdit);
+            compare(browser.revision, revision);
+
+            // Changed meanwhile: what is selected and in view stays where it is.
+            open(second);
+            for (const name of ["a0", "a1", "a2"]) verify(files.makeDirectory(first + "/" + name));
+            browser.navigate(first);
+            compare(names(), listed);
+            const chosen = names()[60];
+            list.restoreSelection([list.model.entry(60).entryId]);
+            const table = list.tableView;
+            table.forceLayout();
+            table.positionViewAtRow(55, TableView.AlignTop, 3);
+            table.forceLayout();
+            const top = () => {
+                const cell = table.itemAtCell(Qt.point(table.leftColumn, table.topRow));
+                return list.model.entry(table.topRow).name + " " + (cell ? cell.y - table.contentY : "");
+            };
+            const inView = top();
+            verify(table.topRow > 50);
+            settle(first);
+            compare(names().slice(0, 5), ["..", "a0", "a1", "a2", "d0"]);
+            tryVerify(() => list.selected.length === 1 && list.selected[0].name === chosen);
+            compare(top(), inView, "the rows in view stay");
+            wait(300);
+            compare(top(), inView, "and do not slide");
+
+            // ".." and quick steps back do not wait for the server either.
+            browser.navigate("..");
+            compare(browser.remotePath, base);
+            app.currentTab.remoteVisits.move(Qt.BackButton);
+            compare(browser.remotePath, first);
+            app.currentTab.remoteVisits.move(Qt.ForwardButton);
+            compare(browser.remotePath, base);
+            settle(base);
+
+            // A folder that cannot be opened from a remembered one leaves the user there.
+            browser.navigate(second);
+            verify(browser.checking);
+            browser.navigate("missing");
+            tryVerify(() => browser.messageLog.includes("/second/missing"), 20000);
+            settle(second);
+
+            // A folder that is gone leads back to the last one that was listed.
+            verify(files.remove(first));
+            browser.navigate(first);
+            compare(browser.remotePath, first);
+            settle(second);
+            verify(browser.status.startsWith("Error"));
+            compare(names().length, 121);
+
+            // Cancelling does too.
+            browser.navigate(base);
+            verify(browser.checking);
+            browser.cancel();
+            compare(browser.remotePath, second);
+            verify(!browser.busy && !browser.checking);
+
+            open(root.scratch + "/remote");
+        }
+
         // A folder shows up in the list it is transferred to, without a manual refresh.
         function test_3_remoteTransfers() {
             if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");

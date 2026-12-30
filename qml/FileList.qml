@@ -90,6 +90,29 @@ ColumnLayout {
         table.positionViewAtCell(Qt.point(header.order.indexOf(0), row), TableView.Contain);
     }
 
+    // Keep the rows in view where they are when a newer listing of this folder replaces them.
+    // Call it right before that.
+    function holdPlace() {
+        const row = table.topRow;
+        const cell = row > 0 ? table.itemAtCell(Qt.point(table.leftColumn, row)) : null;
+        pendingPlace = cell ? { name: listModel.entry(row).name, offset: table.contentY - cell.y } : null;
+    }
+
+    property var pendingPlace: null
+    function finishPlace() {
+        if (!pendingPlace || listModel.sorting) return;
+        const place = pendingPlace;
+        pendingPlace = null;
+        const row = listModel.rowNamed(place.name);
+        if (row < 0) return;
+        table.forceLayout();
+        // At once: sliding there would show the rows moving, and could be cut short.
+        table.animate = false;
+        table.positionViewAtRow(row, TableView.AlignTop, place.offset);
+        table.forceLayout();
+        table.animate = true;
+    }
+
     property var pendingSelection: null
     function restoreSelection(ids) {
         if (sorting) {
@@ -285,6 +308,7 @@ ColumnLayout {
             countVisible.restart();
             const pending = fileList.pendingSelection;
             fileList.pendingSelection = null;
+            if (fileList.pendingPlace) Qt.callLater(fileList.finishPlace);
             if (fileList.pendingReveal) Qt.callLater(fileList.finishReveal);
             else if (pending && pending.listing === fileList.listing)
                 fileList.restoreSelection(pending.ids);

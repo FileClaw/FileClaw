@@ -738,6 +738,11 @@ Kirigami.ApplicationWindow {
                 session.remoteSelection = [entryId];
                 if (window.currentTab === session) remoteFiles.revealEntry(entryId);
             }
+            onListingOutdated: {
+                const current = window.currentTab === session;
+                if (current) remoteFiles.holdPlace();
+                keep_selection(current ? remoteFiles.selected.map(row => row.entryId) : session.remoteSelection);
+            }
             onSelectionKept: ids => {
                 session.remoteSelection = ids;
                 Qt.callLater(() => {

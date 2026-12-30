@@ -48,6 +48,7 @@ mod transfers;
 // The tray menu emits its signals from tray.h, where Rust cannot see it.
 #[allow(dead_code)]
 mod tray_icon;
+mod visited;
 
 use file_list::Snapshot;
 use local::LocalBrowserRust;
@@ -100,6 +101,8 @@ mod ffi {
         #[qproperty(bool, wallet_retry, cxx_name = "walletRetry")]
         #[qproperty(QStringList, wallet_cleanup, cxx_name = "walletCleanup")]
         #[qproperty(bool, busy)]
+        /// The folder shown is as it was on an earlier visit, while the server lists it again.
+        #[qproperty(bool, checking)]
         #[qproperty(bool, mutating)]
         /// A change is running that `cancel` can end early.
         #[qproperty(bool, stoppable)]
@@ -502,8 +505,15 @@ mod ffi {
             files: bool,
             folders: bool,
         );
-        /// The entries whose permissions were to change or that were to be deleted, as far as the
-        /// new listing has them.
+        /// The folder shown is about to be replaced by a newer listing of itself. The answer
+        /// is `keep_selection`.
+        #[qsignal]
+        #[cxx_name = "listingOutdated"]
+        fn listing_outdated(self: Pin<&mut ConnectionBrowser>);
+        #[qinvokable]
+        fn keep_selection(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
+        /// The entries whose permissions were to change, that were to be deleted or that were
+        /// selected, as far as the new listing has them.
         #[qsignal]
         #[cxx_name = "selectionKept"]
         fn selection_kept(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
@@ -901,6 +911,7 @@ pub struct ConnectionBrowserRust {
     wallet_retry: bool,
     wallet_cleanup: QStringList,
     busy: bool,
+    checking: bool,
     mutating: bool,
     stoppable: bool,
     deletions: i32,
@@ -938,6 +949,10 @@ pub struct ConnectionBrowserRust {
     /// When the listing on its way, or the last one, was requested.
     listing_requested: std::time::Instant,
     entries: Snapshot<RemotePath>,
+    visited: visited::Visited,
+    unconfirmed: Option<visited::Unconfirmed>,
+    /// The names of the entries to select again in a newer listing of the same folder.
+    kept_selection: Vec<RemotePath>,
     /// The folder and entries the permissions dialog is open for.
     permission_targets: Option<(RemotePath, Vec<RemotePath>)>,
     // Available only while dispatching the explicit activation, never for rename/delete.
@@ -1062,6 +1077,7 @@ impl Default for ConnectionBrowserRust {
             wallet_retry: false,
             wallet_cleanup: QStringList::default(),
             busy: false,
+            checking: false,
             mutating: false,
             stoppable: false,
             deletions: 0,
@@ -1092,6 +1108,9 @@ impl Default for ConnectionBrowserRust {
             permission_targets: None,
             active_link: None,
             tree,
+            visited: Default::default(),
+            unconfirmed: None,
+            kept_selection: Vec::new(),
             tree_reads: Arc::new(Semaphore::new(2)),
             show_hidden: false,
             keep_link_paths: false,
@@ -1399,8 +1418,10 @@ impl ffi::ConnectionBrowser {
             return;
         }
         self.as_mut().stop_reconnecting();
+        let checking = *self.checking();
         self.as_mut().abort_request();
-        self.report("Cancelled");
+        self.as_mut().report("Cancelled");
+        self.settle_unconfirmed(checking);
     }
 
     fn disconnect(mut self: Pin<&mut Self>) {
@@ -1427,6 +1448,8 @@ impl ffi::ConnectionBrowser {
         self.as_mut().rust_mut().entries.replace(Vec::new());
         {
             let mut state = self.as_mut().rust_mut();
+            state.visited.clear();
+            state.unconfirmed = None;
             state.tree.clear();
             state.tree_reads = Arc::new(Semaphore::new(2));
         }
@@ -1437,6 +1460,13 @@ impl ffi::ConnectionBrowser {
     }
 
     fn abort_request(mut self: Pin<&mut Self>) {
+        self.as_mut().stop_request();
+        self.as_mut().set_checking(false);
+        self.set_busy(false);
+    }
+
+    /// Ends the request, but not the busy state, for another request to take its place.
+    fn stop_request(mut self: Pin<&mut Self>) {
         let ticket = self.secret_ticket().clone();
         if !ticket.is_empty() {
             self.as_mut().authentication_finished(&ticket, false);
@@ -1447,10 +1477,16 @@ impl ffi::ConnectionBrowser {
         if let Some(task) = state.task.take() {
             task.abort();
         }
-        self.finish_request();
+        self.clear_request();
     }
 
     fn finish_request(mut self: Pin<&mut Self>) {
+        self.as_mut().clear_request();
+        self.as_mut().set_checking(false);
+        self.set_busy(false);
+    }
+
+    fn clear_request(mut self: Pin<&mut Self>) {
         let mut state = self.as_mut().rust_mut();
         state.pending_remember = None;
         state.secret_fingerprint = None;
@@ -1464,8 +1500,7 @@ impl ffi::ConnectionBrowser {
         self.as_mut().set_secret_ticket(QString::default());
         self.as_mut().set_wallet_id(QString::default());
         self.as_mut().set_wallet_scope(QString::default());
-        self.as_mut().set_wallet_retry(false);
-        self.set_busy(false);
+        self.set_wallet_retry(false);
     }
 
     fn log_local_message(mut self: Pin<&mut Self>, message: &QString, debug: bool) {

@@ -21,7 +21,8 @@ QtObject {
 
     function move(button) {
         const target = current + (button === Qt.BackButton ? -1 : 1);
-        if (browser.busy || target < 0 || target >= paths.length) return;
+        // A remembered folder can be left before the server has confirmed it.
+        if ((browser.busy && !browser.checking) || target < 0 || target >= paths.length) return;
         pending = target;
         browser.navigate(paths[target]);
         if (!browser.busy) pending = -1;

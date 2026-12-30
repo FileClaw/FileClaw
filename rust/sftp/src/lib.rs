@@ -8,7 +8,8 @@ use futures_util::{StreamExt, stream};
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts_path};
 use russh_sftp::client::{RawSftpSession, SftpSession};
-use russh_sftp::protocol::{FileAttributes, FileType, SftpString};
+pub use russh_sftp::protocol::FileType;
+use russh_sftp::protocol::{FileAttributes, SftpString};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -283,6 +284,7 @@ async fn open_session<H: client::Handler>(
         .context("Initializing SFTP")
 }
 
+#[derive(PartialEq)]
 pub struct RemoteEntry {
     pub details: files::FileDetails,
     pub name: SftpString,

@@ -8,7 +8,7 @@ pub enum EntryKind {
     Other,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct FileDetails {
     /// Presentation hint only. The entry itself remains a link for every file operation.
     pub link_to_directory: bool,

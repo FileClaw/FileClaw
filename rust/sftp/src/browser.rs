@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::stream::{FuturesOrdered, StreamExt};
 use russh::client;
 use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::error::Error as SftpError;
@@ -1597,6 +1598,55 @@ mod listing_limits {
         }
     }
 
+    /// Answers each READDIR with the next page, whatever came before it.
+    struct Pages(std::vec::IntoIter<Result<Vec<File>, StatusCode>>);
+
+    impl russh_sftp::server::Handler for Pages {
+        type Error = StatusCode;
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+        async fn opendir(&mut self, id: u32, path: RemotePath) -> Result<Handle, StatusCode> {
+            Ok(Handle {
+                id,
+                handle: path.into(),
+            })
+        }
+        async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+            let files = self.0.next().unwrap_or(Err(StatusCode::Eof))?;
+            Ok(Name { id, files })
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_asked_for_together_are_all_kept() -> Result<()> {
+        let page = |name: String| Ok(vec![File::dummy(name.as_str())]);
+        let many: Vec<_> = (0..100).map(|index| page(format!("{index}"))).collect();
+        // The last page can come after the end, and reading on can count as a failure.
+        let late = vec![
+            page("0".into()),
+            Err(StatusCode::Eof),
+            page("1".into()),
+            Err(StatusCode::Failure),
+        ];
+        let broken = vec![page("0".into()), Err(StatusCode::Failure)];
+        for (pages, expected) in [(many, Some(100)), (late, Some(2)), (broken, None)] {
+            let (client, server) = tokio::io::duplex(8192);
+            tokio::spawn(russh_sftp::server::run(server, Pages(pages.into_iter())));
+            let session = Arc::new(RawSftpSession::new(client));
+            session.init().await?;
+            let files = ListingBudget::new().read(&session, &"/".into()).await;
+            let names = files.ok().map(|files| {
+                let names = files.iter().map(|file| file.filename.to_string());
+                names.collect::<Vec<_>>()
+            });
+            let expected =
+                expected.map(|count| (0..count).map(|index| index.to_string()).collect());
+            assert_eq!(names, expected);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn oversized_page_closes_handle_and_next_listing_succeeds() -> Result<()> {
         let (client, server) = tokio::io::duplex(8192);
@@ -1629,6 +1679,12 @@ mod listing_limits {
     }
 }
 
+/// How many pages of a folder are asked for at once: a few at first, so that a small folder
+/// costs little, and more while they keep coming, so that a large one does not take a round trip
+/// for each.
+const FIRST_PAGES: usize = 4;
+const MOST_PAGES: usize = 16;
+
 /// Every entry of a folder except `.` and `..`, each with the server's `ls -l` style line.
 // Keep the handle owner alive through OPENDIR and CLOSE even if the caller times out.
 pub(crate) async fn read_folder<T: Send + 'static>(
@@ -1637,8 +1693,6 @@ pub(crate) async fn read_folder<T: Send + 'static>(
     scan: Option<TransferControl>,
     mut project: impl FnMut(russh_sftp::protocol::File) -> Result<T> + Send + 'static,
 ) -> Result<Vec<T>> {
-    use russh_sftp::client::error::Error;
-    use russh_sftp::protocol::StatusCode;
     let (mut send, recv) = oneshot::channel();
     let sftp = sftp.clone();
     let path = path.clone();
@@ -1653,12 +1707,23 @@ pub(crate) async fn read_folder<T: Send + 'static>(
         };
         let read = async {
             let mut files = Vec::new();
+            let mut pages = FuturesOrdered::new();
+            let mut ahead = FIRST_PAGES;
+            let mut ended = false;
             loop {
                 if let Some(control) = &scan {
                     control.wait_running().await?;
                 }
-                match sftp.readdir(handle.clone()).await {
+                while !ended && pages.len() < ahead {
+                    pages.push_back(sftp.readdir(handle.clone()));
+                }
+                // After the end, the replies still on their way can hold entries too.
+                let Some(page) = pages.next().await else {
+                    return Ok(files);
+                };
+                match page {
                     Ok(name) => {
+                        ahead = (ahead + 1).min(MOST_PAGES);
                         for file in name
                             .files
                             .into_iter()
@@ -1667,9 +1732,11 @@ pub(crate) async fn read_folder<T: Send + 'static>(
                             files.push(project(file)?);
                         }
                     }
-                    Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
-                        return Ok(files);
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        ended = true;
                     }
+                    // Some servers call it a failure to read on past the end.
+                    Err(SftpError::Status(_)) if ended => {}
                     Err(error) => return Err(error.into()),
                 }
             }
