@@ -359,7 +359,7 @@ Item {
             pane.showDeleteDialog();
             const prompt = findChild(pane, "deleteDialog");
             tryCompare(prompt, "opened", true);
-            compare(prompt.title, data.remote ? "Delete remote symbolic link?" : "Delete local symbolic link?");
+            compare(prompt.title, data.remote ? "Delete 1 symbolic link from the server?" : "Delete 1 symbolic link from this computer?");
             verify(findChild(pane, "deleteLinkNotice").visible);
             prompt.reject();
             tryCompare(prompt, "visible", false);

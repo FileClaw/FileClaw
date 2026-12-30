@@ -738,7 +738,7 @@ Kirigami.ApplicationWindow {
                 session.remoteSelection = [entryId];
                 if (window.currentTab === session) remoteFiles.revealEntry(entryId);
             }
-            onPermissionsChanged: ids => {
+            onSelectionKept: ids => {
                 session.remoteSelection = ids;
                 Qt.callLater(() => {
                     if (window.currentTab === session) remoteFiles.restoreSelection(ids);
@@ -803,6 +803,12 @@ Kirigami.ApplicationWindow {
             onEntryChanged: entryId => {
                 session.localSelection = [entryId];
                 if (window.currentTab === session) localFiles.revealEntry(entryId);
+            }
+            onSelectionKept: ids => {
+                session.localSelection = ids;
+                Qt.callLater(() => {
+                    if (window.currentTab === session) localFiles.restoreSelection(ids);
+                });
             }
             onPathChanged: {
                 const child = session.childToward(path, session.lastLocalPath);
@@ -916,8 +922,9 @@ Kirigami.ApplicationWindow {
         siteManager.select(tab.profile);
     }
 
+    // Work that can take long, such as deleting folders, goes on in its tab meanwhile.
     readonly property bool tabsReady: actionsReady && (!browser.busy || browser.connected || currentTab.unattended)
-        && !browser.mutating && !localFiles.dragging && !remoteFiles.dragging
+        && (!browser.mutating || browser.stoppable) && !localFiles.dragging && !remoteFiles.dragging
     Controls.Action {
         id: newTab
         text: qsTr("New tab")
@@ -935,12 +942,17 @@ Kirigami.ApplicationWindow {
         id: closeTab
         text: qsTr("Close tab")
         shortcut: "Ctrl+W"
-        enabled: window.tabsReady && window.sessions.length > 1
+        enabled: window.canClose(window.currentTab)
         onTriggered: window.closeSession(window.currentTab)
+    }
+    // Not while the tab changes something on its server.
+    function canClose(tab) {
+        return tabsReady && sessions.length > 1 && !tab.net.mutating;
     }
     function closeSession(tab) {
         const index = sessions.indexOf(tab);
-        if (!closeTab.enabled || index < 0) return;
+        if (!canClose(tab) || index < 0) return;
+        tab.disk.cancel();
         const wasCurrent = currentTab === tab;
         startup = startup.filter(item => item !== tab);
         tab.net.disconnect();
@@ -1192,8 +1204,11 @@ Kirigami.ApplicationWindow {
         id: cancelAction
         text: qsTr("Cancel")
         icon.name: "process-stop"
-        enabled: remoteBusy.shown && (!browser.mutating || browser.stoppable)
-        onTriggered: if (browser.busy) browser.cancel()
+        enabled: local.stoppable || (remoteBusy.shown && (!browser.mutating || browser.stoppable))
+        onTriggered: {
+            local.cancel();
+            if (browser.busy) browser.cancel();
+        }
     }
 
     Controls.Action {
@@ -2006,7 +2021,7 @@ Kirigami.ApplicationWindow {
                 icon.height: Kirigami.Units.iconSizes.small
                 implicitWidth: icon.width + Kirigami.Units.smallSpacing * 2
                 implicitHeight: implicitWidth
-                enabled: closeTab.enabled
+                enabled: window.canClose(sessionButton.session)
                 onClicked: window.closeSession(sessionButton.session)
             }
         }
@@ -2068,7 +2083,7 @@ Kirigami.ApplicationWindow {
                     Controls.ToolSeparator {}
                     ToolbarButton { action: refreshAction }
                     ToolbarButton { action: queueProcessAction }
-                    ToolbarButton { action: cancelAction }
+                    ToolbarButton { objectName: "cancelButton"; action: cancelAction }
                     ToolbarButton { action: disconnectAction }
                     ToolbarButton { action: reconnectAction }
                     Item { Layout.fillWidth: true }
@@ -2263,6 +2278,7 @@ Kirigami.ApplicationWindow {
                                     nameSort: desktopSettings.nameSort
                                     Controls.SplitView.fillHeight: true
                                     listing: local.listing
+                                    deletions: local.deletions
                                     revision: local.revision
                                     available: local.path.length > 0
                                     working: local.busy
@@ -2444,6 +2460,7 @@ Kirigami.ApplicationWindow {
                                     ownerNames: desktopSettings.ownerNames
                                     Controls.SplitView.fillHeight: true
                                     listing: browser.listing
+                                    deletions: browser.deletions
                                     revision: browser.revision
                                     available: browser.connected && browser.remotePath.length > 0
                                     working: browser.busy

@@ -1,6 +1,8 @@
 //! Remote navigation, listing publication and file operations.
 use super::*;
+use crate::deletion::{self, Deletion};
 use fileclaw_sftp::browser::{PermissionChange, folder_warning};
+use fileclaw_sftp::deletion::{DeleteProgress, DeleteStep};
 use fileclaw_sftp::error_message;
 use fileclaw_sftp::permissions::ModeChange;
 
@@ -8,6 +10,7 @@ use fileclaw_sftp::permissions::ModeChange;
 enum Work {
     Files(FileChange<RemotePath>),
     Permissions(PermissionChange),
+    Delete(Arc<Deletion<RemotePath>>),
 }
 
 impl ffi::ConnectionBrowser {
@@ -176,9 +179,38 @@ impl ffi::ConnectionBrowser {
         self.change(change);
     }
 
-    pub(super) fn delete_entries(self: Pin<&mut Self>, entry_ids: &QStringList) {
-        let change = self.rust().entries.delete(entry_ids);
-        self.change(change);
+    pub(super) fn delete_entries(mut self: Pin<&mut Self>, entry_ids: &QStringList) {
+        if *self.busy() || self.rust().session.is_none() {
+            return;
+        }
+        match self.rust().entries.delete(entry_ids) {
+            Ok(deletion) => {
+                if let Some(message) = deletion.announcement(&self.rust().current_path) {
+                    self.as_mut().report(message);
+                }
+                self.run(Work::Delete(Arc::new(deletion)));
+            }
+            Err(error) => self.report(format!("Error · {}", error_message(&error))),
+        }
+    }
+
+    /// Shows what a running delete has done since the last time.
+    fn show_deleted(mut self: Pin<&mut Self>, deletion: &Deletion<RemotePath>, news: DeleteStep) {
+        if !news.failures.is_empty() {
+            for failure in news.failures {
+                self.as_mut()
+                    .push_message(None, messages::plain(&format!("Error · {failure}")));
+            }
+            self.as_mut().publish_log();
+        }
+        if deletion.take_off(&news.gone) {
+            let deletions = self.deletions().wrapping_add(1);
+            self.as_mut().set_deletions(deletions);
+        }
+        // Not once it is stopping.
+        if *self.stoppable() {
+            self.set_status(QString::from(deletion::status(news.deleted)));
+        }
     }
 
     pub(super) fn choose_permissions(mut self: Pin<&mut Self>, entry_ids: &QStringList) -> QString {
@@ -245,13 +277,17 @@ impl ffi::ConnectionBrowser {
         let stop = Arc::new(AtomicBool::new(false));
         self.as_mut().rust_mut().stop = stop.clone();
         self.as_mut().set_mutating(true);
-        // Only this can take long enough to be worth ending.
-        self.as_mut()
-            .set_stoppable(matches!(&work, Work::Permissions(change) if change.recurse));
+        // Only these can take long enough to be worth ending.
+        self.as_mut().set_stoppable(match &work {
+            Work::Files(_) => false,
+            Work::Permissions(change) => change.recurse,
+            Work::Delete(_) => true,
+        });
         self.as_mut().set_busy(true);
         self.as_mut().set_status(QString::from(match &work {
             Work::Files(_) => "Updating remote directory…",
             Work::Permissions(_) => "Changing permissions…",
+            Work::Delete(_) => "Deleting…",
         }));
         let task = runtime.spawn(async move {
             let result = match &work {
@@ -260,6 +296,20 @@ impl ffi::ConnectionBrowser {
                     .await
                     .map(|()| change.success_message()),
                 Work::Permissions(change) => session.change_permissions(change, &stop).await,
+                Work::Delete(deletion) => {
+                    let progress = DeleteProgress::default();
+                    let show = |news| {
+                        let deletion = deletion.clone();
+                        let _ = qt_thread.queue(move |object| object.show_deleted(&deletion, news));
+                    };
+                    let entries = &deletion.entries;
+                    let delete = session.delete(&path, entries, &stop, &progress);
+                    let outcome = deletion::watched(delete, &progress, show).await;
+                    let mut news = progress.take();
+                    let message = outcome.and_then(|end| end.message(entries, &mut news.failures));
+                    show(news);
+                    message
+                }
             };
             let listing = session.directory(path, keep_links).await;
             let warning = match (&work, &result, &listing) {
@@ -292,7 +342,11 @@ impl ffi::ConnectionBrowser {
                     }
                     Work::Permissions(change) => {
                         let ids = object.rust().entries.ids(&change.names);
-                        object.permissions_changed(&ids);
+                        object.selection_kept(&ids);
+                    }
+                    Work::Delete(deletion) => {
+                        let ids = object.rust().entries.ids(&deletion.names());
+                        object.selection_kept(&ids);
                     }
                 }
             });

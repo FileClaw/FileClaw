@@ -1,3 +1,5 @@
+mod deletion;
+
 use std::ffi::OsString;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -299,19 +301,6 @@ impl LocalDirectory {
                     )
                 })?;
             }
-            FileChange::Delete(entries) => {
-                for (completed, (name, kind)) in entries.iter().enumerate() {
-                    require_basename(name.as_bytes())?;
-                    let flags = if *kind == EntryKind::Directory {
-                        AtFlags::REMOVEDIR
-                    } else {
-                        AtFlags::empty()
-                    };
-                    fs::unlinkat(&self.fd, name, flags).with_context(|| {
-                        kind.delete_context(self.path.join(name), completed, entries.len())
-                    })?;
-                }
-            }
         }
         Ok(())
     }
@@ -406,10 +395,12 @@ mod tests {
             destination: "renamed".into(),
         })?;
         assert!(root.join("renamed").is_symlink());
-        directory.change(&FileChange::Delete(vec![(
-            "renamed".into(),
-            EntryKind::Link,
-        )]))?;
+        directory.delete(
+            &[("renamed".into(), EntryKind::Link)],
+            &Default::default(),
+            &Default::default(),
+        )?;
+        assert!(!root.join("renamed").is_symlink());
         assert_eq!(read(file.path)?, b"contents");
         Ok(())
     }
@@ -497,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn deletes_link_entries_and_refuses_nonempty_directories() {
+    fn changes_stay_in_the_folder_and_never_replace_an_entry() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path();
         create_dir(root.join("folder")).unwrap();
@@ -523,19 +514,6 @@ mod tests {
             );
         }
         assert!(!root.join("../outside").exists());
-        assert_eq!(read(root.join("folder/child")).unwrap(), b"preserve");
-        assert!(
-            directory
-                .change(&FileChange::Delete(vec![(
-                    "folder".into(),
-                    EntryKind::Directory
-                )]))
-                .is_err()
-        );
-        directory
-            .change(&FileChange::Delete(vec![("link".into(), EntryKind::Link)]))
-            .unwrap();
-        assert!(!root.join("link").exists());
         assert_eq!(read(root.join("folder/child")).unwrap(), b"preserve");
     }
 }

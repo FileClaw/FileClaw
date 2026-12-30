@@ -3,21 +3,36 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QStringList};
+use fileclaw_sftp::deletion::{DeleteProgress, DeleteStep};
 use fileclaw_sftp::error_message;
 use fileclaw_sftp::files::{Entry, EntryKind, FileChange};
 use fileclaw_sftp::local::{LocalDirectory, LocalLinkTarget};
 
+use crate::deletion::{self, Deletion};
 use crate::{ffi, file_list::Snapshot, messages, runtime};
+
+/// A change to the folder that ends by listing it again.
+enum Work {
+    /// To be made before the listing.
+    Change(FileChange<OsString>),
+    /// Done already, with this message.
+    Deleted(Arc<Deletion<OsString>>, Result<String>),
+}
 
 pub struct LocalBrowserRust {
     pub(super) path: QString,
     pub(super) tree_path: QString,
     pub(super) status: QString,
     pub(super) busy: bool,
+    pub(super) stoppable: bool,
+    pub(super) deletions: i32,
+    /// Ends the running delete early.
+    stop: Arc<AtomicBool>,
     pub(super) listing: QString,
     pub(super) revision: QString,
     directory: Option<Arc<LocalDirectory>>,
@@ -36,6 +51,9 @@ impl Default for LocalBrowserRust {
             tree_path: QString::default(),
             status: QString::default(),
             busy: false,
+            stoppable: false,
+            deletions: 0,
+            stop: Arc::default(),
             listing: QString::default(),
             revision: entries.revision(),
             directory: None,
@@ -276,9 +294,81 @@ impl ffi::LocalBrowser {
         self.change(change);
     }
 
-    pub(super) fn delete_entries(self: Pin<&mut Self>, entry_ids: &QStringList) {
-        let change = self.rust().entries.delete(entry_ids);
-        self.change(change);
+    pub(super) fn delete_entries(mut self: Pin<&mut Self>, entry_ids: &QStringList) {
+        if *self.busy() {
+            return;
+        }
+        let Some(directory) = self.rust().directory.clone() else {
+            return;
+        };
+        let deletion = match self.rust().entries.delete(entry_ids) {
+            Ok(deletion) => Arc::new(deletion),
+            Err(error) => {
+                self.report_local(format!("Error · {}", error_message(&error)));
+                return;
+            }
+        };
+        let Some(runtime) = self.as_mut().background() else {
+            return;
+        };
+        if let Some(message) = deletion.announcement(directory.path()) {
+            self.as_mut().report_local(message);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.as_mut().rust_mut().stop = stop.clone();
+        self.as_mut().set_stoppable(true);
+        self.as_mut().set_busy(true);
+        self.as_mut().set_status(QString::from("Deleting…"));
+        let qt_thread = self.qt_thread();
+        runtime.spawn(async move {
+            let progress = Arc::new(DeleteProgress::default());
+            let show = |news| {
+                let deletion = deletion.clone();
+                let _ = qt_thread.queue(move |object| object.show_deleted(&deletion, news));
+            };
+            let delete = tokio::task::spawn_blocking({
+                let (directory, deletion) = (directory.clone(), deletion.clone());
+                let progress = progress.clone();
+                move || directory.delete(&deletion.entries, &stop, &progress)
+            });
+            let outcome = deletion::watched(delete, &progress, show).await;
+            let mut news = progress.take();
+            let message = outcome
+                .unwrap_or_else(|error| Err(error.into()))
+                .and_then(|end| end.message(&deletion.entries, &mut news.failures));
+            show(news);
+            let work = Work::Deleted(deletion, message);
+            let _ = qt_thread.queue(move |mut object| {
+                object.as_mut().set_stoppable(false);
+                object.list(move || Ok(directory), Some(work));
+            });
+        });
+    }
+
+    /// Shows what a running delete has done since the last time.
+    fn show_deleted(mut self: Pin<&mut Self>, deletion: &Deletion<OsString>, news: DeleteStep) {
+        // The log shows no more than this.
+        let hidden = news.failures.len().saturating_sub(80);
+        for failure in news.failures.iter().skip(hidden) {
+            self.as_mut()
+                .local_log_message(&QString::from(format!("Error · {failure}")), false);
+        }
+        if deletion.take_off(&news.gone) {
+            let deletions = self.deletions().wrapping_add(1);
+            self.as_mut().set_deletions(deletions);
+        }
+        // Not once it is stopping.
+        if *self.stoppable() {
+            self.set_status(QString::from(deletion::status(news.deleted)));
+        }
+    }
+
+    pub(super) fn cancel(mut self: Pin<&mut Self>) {
+        if *self.stoppable() {
+            self.stop.store(true, Ordering::Relaxed);
+            self.as_mut().set_stoppable(false);
+            self.set_status(QString::from("Stopping…"));
+        }
     }
 
     fn report_local(mut self: Pin<&mut Self>, message: String) {
@@ -290,26 +380,40 @@ impl ffi::LocalBrowser {
     fn change(self: Pin<&mut Self>, change: Result<FileChange<OsString>>) {
         if let Some(directory) = self.rust().directory.clone() {
             match change {
-                Ok(change) => self.read(move || Ok(directory), Some(change)),
+                Ok(change) => self.read(move || Ok(directory), Some(Work::Change(change))),
                 Err(error) => self.report_local(format!("Error · {}", error_message(&error))),
             }
         }
     }
 
     fn read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         open: impl FnOnce() -> Result<Arc<LocalDirectory>> + Send + 'static,
-        change: Option<FileChange<OsString>>,
+        work: Option<Work>,
     ) {
-        if *self.busy() {
-            return;
+        if !*self.busy() {
+            self.list(open, work);
         }
-        let runtime = match runtime() {
-            Ok(runtime) => runtime,
+    }
+
+    fn background(self: Pin<&mut Self>) -> Option<&'static tokio::runtime::Runtime> {
+        match runtime() {
+            Ok(runtime) => Some(runtime),
             Err(error) => {
                 self.report_local(format!("Error · Could not start background work: {error}"));
-                return;
+                None
             }
+        }
+    }
+
+    fn list(
+        mut self: Pin<&mut Self>,
+        open: impl FnOnce() -> Result<Arc<LocalDirectory>> + Send + 'static,
+        work: Option<Work>,
+    ) {
+        let Some(runtime) = self.as_mut().background() else {
+            self.set_busy(false);
+            return;
         };
         let show_hidden = self.rust().show_hidden;
         let qt_thread = self.qt_thread();
@@ -320,15 +424,21 @@ impl ffi::LocalBrowser {
             let mut operation = None;
             let mut changed = false;
             let listing = open().and_then(|directory| {
-                if let Some(change) = &change {
-                    operation = Some(match directory.change(change) {
-                        Ok(()) => {
-                            changed = true;
-                            change.success_message()
-                        }
-                        Err(error) => format!("Error · {}", error_message(&error)),
-                    });
-                }
+                let result = match &work {
+                    None => None,
+                    Some(Work::Change(change)) => Some(
+                        directory
+                            .change(change)
+                            .map(|()| change.success_message())
+                            .map_err(|error| error_message(&error)),
+                    ),
+                    Some(Work::Deleted(_, message)) => {
+                        Some(message.as_ref().cloned().map_err(error_message))
+                    }
+                };
+                changed = matches!(result, Some(Ok(_)));
+                operation = result
+                    .map(|result| result.unwrap_or_else(|reason| format!("Error · {reason}")));
                 let entries = directory.panel_entries(show_hidden).with_context(|| {
                     format!("Could not read local folder {:?}", directory.path())
                 })?;
@@ -336,6 +446,7 @@ impl ffi::LocalBrowser {
             });
             let _ = qt_thread.queue(move |mut object| {
                 let mut changed_id = None;
+                let mut kept = None;
                 let message = match listing {
                     Ok((directory, entries)) => {
                         let message = operation
@@ -345,9 +456,14 @@ impl ffi::LocalBrowser {
                             QString::from(directory.path().to_str().unwrap_or_default());
                         let mut state = object.as_mut().rust_mut();
                         state.entries.replace(entries);
-                        if changed {
-                            changed_id =
-                                change.as_ref().and_then(|op| state.entries.changed_id(op));
+                        match &work {
+                            Some(Work::Change(change)) if changed => {
+                                changed_id = state.entries.changed_id(change);
+                            }
+                            Some(Work::Deleted(deletion, _)) => {
+                                kept = Some(state.entries.ids(&deletion.names()));
+                            }
+                            _ => {}
                         }
                         state.directory = Some(directory);
                         object.as_mut().set_path(path);
@@ -371,7 +487,10 @@ impl ffi::LocalBrowser {
                 object.as_mut().report_local(message);
                 object.as_mut().set_busy(false);
                 if let Some(id) = changed_id {
-                    object.local_entry_changed(&id);
+                    object.as_mut().local_entry_changed(&id);
+                }
+                if let Some(ids) = kept {
+                    object.local_selection_kept(&ids);
                 }
             });
         });

@@ -19,6 +19,10 @@ ColumnLayout {
     property string listing: ""
     // Rows as JavaScript objects, used when there is no listing (tests and previews).
     property var rows: []
+    // Changes when a running delete took entries off the listing. Their rows leave at once,
+    // and the rows still to go stay selected.
+    property int deletions: 0
+    onDeletionsChanged: listModel.trimDeleted()
     required property string revision
     required property bool available
     required property bool working
@@ -262,6 +266,11 @@ ColumnLayout {
         folderSort: fileList.folderSort
         ownerNames: fileList.ownerNames
         onCountsReady: ++fileList.countVersion
+        onTrimmed: {
+            fileList.anchorRow = -1;
+            ++fileList.orderVersion;
+            countVisible.restart();
+        }
         filterText: fileList.filterText
         parentRow: fileList.available && !fileList.atRoot
         typeLabels: fileList.desktopTypes ? fileList.typeLabels : []
@@ -438,9 +447,12 @@ ColumnLayout {
     }
 
     function showDeleteDialog() {
-        deleteDialog.linkCount = selected.filter(row => row.kind === "Link").length;
-        deleteDialog.entryIds = selected.map(row => row.entryId);
-        deleteDialog.entryNames = selected.slice(0, 5).map(row => row.name).join("\n");
+        const entries = selected;
+        deleteDialog.linkCount = entries.filter(row => row.kind === "Link").length;
+        deleteDialog.folderCount = entries.filter(row => row.kind === "Folder").length;
+        deleteDialog.entryIds = entries.map(row => row.entryId);
+        // A name can hold line breaks, but gets one line.
+        deleteDialog.entryNames = entries.slice(0, 5).map(row => row.name.replace(/[\n\r\u2028\u2029]/g, " "));
         deleteDialog.open();
     }
 
@@ -953,16 +965,28 @@ ColumnLayout {
         id: deleteDialog
         parent: Controls.Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(420, parent.width - 32)
+        // Grows for long names, which are often told apart by their middle.
+        width: Math.min(Math.max(420, implicitWidth), 640, parent.width - 32)
         modal: true
         objectName: "deleteDialog"
         property int linkCount: 0
+        property int folderCount: 0
         readonly property bool singleLink: linkCount === 1 && entryIds.length === 1
-        title: singleLink
-            ? (fileList.remote ? qsTr("Delete remote symbolic link?") : qsTr("Delete local symbolic link?"))
-            : (fileList.remote ? qsTr("Delete remote entries permanently?") : qsTr("Delete local entries permanently?"))
+        // How much goes, first of all, such as "3 files and 2 folders".
+        readonly property string total: {
+            const number = count => count.toLocaleString(Qt.locale(), "f", 0);
+            const files = entryIds.length - folderCount - linkCount;
+            const counts = [];
+            if (files) counts.push(files === 1 ? qsTr("1 file") : qsTr("%1 files").arg(number(files)));
+            if (folderCount) counts.push(folderCount === 1 ? qsTr("1 folder") : qsTr("%1 folders").arg(number(folderCount)));
+            if (linkCount) counts.push(linkCount === 1 ? qsTr("1 symbolic link") : qsTr("%1 symbolic links").arg(number(linkCount)));
+            const last = counts.pop() ?? "";
+            return counts.length ? qsTr("%1 and %2").arg(counts.join(qsTr(", "))).arg(last) : last;
+        }
+        title: (fileList.remote ? qsTr("Delete %1 from the server?") : qsTr("Delete %1 from this computer?")).arg(total)
         property var entryIds: []
-        property string entryNames
+        // The first few.
+        property var entryNames: []
         function confirm() {
             fileList.deleteEntries(entryIds);
             close();
@@ -971,20 +995,45 @@ ColumnLayout {
         onOpened: deleteButton.forceActiveFocus()
 
         contentItem: ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
             Controls.Label {
+                objectName: "deleteFolderNotice"
                 Layout.fillWidth: true
-                text: deleteDialog.entryNames
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
+                visible: deleteDialog.folderCount > 0
+                wrapMode: Text.Wrap
+                text: deleteDialog.folderCount === deleteDialog.entryIds.length
+                    ? (deleteDialog.folderCount === 1 ? qsTr("Everything in it will be deleted too.")
+                                                      : qsTr("Everything in them will be deleted too."))
+                    : (deleteDialog.folderCount === 1 ? qsTr("Everything in the folder will be deleted too.")
+                                                      : qsTr("Everything in the folders will be deleted too."))
             }
-            Controls.Label {
-                Layout.fillWidth: true
-                visible: deleteDialog.entryIds.length > 5
-                text: visible ? qsTr("And %1 more").arg(deleteDialog.entryIds.length - 5) : ""
+            ColumnLayout {
+                spacing: 0
+                Repeater {
+                    model: deleteDialog.entryNames
+                    Controls.Label {
+                        required property int index
+                        required property string modelData
+                        objectName: "deleteName" + index
+                        Layout.fillWidth: true
+                        text: modelData
+                        textFormat: Text.PlainText
+                        elide: Text.ElideMiddle
+                    }
+                }
+                Controls.Label {
+                    readonly property int count: deleteDialog.entryIds.length - deleteDialog.entryNames.length
+                    objectName: "deleteMore"
+                    Layout.fillWidth: true
+                    visible: count > 0
+                    text: qsTr("… and %1 more").arg(count.toLocaleString(Qt.locale(), "f", 0))
+                }
             }
             Controls.Label {
                 objectName: "deleteLinkNotice"
                 Layout.fillWidth: true
+                // Wraps instead of widening the dialog.
+                Layout.preferredWidth: 1
                 visible: deleteDialog.linkCount > 0
                 wrapMode: Text.Wrap
                 text: deleteDialog.singleLink

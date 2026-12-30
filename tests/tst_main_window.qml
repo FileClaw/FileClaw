@@ -302,6 +302,76 @@ Item {
             verify(!entry("two.txt"));
         }
 
+        // Folders leave the list one after another, the rest stays selected, and Cancel in the
+        // toolbar stops the work. Other tabs can be used meanwhile.
+        function test_3_remotePaneDeletes() {
+            if (!root.fixture || !root.port) skip("set SFTP_FIXTURE_DIR and SFTP_FIXTURE_PORT to the server from tools/sftp-fixture.sh");
+            const browser = app.browser;
+            const folder = root.scratch + "/remote/crowded";
+            const doomed = Array.from({ length: 10 }, (_, index) => "d" + index);
+            for (const name of doomed)
+                verify(files.makeDirectory(folder + "/" + name + "/inner")
+                       && files.fill(folder + "/" + name, 100, 2) && files.fill(folder + "/" + name + "/inner", 8000, 0));
+            verify(files.write(folder + "/kept.txt", "kept") && files.symlink("../../kept.txt", folder + "/d0/inner/out"));
+            const names = rows => rows.map(row => row.name);
+            const cancel = findChild(app.contentItem, "cancelButton");
+            const remove = () => {
+                keyClick(Qt.Key_Delete);
+                tryCompare(findChild(remoteList, "deleteDialog"), "opened", true);
+                keyClick(Qt.Key_Return);
+                verify(browser.mutating && browser.stoppable);
+            };
+            const steps = [];
+            const record = () => steps.push({ selected: names(remoteList.selected), listed: names(remoteList.orderedEntries()),
+                                              busy: browser.busy });
+            browser.navigate(folder);
+            tryVerify(() => browser.remotePath === folder && !browser.busy && remoteList.model.count === 12, 20000);
+            verify(!cancel.enabled);
+            remoteList.focusList();
+            remoteList.selectRows(doomed.map(name => remoteList.model.rowNamed(name)), ItemSelectionModel.ClearAndSelect);
+            remoteList.model.trimmed.connect(record);
+            const started = Date.now();
+            remove();
+            compare(names(remoteList.selected), doomed, "all stay selected as the work starts");
+            tryVerify(() => steps.length === 1, 20000);
+            verify(steps[0].busy && steps[0].selected.length > 0, "folders leave while others are still being deleted");
+            console.log("first step after", Date.now() - started, "ms:", steps[0].selected.length, "left");
+
+            // Another tab works meanwhile, and this one shows what is left on return.
+            const first = app.currentTab;
+            keyClick(Qt.Key_T, Qt.ControlModifier);
+            verify(app.currentTab !== first);
+            verify(!app.canClose(first), "a tab that is deleting cannot be closed");
+            app.activate(first);
+            tryVerify(() => remoteList.selected.length > 0);
+            verify(cancel.enabled);
+            mouseClick(cancel);
+            compare(browser.status, "Stopping…");
+            tryVerify(() => !browser.busy, 20000);
+            verify(browser.status.startsWith("Stopped · Deleted "), browser.status);
+            const left = doomed.filter(name => files.exists(folder + "/" + name));
+            verify(left.length > 0);
+            compare(names(remoteList.orderedEntries()), ["..", ...left, "kept.txt"], "the list matches the server");
+            tryVerify(() => remoteList.selected.length === left.length);
+            compare(files.entries(folder + "/d9/inner").length, 8000, "the last folder is untouched");
+            for (const step of steps)
+                compare(step.listed, ["..", ...step.selected, "kept.txt"], "what is listed is still selected");
+
+            // Again, to the end.
+            steps.length = 0;
+            remoteList.focusList();
+            remove();
+            tryVerify(() => !browser.busy, 60000);
+            remoteList.model.trimmed.disconnect(record);
+            console.log("to the end after", steps.length, "steps:", browser.status);
+            verify(/^Deleted \d+ entries$/.test(browser.status), browser.status);
+            compare(files.entries(folder), ["kept.txt"]);
+            compare(files.read(folder + "/kept.txt"), "kept");
+            compare(names(remoteList.orderedEntries()), ["..", "kept.txt"]);
+            verify(!cancel.enabled);
+            app.closeSession(app.sessions.find(tab => tab !== first));
+        }
+
         // Remote search, from the menu to a result's folder and to downloads. It runs over SFTP
         // alone, or with the server's find if the fixture was started --with-shell.
         function test_3_remoteSearch() {

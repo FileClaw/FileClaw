@@ -1,3 +1,4 @@
+mod deletion;
 mod helpers;
 pub(crate) use helpers::{Helper, KeyMismatch};
 mod keys;
@@ -1445,28 +1446,6 @@ impl BrowserSession {
                                 )
                             })?;
                     }
-                    FileChange::Delete(entries) => {
-                        for (completed, (name, kind)) in entries.iter().enumerate() {
-                            require_basename(name.as_bytes())?;
-                            let path = directory.join(name);
-                            self.trace.trace().log(Level::Info, "Command:", || {
-                                let verb = if *kind == EntryKind::Directory {
-                                    "rmdir"
-                                } else {
-                                    "rm"
-                                };
-                                format!("{verb} \"{}\"", path.to_string_lossy())
-                            });
-                            let result = if *kind == EntryKind::Directory {
-                                self.sftp.rmdir(path).await
-                            } else {
-                                self.sftp.remove(path).await
-                            };
-                            result.with_context(|| {
-                                kind.delete_context(directory.join(name), completed, entries.len())
-                            })?;
-                        }
-                    }
                 }
                 Ok(())
             })
@@ -1758,19 +1737,6 @@ mod tests {
     use super::*;
     use russh::client::Handler;
     use russh::keys::ssh_key::private::Ed25519Keypair;
-
-    #[test]
-    fn delete_names_the_entry_and_reports_partial_progress_only_for_batches() {
-        let path = RemotePath::from("/remote/New folder");
-        assert_eq!(
-            EntryKind::Link.delete_context(&path, 0, 1),
-            r#"Could not delete symbolic link "/remote/New folder""#
-        );
-        assert_eq!(
-            EntryKind::Directory.delete_context(&path, 2, 4),
-            r#"Could not delete folder "/remote/New folder" (2 of 4 entries deleted)"#
-        );
-    }
 
     #[test]
     fn folder_confirmation_uses_the_exact_listing_entry_and_its_own_type() {

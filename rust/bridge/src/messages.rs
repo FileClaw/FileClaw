@@ -19,6 +19,15 @@ pub(super) fn link_message(path: impl Debug, target: impl Debug, preview: bool) 
     format!("{action} symbolic link {path:?} → {target:?}")
 }
 
+/// `message` as a line of the message log.
+pub(super) fn plain(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(640)
+        .collect()
+}
+
 pub(super) fn split(message: &str) -> (&'static str, &str) {
     if let Some(reason) = message.strip_prefix("Error · ") {
         ("Error:", reason)

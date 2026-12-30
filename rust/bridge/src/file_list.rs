@@ -1,10 +1,12 @@
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, ensure};
 use cxx_qt_lib::{QList, QMap, QMapPair_QString_QVariant, QString, QStringList, QVariant};
 use fileclaw_core::sorting::{SortKeys, SortRow};
 use fileclaw_sftp::files::{Entry, EntryKind, FileChange};
+
+use crate::deletion::Deletion;
 
 pub struct Snapshot<Name> {
     revision: u64,
@@ -48,7 +50,6 @@ impl<Name: Clone> Snapshot<Name> {
             | FileChange::Rename {
                 destination: name, ..
             } => name,
-            FileChange::Delete(_) => return None,
         };
         let target = Name::from(destination.as_str());
         self.entries
@@ -65,13 +66,19 @@ impl<Name: Clone> Snapshot<Name> {
     }
 
     pub fn entry(&self, id: &QString) -> Result<&Entry<Name>> {
+        self.position(id).map(|index| &self.entries[index])
+    }
+
+    fn position(&self, id: &QString) -> Result<usize> {
         let id = id.to_string();
         let (revision, index) = id.split_once(':').context("Invalid entry selection")?;
         self.require_revision(revision)?;
         let index = index.parse::<usize>().context("Invalid entry selection")?;
-        self.entries
-            .get(index)
-            .context("The selected entry is unavailable")
+        ensure!(
+            index < self.entries.len(),
+            "The selected entry is unavailable"
+        );
+        Ok(index)
     }
 
     pub fn create_directory(&self, revision: &QString, name: &QString) -> Result<FileChange<Name>> {
@@ -91,14 +98,20 @@ impl<Name: Clone> Snapshot<Name> {
         })
     }
 
-    pub fn delete(&self, ids: &QStringList) -> Result<FileChange<Name>> {
+    pub fn delete(&self, ids: &QStringList) -> Result<Deletion<Name>> {
         ensure!(!ids.is_empty(), "Select entries to delete");
-        let mut selected = Vec::new();
-        for id in ids.iter() {
-            let entry = self.entry(id)?;
-            selected.push((entry.name.clone(), entry.kind));
-        }
-        Ok(FileChange::Delete(selected))
+        let rows = ids
+            .iter()
+            .map(|id| self.position(id))
+            .collect::<Result<Vec<_>>>()?;
+        let chosen = rows.iter().map(|&row| &self.entries[row]);
+        Ok(Deletion {
+            entries: chosen
+                .map(|entry| (entry.name.clone(), entry.kind))
+                .collect(),
+            rows,
+            listing: self.published.clone(),
+        })
     }
 
     /// The names of the entries, and the permissions of each: for a link, those of what it
@@ -216,13 +229,16 @@ impl Snapshot<std::ffi::OsString> {
         self.register_listing(listing)
     }
 }
-/// One directory listing as the file list shows it. Immutable once published; shared between
-/// the browser that read it, the model that shows it and sort workers.
+/// One directory listing as the file list shows it. Once published only entries that were
+/// deleted change; shared between the browser that read it, the model that shows it and sort
+/// workers.
 pub struct Listing {
     revision: u64,
     pub sort_rows: Vec<SortRow>,
     pub kinds: Vec<Kind>,
     pub links_to_directories: Vec<bool>,
+    /// Entries deleted since the folder was read. The others keep their IDs.
+    deleted: Vec<AtomicBool>,
     /// Entry IDs supplied with the rows. None means "<revision>:<index>".
     ids: Option<Vec<String>>,
     counts: Option<Counts>,
@@ -271,8 +287,21 @@ impl Listing {
             });
             listing.kinds.push(kind);
             listing.links_to_directories.push(link_to_directory);
+            listing.deleted.push(AtomicBool::new(false));
         }
         listing
+    }
+
+    pub fn mark_deleted(&self, index: usize) {
+        if let Some(deleted) = self.deleted.get(index) {
+            deleted.store(true, AtomicOrdering::Relaxed);
+        }
+    }
+
+    pub fn is_deleted(&self, index: usize) -> bool {
+        self.deleted
+            .get(index)
+            .is_some_and(|deleted| deleted.load(AtomicOrdering::Relaxed))
     }
 
     pub fn empty(revision: u64) -> Self {
@@ -281,6 +310,7 @@ impl Listing {
             sort_rows: Vec::new(),
             kinds: Vec::new(),
             links_to_directories: Vec::new(),
+            deleted: Vec::new(),
             ids: None,
             counts: None,
             supplied_indices: Default::default(),

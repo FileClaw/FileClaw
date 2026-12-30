@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 mod authentication;
 mod collation;
 mod completion;
+mod deletion;
 mod desktop;
 mod desktop_services;
 mod desktop_session;
@@ -102,6 +103,8 @@ mod ffi {
         #[qproperty(bool, mutating)]
         /// A change is running that `cancel` can end early.
         #[qproperty(bool, stoppable)]
+        /// Changes when a running delete took entries off `listing`.
+        #[qproperty(i32, deletions)]
         #[qproperty(bool, connected)]
         #[qproperty(bool, can_reconnect, cxx_name = "canReconnect")]
         /// Seconds until a lost connection is tried again, or 0 if none is to be restored.
@@ -499,10 +502,11 @@ mod ffi {
             files: bool,
             folders: bool,
         );
-        /// The entries whose permissions were to change, as the new listing has them.
+        /// The entries whose permissions were to change or that were to be deleted, as far as the
+        /// new listing has them.
         #[qsignal]
-        #[cxx_name = "permissionsChanged"]
-        fn permissions_changed(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
+        #[cxx_name = "selectionKept"]
+        fn selection_kept(self: Pin<&mut ConnectionBrowser>, ids: &QStringList);
         #[qinvokable]
         fn refresh(self: Pin<&mut ConnectionBrowser>);
         #[qinvokable]
@@ -650,9 +654,20 @@ mod ffi {
         #[qproperty(bool, keep_link_paths, cxx_name = "keepLinkPaths")]
         #[qproperty(QString, status)]
         #[qproperty(bool, busy)]
+        /// A delete is running that `cancel` can end early.
+        #[qproperty(bool, stoppable)]
+        /// Changes when a running delete took entries off `listing`.
+        #[qproperty(i32, deletions)]
         #[qproperty(QString, listing)]
         #[qproperty(QString, revision)]
         type LocalBrowser = super::LocalBrowserRust;
+
+        /// The entries that were to be deleted and are still there.
+        #[qsignal]
+        #[cxx_name = "selectionKept"]
+        fn local_selection_kept(self: Pin<&mut LocalBrowser>, ids: &QStringList);
+        #[qinvokable]
+        fn cancel(self: Pin<&mut LocalBrowser>);
 
         #[qsignal]
         #[cxx_name = "entryChanged"]
@@ -888,6 +903,7 @@ pub struct ConnectionBrowserRust {
     busy: bool,
     mutating: bool,
     stoppable: bool,
+    deletions: i32,
     /// Ends the running change early.
     stop: Arc<AtomicBool>,
     connected: bool,
@@ -1048,6 +1064,7 @@ impl Default for ConnectionBrowserRust {
             busy: false,
             mutating: false,
             stoppable: false,
+            deletions: 0,
             stop: Arc::default(),
             connected: false,
             can_reconnect: false,
@@ -1470,12 +1487,7 @@ impl ffi::ConnectionBrowser {
     }
 
     fn append_message(mut self: Pin<&mut Self>, message: impl Into<String>) -> String {
-        let message: String = message
-            .into()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(640)
-            .collect();
+        let message = messages::plain(&message.into());
         self.as_mut().push_message(None, message.clone());
         self.publish_log();
         message
@@ -1610,10 +1622,7 @@ impl ffi::ConnectionBrowser {
             if lines.len() >= 1000 {
                 return;
             }
-            lines.push((
-                label,
-                text.chars().filter(|c| !c.is_control()).take(640).collect(),
-            ));
+            lines.push((label, messages::plain(&text)));
             if lines.len() > 1 {
                 return;
             }

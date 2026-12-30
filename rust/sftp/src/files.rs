@@ -57,30 +57,16 @@ pub enum FileChange<Name> {
     CreateDirectory(String),
     CreateFile(String),
     Rename { source: Name, destination: String },
-    Delete(Vec<(Name, EntryKind)>),
 }
 
 impl EntryKind {
-    fn noun(self) -> &'static str {
+    pub(crate) fn noun(self) -> &'static str {
         match self {
             Self::Directory => "folder",
             Self::Link => "symbolic link",
             Self::File => "file",
             Self::Other => "entry",
         }
-    }
-
-    pub(crate) fn delete_context(
-        self,
-        path: impl std::fmt::Debug,
-        completed: usize,
-        total: usize,
-    ) -> String {
-        let mut message = format!("Could not delete {} {path:?}", self.noun());
-        if total > 1 {
-            message.push_str(&format!(" ({completed} of {total} entries deleted)"));
-        }
-        message
     }
 }
 
@@ -93,10 +79,6 @@ impl<Name: std::fmt::Debug> FileChange<Name> {
                 source,
                 destination,
             } => format!("Renamed {source:?} to {destination:?}"),
-            Self::Delete(entries) => match entries.as_slice() {
-                [(name, kind)] => format!("Deleted {} {name:?}", kind.noun()),
-                _ => format!("Deleted {} entries", entries.len()),
-            },
         }
     }
 }

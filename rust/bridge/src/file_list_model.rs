@@ -105,10 +105,28 @@ pub mod qobject {
         #[inherit]
         #[cxx_name = "endResetModel"]
         fn end_reset_model(self: Pin<&mut FileListModel>);
+        #[inherit]
+        #[cxx_name = "beginRemoveRows"]
+        fn begin_remove_rows(
+            self: Pin<&mut FileListModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        #[cxx_name = "endRemoveRows"]
+        fn end_remove_rows(self: Pin<&mut FileListModel>);
 
         /// The order changed or new rows arrived; rows now mean different entries.
         #[qsignal]
         fn ordered(self: Pin<&mut FileListModel>);
+        /// Rows of deleted entries left. The others keep their order and stay selected.
+        #[qsignal]
+        fn trimmed(self: Pin<&mut FileListModel>);
+        /// Remove the rows of entries that the browser took off the listing.
+        #[qinvokable]
+        #[cxx_name = "trimDeleted"]
+        fn trim_deleted(self: Pin<&mut FileListModel>);
         #[qsignal]
         #[cxx_name = "countsReady"]
         fn counts_ready(self: Pin<&mut FileListModel>);
@@ -504,11 +522,9 @@ impl qobject::FileListModel {
 
     fn has_name(&self, name: &QString) -> bool {
         let name = name.to_string();
-        self.rust()
-            .source()
-            .sort_rows
-            .iter()
-            .any(|row| row.name == name)
+        let listing = self.rust().source();
+        let mut rows = listing.sort_rows.iter().enumerate();
+        rows.any(|(index, row)| row.name == name && !listing.is_deleted(index))
     }
 
     unsafe fn select_rows(
@@ -710,9 +726,14 @@ impl qobject::FileListModel {
         mut self: Pin<&mut Self>,
         listing: Arc<Listing>,
         sorted: Arc<Vec<u32>>,
-        visible: VisibleRows,
+        mut visible: VisibleRows,
         filtered: bool,
     ) {
+        let deleted = |index: &u32| listing.is_deleted(*index as usize);
+        if visible.order.iter().any(deleted) {
+            // Deleted while the worker sorted.
+            visible = visible_rows(&listing, &visible.order, None, || false).unwrap();
+        }
         self.as_mut().set_filtering(filtered);
         self.as_mut().begin_reset_model();
         let new_rows = !Arc::ptr_eq(&self.rust().shown, &listing);
@@ -737,6 +758,45 @@ impl qobject::FileListModel {
         self.as_mut().end_reset_model();
         self.ordered();
     }
+
+    fn trim_deleted(mut self: Pin<&mut Self>) {
+        let state = self.rust();
+        let listing = state.shown.clone();
+        let offset = state.offset();
+        let mut end = state.order.len();
+        let before = end;
+        // From the bottom, so the rows above keep their numbers, and neighbours together.
+        while end > 0 {
+            let order = &self.rust().order;
+            let kept = order[..end]
+                .iter()
+                .rposition(|&index| !listing.is_deleted(index as usize))
+                .map_or(0, |row| row + 1);
+            if kept == end {
+                end -= 1;
+                continue;
+            }
+            let (first, last) = ((kept + offset) as i32, (end - 1 + offset) as i32);
+            self.as_mut()
+                .begin_remove_rows(&QModelIndex::default(), first, last);
+            let mut state = self.as_mut().rust_mut();
+            state.order.drain(kept..end);
+            state.count -= (end - kept) as i32;
+            self.as_mut().end_remove_rows();
+            end = kept;
+        }
+        let state = self.rust();
+        if state.order.len() == before {
+            return;
+        }
+        let mut inverse = vec![-1; listing.len()];
+        for (row, &index) in state.order.iter().enumerate() {
+            inverse[index as usize] = row as i32;
+        }
+        self.as_mut().rust_mut().inverse = inverse;
+        self.as_mut().count_changed();
+        self.trimmed();
+    }
 }
 
 struct VisibleRows {
@@ -756,9 +816,11 @@ fn visible_rows(
         if position % 256 == 0 && stale() {
             return None;
         }
-        if filter.is_none_or(|filter| {
-            filter.matches_buffered(&listing.sort_rows[index as usize].name, &mut buffer)
-        }) {
+        if !listing.is_deleted(index as usize)
+            && filter.is_none_or(|filter| {
+                filter.matches_buffered(&listing.sort_rows[index as usize].name, &mut buffer)
+            })
+        {
             inverse[index as usize] = order.len() as i32;
             order.push(index);
         }

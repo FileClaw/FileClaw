@@ -14,6 +14,7 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 pub mod browser;
+pub mod deletion;
 mod errors;
 pub use errors::{error_message, may_connect_later};
 pub mod files;
