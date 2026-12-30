@@ -1079,6 +1079,24 @@ Item {
             backend.transfersRunning = false;
             backend.transferRows = original;
         }
+        // The activity lights follow the bytes: a stuck transfer still has an average speed.
+        function test_queueActivity() {
+            const row = (direction, bytes, phase) => ({ direction, bytes, phase: phase ?? "Transferring", speed: "1024" });
+            backend.transfersRunning = true;
+            backend.progressRows = { a: row("Download", "0") };
+            verify(queue.downloading && !queue.uploading);
+            backend.progressRows = { a: row("Download", "0") };
+            verify(!queue.downloading);
+            backend.progressRows = { a: row("Download", "0"), b: row("Upload", "10") };
+            verify(!queue.downloading && queue.uploading);
+            backend.progressRows = { a: row("Download", "5"), b: row("Upload", "20") };
+            verify(queue.downloading && queue.uploading);
+            backend.progressRows = { a: row("Download", "0", "Scanning folder"), b: row("Upload", "20") };
+            verify(queue.downloading && !queue.uploading);
+            backend.transfersRunning = false;
+            verify(!queue.downloading && !queue.uploading);
+            backend.progressRows = null;
+        }
         function test_queueSpeedAndDelete() {
             const original = backend.transferRows;
             const row = (id, direction, speed, canRemove, canCancel) => Object.assign({}, original[0],

@@ -110,15 +110,31 @@ ColumnLayout {
         }
         return total;
     }
+    function speedText(speed) { return SizeFormat.speed(speed, sizeFormat, Qt.locale()); }
     // "↓ 2.4 MiB/s  ↑ 310 KiB/s" while transfers move, otherwise empty.
     readonly property string speedSummary: {
         const parts = [];
-        if (speeds.download > 0)
-            parts.push(qsTr("↓ %1").arg(SizeFormat.speed(speeds.download, sizeFormat, Qt.locale())));
-        if (speeds.upload > 0)
-            parts.push(qsTr("↑ %1").arg(SizeFormat.speed(speeds.upload, sizeFormat, Qt.locale())));
+        if (speeds.download > 0) parts.push(qsTr("↓ %1").arg(speedText(speeds.download)));
+        if (speeds.upload > 0) parts.push(qsTr("↑ %1").arg(speedText(speeds.upload)));
         return parts.join("  ");
     }
+    // Whether data moved in each direction since the last sample, for the activity lights. The
+    // speed is an average, which stays above zero while a transfer is stuck.
+    readonly property bool downloading: bridge.transfersRunning && moved.download
+    readonly property bool uploading: bridge.transfersRunning && moved.upload
+    property var moved: ({ download: false, upload: false, bytes: {} })
+    function updateMoved() {
+        const next = { download: false, upload: false, bytes: {} };
+        for (const id of Object.keys(progress ?? {})) {
+            const row = progress[id];
+            const bytes = next.bytes[id] = Number(row.bytes);
+            // A new transfer opens its file, and a folder to download is listed on the server.
+            if (bytes > (moved.bytes[id] ?? -1) || (row.phase === "Scanning folder" && row.direction !== "Upload"))
+                next[row.direction === "Upload" ? "upload" : "download"] = true;
+        }
+        moved = next;
+    }
+    onProgressChanged: updateMoved()
     readonly property var headings: [qsTr("Server/Local file"), qsTr("Direction"), qsTr("Remote file"),
                                      qsTr("Size"), qsTr("Priority"), qsTr("Status")]
 

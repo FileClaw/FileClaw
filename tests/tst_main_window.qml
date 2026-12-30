@@ -190,7 +190,9 @@ Item {
             keyClick(Qt.Key_Return);
             compare(bar.port, root.port);
             tryVerify(() => browser.hostPrompt.length > 0, 20000);
+            verify(browser.busy && !app.serverBusy, "the activity lights stay off while the user decides");
             browser.accept_host(true, true);
+            verify(app.serverBusy);
             tryVerify(() => browser.connected && !browser.busy, 20000);
             compare(browser.remotePath, root.scratch + "/remote/Movies");
 

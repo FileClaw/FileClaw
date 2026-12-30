@@ -4,6 +4,7 @@ mod kf6;
 
 /// The app's QML, as the FileClaw.App module.
 const QML: &[&str] = &[
+    "qml/ActivityLight.qml",
     "qml/BookmarkManager.qml",
     "qml/BusyDelay.qml",
     "qml/ClearPrivateData.qml",
@@ -40,7 +41,6 @@ const QML: &[&str] = &[
     "qml/SiteManager.qml",
     "qml/SortHeader.qml",
     "qml/StartupDialog.qml",
-    "qml/StatusDot.qml",
     "qml/TransferDropArea.qml",
     "qml/TransferQueue.qml",
     "qml/WheelScroll.qml",

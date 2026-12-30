@@ -402,7 +402,7 @@ Kirigami.ApplicationWindow {
         target: window.sleepInhibitor
         property: "active"
         value: desktopSettings.preventSleep
-            && (queueOwner.transfersWorking || window.sessions.some(tab => tab.searchPane?.search.running || (tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt)
+            && (queueOwner.transfersWorking || window.sessions.some(tab => window.workingOnServer(tab)
                 || (tab.net.reconnectDelay > 0 && tab.net.reconnectDelay < 60)))
     }
     Binding {
@@ -873,9 +873,22 @@ Kirigami.ApplicationWindow {
     readonly property var browser: currentTab.net
     readonly property var local: currentTab.disk
 
+    // Not while a tab waits for a password or for the user to check a host key.
+    function workingOnServer(tab) {
+        return tab.searchPane?.search.running || (tab.net.busy && !tab.net.hostPrompt && !tab.net.secretPrompt);
+    }
+    // For the activity lights. Every request to a server, in any tab, both sends and receives.
+    readonly property bool serverBusy: sessions.some(workingOnServer)
+    readonly property string activityDetails: [
+        qsTr("Download: %1").arg(queue.speedText(queue.speeds.download)),
+        qsTr("Upload: %1").arg(queue.speedText(queue.speeds.upload)),
+        qsTr("Local computer: %1").arg(local.status || qsTr("Ready")),
+        qsTr("Remote server: %1").arg(browser.status || (browser.connected ? qsTr("Ready") : qsTr("Disconnected")))
+    ].join("\n")
+
     // The busy states the window shows. A quick directory read, such as a refresh, ends before
-    // they turn on, so the toolbar and status line don't flash. Connecting and changes to the
-    // server show at once.
+    // they turn on, so the toolbar doesn't flash. Connecting and changes to the server show at
+    // once.
     BusyDelay {
         id: localBusy
         busy: window.local.busy
@@ -2667,21 +2680,19 @@ Kirigami.ApplicationWindow {
                 }
                 Row {
                     spacing: 0
-                    StatusDot {
-                        id: localStatus
-                        text: qsTr("Local computer")
-                        location: local.path
-                        available: local.path.length > 0
-                        busy: localBusy.shown
-                        message: local.status
+                    ActivityLight {
+                        objectName: "receiveLight"
+                        text: qsTr("Receiving")
+                        accent: Kirigami.Theme.positiveTextColor
+                        active: window.serverBusy || queue.downloading
+                        details: window.activityDetails
                     }
-                    StatusDot {
-                        id: remoteStatus
-                        text: qsTr("Remote server")
-                        location: browser.remotePath
-                        available: browser.connected
-                        busy: remoteBusy.shown
-                        message: browser.status
+                    ActivityLight {
+                        objectName: "sendLight"
+                        text: qsTr("Sending")
+                        accent: Kirigami.Theme.negativeTextColor
+                        active: window.serverBusy || queue.uploading
+                        details: window.activityDetails
                     }
                 }
             }

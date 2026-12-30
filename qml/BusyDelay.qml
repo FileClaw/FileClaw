@@ -1,7 +1,7 @@
 import QtQuick
 
 // A busy state as the window shows it. A short directory read, such as a refresh, ends before
-// `interval`, so the toolbar and status line don't flash disabled and back on every refresh.
+// `interval`, so the toolbar doesn't flash disabled and back on every refresh.
 // `shown` is only for what the window looks like: anything that must not run while the bridge
 // works still checks the bridge's own busy state.
 Timer {
