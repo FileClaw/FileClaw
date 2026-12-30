@@ -11,4 +11,4 @@ description = "FileClaw's desktop services over D-Bus: secret storage, sleep inh
 serde = "1"
 zbus = { version = "6", default-features = false, features = ["default-rt"] }
 zeroize = "1"
-zruntime = { version = "0.2", default-features = false, features = ["helper"] }
+zruntime = { version = "0.3", default-features = false, features = ["helper"] }
